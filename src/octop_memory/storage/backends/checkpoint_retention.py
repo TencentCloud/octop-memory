@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -9,6 +10,13 @@ from typing import Any
 
 # ID, parent ID, format version, stored channels, messages channel version exists.
 type CheckpointRetentionRow = tuple[str, str | None, int, Iterable[str], bool]
+
+_TASK_NAMESPACE = re.compile(r"[^:|]+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def is_task_namespace(namespace: str) -> bool:
+    """Recognize LangGraph paths whose segments all carry task IDs."""
+    return all(_TASK_NAMESPACE.fullmatch(part) for part in namespace.split("|"))
 
 
 def select_victim_ids(ids: list[str], *, keep_last: int | None, cutoff_id: str | None) -> list[str]:
@@ -30,7 +38,16 @@ def checkpoint_has_pending_work(checkpoint: Mapping[str, Any]) -> bool:
     )
 
 
+def unwrap_messages_snapshot(messages: Any) -> Any:
+    try:
+        from langgraph.checkpoint.serde.types import _DeltaSnapshot
+    except ImportError:
+        return messages
+    return messages.value if isinstance(messages, _DeltaSnapshot) else messages
+
+
 def messages_end_with_final_reply(messages: Any) -> bool:
+    messages = unwrap_messages_snapshot(messages)
     if not isinstance(messages, list) or not messages:
         return False
     last = messages[-1]

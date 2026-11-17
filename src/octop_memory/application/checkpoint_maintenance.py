@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -15,7 +14,6 @@ if TYPE_CHECKING:
 __all__ = [
     "backup_postgres_checkpoints",
     "maintain_checkpoints",
-    "postgres_checkpoint_backup_key",
     "run_checkpoint_retention",
     "slim_live_checkpoints",
 ]
@@ -37,23 +35,8 @@ def run_checkpoint_retention(memory: Memory, *, keep_last: int) -> CheckpointGcS
     return prune_checkpoints(memory, keep_last=keep_last, skip_pending=True)
 
 
-def postgres_checkpoint_backup_key(memory: Memory) -> str | None:
-    """Identify the PG checkpoint store without exposing connection credentials."""
-    backend = _postgres_backend(memory)
-    if backend is None:
-        return None
-    from psycopg.conninfo import conninfo_to_dict
-
-    options = conninfo_to_dict(backend._dsn)
-    identity = tuple(
-        backend._connect_kwargs.get(key, options.get(key))
-        for key in ("host", "hostaddr", "port", "dbname", "service", "options", "user")
-    )
-    return hashlib.sha256(repr(identity).encode()).hexdigest()
-
-
 def backup_postgres_checkpoints(memory: Memory, output: BinaryIO) -> None:
-    """Stream checkpoint rows as SQL for a matching initialized database."""
+    """Stream a logical backup of the saver tables for offline maintenance."""
     backend = _postgres_backend(memory)
     if backend is None:
         raise ValueError("PostgreSQL checkpoint backup requires a PostgreSQL backend")

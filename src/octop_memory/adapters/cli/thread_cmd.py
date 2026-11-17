@@ -61,7 +61,7 @@ def show_cmd(ctx: click.Context, thread_id: str, limit: int) -> None:
 @click.option(
     "--thread-id",
     default=None,
-    help="Prune only this thread. Required on PostgreSQL. SQLite defaults to all threads.",
+    help="On PostgreSQL, specify a thread whose ownership you have verified. SQLite defaults to all threads.",
 )
 @click.option(
     "--keep-last",
@@ -88,10 +88,15 @@ def show_cmd(ctx: click.Context, thread_id: str, limit: int) -> None:
     "--force-drop-subgraphs",
     is_flag=True,
     default=False,
-    help="SQLite only. With --drop-subgraph-streams, delete subgraphs even if the parent looks in-flight.",
+    help="SQLite only. Allow deletion of task-scoped subgraphs even if the parent looks in-flight.",
 )
 @click.option("--dry-run", is_flag=True, default=False, help="Count what WOULD be deleted without modifying anything.")
-@click.option("--offline", is_flag=True, help="Confirm the PostgreSQL thread is paused on all hosts.")
+@click.option(
+    "--offline",
+    is_flag=True,
+    help="Confirm you have paused execution, approval resumes and historical forks for this thread on every host "
+    "until pruning returns. This flag does not pause them.",
+)
 @click.pass_context
 def prune_cmd(
     ctx: click.Context,
@@ -108,6 +113,9 @@ def prune_cmd(
     Retain the newest checkpoints selected by --keep-last and/or --keep-days,
     together with older checkpoints needed to replay them. The thread itself
     stays available.
+
+    PostgreSQL checkpoint tables are shared. The global --namespace option
+    does not restrict which threads are in scope.
     """
     if ctx.obj["backend"] == "postgres":
         if not thread_id:
@@ -140,6 +148,7 @@ def prune_cmd(
     click.echo(f"threads_scanned      : {stats.threads_scanned}")
     click.echo(f"streams_scanned      : {stats.streams_scanned}")
     click.echo(f"streams_dropped      : {stats.streams_dropped}")
+    click.echo(f"parent_prunes_skipped: {stats.parent_prunes_skipped}")
     click.echo(f"{label} checkpoints  : {stats.checkpoints_deleted}")
     click.echo(f"{label} writes       : {stats.writes_deleted}")
 
@@ -151,6 +160,7 @@ def _stats_to_json(stats: CheckpointGcStats) -> str:
             "threads_scanned": stats.threads_scanned,
             "streams_scanned": stats.streams_scanned,
             "streams_dropped": stats.streams_dropped,
+            "parent_prunes_skipped": stats.parent_prunes_skipped,
             "checkpoints_deleted": stats.checkpoints_deleted,
             "writes_deleted": stats.writes_deleted,
             "started_at": stats.started_at.isoformat() if stats.started_at else None,

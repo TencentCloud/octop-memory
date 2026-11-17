@@ -190,6 +190,8 @@ octop-memory --help
 
 Run `<command> --help` for arguments. `db slim FILE` previews SQLite checkpoint deduplication; `--apply --offline` creates a backup and performs it without deleting history. Read [checkpoint compatibility and maintenance](CONTRIBUTING.md#checkpoint-maintenance) before migration or reader downgrade.
 
+For PostgreSQL `thread prune`, verify the ownership of `--thread-id` first. The global `--namespace` does not scope shared checkpoint tables. Before applying, pause the thread's execution, approval resumes and historical forks on every host until pruning returns. `--offline` confirms that you have done this.
+
 > Note: The local dashboard is available from a source checkout with `[dashboard]` dependencies; its modules are currently excluded from the wheel. Installing `octop-memory[dashboard]` from PyPI alone does not provide the dashboard command.
 
 <a id="external-agent-adapters"></a>

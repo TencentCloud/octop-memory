@@ -17,8 +17,10 @@ from typing import TYPE_CHECKING, Any
 
 from octop_memory.storage.backends.checkpoint_retention import (
     checkpoint_has_pending_work,
+    is_task_namespace,
     messages_end_with_final_reply,
     select_victim_ids,
+    unwrap_messages_snapshot,
 )
 from octop_memory.storage.driver_errors import REPORTABLE_ERRORS
 
@@ -76,9 +78,9 @@ def prune_checkpoints(
 
     Threads with subgraphs keep their cross-stream dependencies. An explicit
     ``drop_subgraph_streams`` can remove subgraphs when the only surviving
-    parent is a completed checkpoint with no pending work. On PostgreSQL
-    only task-scoped subgraph streams are eligible. The force flag overrides
-    the completion guards on SQLite. Dry runs use the same plan as deletion.
+    parent is a completed checkpoint with no pending work. Only task-scoped
+    subgraph streams are eligible. The force flag overrides completion
+    checks on SQLite. Dry runs use the same plan as deletion.
     With ``skip_pending``, leave threads with work pending at their head intact.
 
     Hosts can pass their graph's ``messages_channel`` to snapshot messages at
@@ -183,7 +185,7 @@ def _prune_sqlite(
             streams = _thread_ns_pairs(conn, thread_id=tid)
             stats.streams_scanned += len(streams)
             subgraphs = [ns for _, ns in streams if ns]
-            if subgraphs and not drop_subgraph_streams:
+            if subgraphs and (not drop_subgraph_streams or not all(is_task_namespace(ns) for ns in subgraphs)):
                 stats.parent_prunes_skipped += 1
                 continue
             candidates = _victim_checkpoint_ids(conn, tid, "", keep_last=keep_last, cutoff_id=cutoff_id)
@@ -193,12 +195,14 @@ def _prune_sqlite(
                     if latest is not None and _has_pending_work(conn, tid, *latest):
                         stats.parent_prunes_skipped += 1
                         continue
-                can_snapshot = messages_channel is not None and isinstance(saver, CompactSqliteSaver) and not subgraphs
+                can_snapshot = messages_channel is not None and isinstance(saver, CompactSqliteSaver)
                 plan = plan_checkpoint_pruning(cur, saver.serde, tid, candidates, snapshot_messages=can_snapshot)
                 if (
                     subgraphs
                     and not force_drop
-                    and not _safe_to_drop_subgraphs(conn, saver.serde, tid, deleted_parents=len(plan.victims))
+                    and not _safe_to_drop_subgraphs(
+                        conn, saver, tid, deleted_parents=len(plan.victims), messages_channel=messages_channel
+                    )
                 ):
                     stats.parent_prunes_skipped += 1
                     continue
@@ -259,7 +263,14 @@ def _delete_stream(
     return checkpoints, writes
 
 
-def _safe_to_drop_subgraphs(conn: sqlite3.Connection, serde: Any, thread_id: str, *, deleted_parents: int) -> bool:
+def _safe_to_drop_subgraphs(
+    conn: sqlite3.Connection,
+    saver: Any,
+    thread_id: str,
+    *,
+    deleted_parents: int,
+    messages_channel: DeltaChannel[list[Any]] | None,
+) -> bool:
     """Require a single surviving final parent with no work to resume."""
     if _subgraph_newer_than_parent(conn, thread_id):
         return False
@@ -271,10 +282,16 @@ def _safe_to_drop_subgraphs(conn: sqlite3.Connection, serde: Any, thread_id: str
         != 1
     ):
         return False
-    latest = _latest_root_checkpoint(conn, serde, thread_id)
+    latest = _latest_root_checkpoint(conn, saver.serde, thread_id)
     if latest is None or _has_pending_work(conn, thread_id, *latest):
         return False
-    return messages_end_with_final_reply(latest[1]["channel_values"].get("messages"))
+    cid, checkpoint = latest
+    messages = unwrap_messages_snapshot(checkpoint["channel_values"].get("messages"))
+    if messages is None and messages_channel is not None:
+        from octop_memory.storage.backends.sqlite_checkpoint_maintenance import replay_checkpoint_messages
+
+        messages = replay_checkpoint_messages(saver, thread_id, cid, messages_channel)
+    return messages_end_with_final_reply(messages)
 
 
 def _latest_root_checkpoint(conn: sqlite3.Connection, serde: Any, thread_id: str) -> tuple[str, dict[str, Any]] | None:

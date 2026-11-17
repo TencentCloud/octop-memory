@@ -395,7 +395,9 @@ PostgreSQL stores the message seed in the native versioned blob table and holds 
 reservation while applying a thread's plan. Consistent PG replay handles a reader that fetched the retained
 boundary before it was detached. PostgreSQL releases blob versions only when every surviving checkpoint
 in that namespace has stopped referencing them. Retained branches that can reuse an integer message
-version keep their replay ancestry.
+version keep their replay ancestry. PostgreSQL uses the native saver to generate branch-safe versions
+for new writes. Its compatibility adapter normalizes legacy integer versions for LangGraph comparisons
+while preserving their original stored blob keys.
 The PostgreSQL dispatcher requires an explicit caller-verified thread ID and offline confirmation for writes.
 Scheduled maintenance has neither an ownership source nor a cross-host pause and skips PG pruning.
 Opt-in subgraph removal preserves threads with stable or unrecognized namespaces and checks the reconstructed

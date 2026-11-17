@@ -318,7 +318,12 @@ class TestDropSubgraphStreams:
         for step in range(3):
             _store_checkpoint(memory, "thread-1", step=step)
         for i in range(4):
-            _insert_raw_checkpoint(memory, "thread-1", f"00000000-0000-6000-8000-00000000000{i}", "tools:abc")
+            _insert_raw_checkpoint(
+                memory,
+                "thread-1",
+                f"00000000-0000-6000-8000-00000000000{i}",
+                "tools:00000000-0000-4000-8000-000000000001",
+            )
 
         stats = prune_checkpoints(
             memory,
@@ -329,29 +334,33 @@ class TestDropSubgraphStreams:
         )
 
         assert len(_checkpoint_ids(memory, "thread-1", "")) == 1
-        assert _checkpoint_ids(memory, "thread-1", "tools:abc") == []
+        assert _checkpoint_ids(memory, "thread-1", "tools:00000000-0000-4000-8000-000000000001") == []
         assert stats.streams_dropped == 1
         assert stats.checkpoints_deleted == 2 + 4
         assert memory.get_thread_state("thread-1") is not None
 
     def test_skips_drop_when_parent_has_tool_calls(self, memory: Memory) -> None:
         _store_parent_with_messages(memory, "hitl-1", tool_calls=True)
-        _insert_raw_checkpoint(memory, "hitl-1", "00000000-0000-6000-8000-000000000001", "tools:hitl")
+        _insert_raw_checkpoint(
+            memory, "hitl-1", "00000000-0000-6000-8000-000000000001", "tools:00000000-0000-4000-8000-000000000002"
+        )
 
         stats = prune_checkpoints(memory, keep_last=1, thread_id="hitl-1", drop_subgraph_streams=True)
 
-        assert _checkpoint_ids(memory, "hitl-1", "tools:hitl")
+        assert _checkpoint_ids(memory, "hitl-1", "tools:00000000-0000-4000-8000-000000000002")
         assert stats.streams_dropped == 0
 
     def test_drops_when_parent_is_final_ai(self, memory: Memory) -> None:
         _store_parent_with_messages(memory, "done-1", tool_calls=False)
         # Older than the real parent put() id so the subgraph-ahead guard
         # does not treat this as an in-flight tool stream.
-        _insert_raw_checkpoint(memory, "done-1", "00000000-0000-6000-8000-000000000001", "tools:done")
+        _insert_raw_checkpoint(
+            memory, "done-1", "00000000-0000-6000-8000-000000000001", "tools:00000000-0000-4000-8000-000000000003"
+        )
 
         stats = prune_checkpoints(memory, keep_last=1, thread_id="done-1", drop_subgraph_streams=True)
 
-        assert _checkpoint_ids(memory, "done-1", "tools:done") == []
+        assert _checkpoint_ids(memory, "done-1", "tools:00000000-0000-4000-8000-000000000003") == []
         assert stats.streams_dropped == 1
         assert memory.get_thread_state("done-1") is not None
 
@@ -361,17 +370,19 @@ class TestDropSubgraphStreams:
             memory,
             "live-1",
             "ffffffff-ffff-6fff-8000-ffffffffffff",
-            "tools:live",
+            "tools:00000000-0000-4000-8000-000000000004",
         )
 
         stats = prune_checkpoints(memory, keep_last=1, thread_id="live-1", drop_subgraph_streams=True)
 
-        assert _checkpoint_ids(memory, "live-1", "tools:live")
+        assert _checkpoint_ids(memory, "live-1", "tools:00000000-0000-4000-8000-000000000004")
         assert stats.streams_dropped == 0
 
     def test_dry_run_counts_dropped_stream(self, memory: Memory) -> None:
         _store_checkpoint(memory, "thread-d", step=0)
-        _insert_raw_checkpoint(memory, "thread-d", "00000000-0000-6000-8000-000000000001", "tools:dry")
+        _insert_raw_checkpoint(
+            memory, "thread-d", "00000000-0000-6000-8000-000000000001", "tools:00000000-0000-4000-8000-000000000005"
+        )
 
         preview = prune_checkpoints(
             memory,
@@ -386,7 +397,7 @@ class TestDropSubgraphStreams:
         assert preview.streams_dropped == 1
         assert preview.checkpoints_deleted == 1
         assert preview.writes_deleted == 1
-        assert _checkpoint_ids(memory, "thread-d", "tools:dry")
+        assert _checkpoint_ids(memory, "thread-d", "tools:00000000-0000-4000-8000-000000000005")
 
 
 def _parent_messages(memory: Memory, thread_id: str) -> list[Any]:

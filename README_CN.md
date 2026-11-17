@@ -189,6 +189,8 @@ octop-memory --help
 
 参数以 `<command> --help` 为准。`db slim FILE` 默认只读预览 SQLite checkpoint 去重；添加 `--apply --offline` 后先备份再执行，不删除历史。迁移或降级 reader 前请阅读 [checkpoint 兼容性与维护](CONTRIBUTING.md#checkpoint-maintenance)。
 
+PostgreSQL 上执行 `thread prune` 前先核实 `--thread-id` 的归属。全局 `--namespace` 不会限制共享 checkpoint 表的范围。实际裁剪前，在所有宿主暂停该线程的执行、审批恢复和历史分叉，直到命令返回。`--offline` 用于确认你已完成暂停。
+
 > 说明：本地 dashboard 当前仅供源码 checkout 配合 `[dashboard]` 依赖运行，其模块未打入 wheel；仅从 PyPI 安装 `octop-memory[dashboard]` 不会获得 dashboard 命令。
 
 <a id="外部-agent-适配"></a>

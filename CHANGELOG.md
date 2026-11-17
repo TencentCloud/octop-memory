@@ -17,6 +17,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 - Python, the CLI, and the standalone MCP server can enable semantic Atom search with OpenAI-compatible embeddings and persistent Chroma. Use `db sync-embeddings` to index existing Atoms stored in SQLite or PostgreSQL.
 - Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
 
+### Fixed
+
+- PostgreSQL checkpoint forks from retained history points now use native versions instead of sharing integer blob keys across messages and file state. Backup, check, and VACUUM locate checkpoint tables using the saver's connection configuration. SQLite pruning preserves persistent and unrecognized subgraphs, and both backends recognize snapshotted DeltaChannel final replies.
+
 ## [1.0.8] - 2026-12-02
 
 ### Added

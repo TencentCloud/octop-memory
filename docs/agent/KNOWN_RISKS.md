@@ -50,6 +50,10 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   that has read a checkpoint but has yet to write. Scheduled retention skips the shared tables. Threads with
   persistent or unrecognized subgraph streams are preserved. Ordinary VACUUM makes deleted space reusable.
   Field deduplication and expansion apply to SQLite files.
+- PostgreSQL graph writers must upgrade together before writing new checkpoint versions to a shared thread.
+  Upgraded readers accept legacy integer versions, but older graph runtimes can fail when comparing mixed integer
+  and string versions in a checkpoint. Existing blobs already overwritten by version collisions cannot be recovered
+  from the shared store alone.
 - Memory written by 0.9.6 to 0.9.11 sits in PG schema `harness_memory`. A namespace still empty in `octop_memory` is copied on open;
   one that already has new rows is only merged through `Memory.merge_legacy_schema()`, which skips rows whose keys exist and can leave
   similar entities or branches twice. The old schema is never changed or dropped. SQLite never used it and rejects the merge.

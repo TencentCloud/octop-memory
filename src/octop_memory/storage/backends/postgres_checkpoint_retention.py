@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres import PostgresSaver
+from psycopg import sql
 from psycopg.errors import LockNotAvailable
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
@@ -18,11 +18,13 @@ from psycopg_pool import ConnectionPool
 from octop_memory.storage.backends.checkpoint_retention import (
     CheckpointPrunePlan,
     checkpoint_has_pending_work,
+    is_task_namespace,
     messages_end_with_final_reply,
     plan_checkpoint_dependencies,
     select_victim_ids,
+    unwrap_messages_snapshot,
 )
-from octop_memory.storage.backends.postgres_pool import acquire_pool
+from octop_memory.storage.backends.postgres_pool import CHECKPOINT_TABLES, maintenance_connection, resolve_table
 from octop_memory.storage.driver_errors import REPORTABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -35,10 +37,6 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _SNAPSHOT_MARKER = "_octop_memory_messages_snapshot"
-_TABLES = ("checkpoints", "checkpoint_writes", "checkpoint_blobs")
-# LangGraph appends a task ID to each invocation-scoped path component.
-# Persistent subgraphs use a stable path with those task IDs stripped.
-_TASK_NAMESPACE = re.compile(r"[^:|]+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 type _Cursor = Cursor[tuple[Any, ...]]
 
 
@@ -50,12 +48,8 @@ class _UnsafeMessageSnapshot(ValueError):
 def _connection(backend: PostgresMemoryBackend) -> Iterator[Connection[dict[str, Any]]]:
     # Share LangGraph's connection budget without initializing DDL or retaining
     # a new pool lease for every idle agent.
-    lease = acquire_pool(backend._dsn, purpose="checkpoint", connect_kwargs=backend._connect_kwargs)
-    try:
-        with lease.connection() as conn:
-            yield conn
-    finally:
-        lease.close()
+    with maintenance_connection(backend._dsn, connect_kwargs=backend._connect_kwargs) as conn:
+        yield conn
 
 
 def backup_checkpoint_tables(backend: PostgresMemoryBackend, output: BinaryIO) -> None:
@@ -63,11 +57,19 @@ def backup_checkpoint_tables(backend: PostgresMemoryBackend, output: BinaryIO) -
     with _connection(backend) as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         cur.execute("SET LOCAL client_encoding TO 'UTF8'")
+        targets = []
+        for name in CHECKPOINT_TABLES:
+            relation = resolve_table(conn, name)
+            if relation is None:
+                raise ValueError(f"PostgreSQL checkpoint table {name} is missing")
+            table = sql.Identifier(*relation)
+            cur.execute(sql.SQL("SELECT * FROM {} LIMIT 0").format(table))
+            columns = sql.SQL(", ").join(sql.Identifier(column.name) for column in cur.description or ())
+            targets.append(sql.SQL("{} ({})").format(table, columns))
         output.write(b"\\set ON_ERROR_STOP on\nBEGIN;\nSET LOCAL client_encoding TO 'UTF8';\n")
-        for table in _TABLES:
-            # Names are fixed by the saver. COPY text escapes record separators.
-            output.write(f"COPY {table} FROM stdin;\n".encode())
-            with cur.copy(f"COPY {table} TO STDOUT") as copy:
+        for target in targets:
+            output.write(sql.SQL("COPY {} FROM stdin;\n").format(target).as_string(conn).encode())
+            with cur.copy(sql.SQL("COPY {} TO STDOUT").format(target)) as copy:
                 for block in copy:
                     output.write(block)
             output.write(b"\\.\n")
@@ -151,7 +153,11 @@ def _replay_messages(reader: PostgresSaver, thread: str, cid: str, channel: Delt
     from langgraph._internal._typing import MISSING
     from langgraph.checkpoint.serde.types import _DeltaSnapshot
 
-    history = _history(reader, _config(thread, cid), ["messages"])["messages"]
+    config = _config(thread, cid)
+    target = reader.get_tuple(config)
+    if target is not None and isinstance(seed := target.checkpoint["channel_values"].get("messages"), _DeltaSnapshot):
+        return seed
+    history = _history(reader, config, ["messages"])["messages"]
     messages = channel.from_checkpoint(history.get("seed", MISSING))
     messages.replay_writes(history["writes"])
     return _DeltaSnapshot(messages.get())
@@ -175,12 +181,20 @@ def _prepare_snapshots(
         if version is None:
             raise ValueError("Missing PostgreSQL message snapshot version")
         if isinstance(version, int) and any(
-            other is None or (isinstance(other, int) and other < version) for other, _ in retained.values()
+            other is None or (isinstance(other, int) and other != version) for other, _ in retained.values()
         ):
-            # Legacy Memory checkpoints increment integer versions. A fork
-            # from a lower surviving version can write this exact version
-            # later, even when there is no conflicting peer in the DB yet.
-            raise _UnsafeMessageSnapshot("A retained branch can reuse this integer message version")
+            # An old writer could reuse a version when forking between retained
+            # integer checkpoints. Preserve the history instead of seeding it.
+            raise _UnsafeMessageSnapshot("Retained checkpoints can share a legacy integer version after a fork")
+        if (
+            isinstance(version, int)
+            and cur.execute(
+                "SELECT 1 FROM checkpoint_blobs WHERE thread_id = %s AND checkpoint_ns = '' AND channel = 'messages' "
+                "AND CASE WHEN version ~ '^[0-9]+$' THEN version::numeric > %s ELSE false END LIMIT 1",
+                (thread, version),
+            ).fetchone()
+        ):
+            raise _UnsafeMessageSnapshot("A newer integer message blob belongs to this thread")
         seed = _replay_messages(reader, thread, cid, channel)
         # A native blob is shared by all rows with the same channel version.
         # Verify their state before filling that blob and preserve the version.
@@ -270,10 +284,7 @@ def _prune_thread(
         return None
     subgraphs = [ns for ns in namespaces if ns]
     skipped = (len(namespaces), 0, 0, 0, True)
-    if subgraphs and (
-        not drop_subgraph_streams
-        or not all(_TASK_NAMESPACE.fullmatch(part) for ns in subgraphs for part in ns.split("|"))
-    ):
+    if subgraphs and (not drop_subgraph_streams or not all(is_task_namespace(ns) for ns in subgraphs)):
         return skipped
     cur.execute(
         "SELECT checkpoint_id FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = '' ORDER BY checkpoint_id DESC",
@@ -289,7 +300,7 @@ def _prune_thread(
         if subgraphs:
             if latest is None or pending:
                 return skipped
-            messages = latest.checkpoint["channel_values"].get("messages")
+            messages = unwrap_messages_snapshot(latest.checkpoint["channel_values"].get("messages"))
             if not isinstance(messages, list) and messages_channel is not None:
                 messages = _replay_messages(reader, thread, latest.checkpoint["id"], messages_channel).value
             if (

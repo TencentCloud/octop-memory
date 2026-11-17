@@ -154,49 +154,41 @@ The library gate passed with the dedicated PG instance (1,646 passed, 12 skipped
 
 ### Checkpoint retention
 
-The old lifecycle prune could leave historical checkpoints pointing to deleted replay dependencies.
-A LangGraph regression reproduces message and custom-channel loss across two delta channels.
-The SQLite planner keeps each retained checkpoint's dependencies and preserves its ID, payload and pending writes.
-Lifecycle pruning plans and applies each thread under one saver transaction. Offline checkpoint maintenance uses
-the same dependency filter after selecting caller-approved candidates.
-
-Validation on two local database copies at `keep_last=20` deleted 896 checkpoints and checked 904 survivors.
-DeepAgents message and file state replay matched for each survivor, and the copies had no new dangling links.
-Existing broken links remained present in the input and output. `make all` with dedicated PostgreSQL 16
-passed format, lint, strict mypy and 1,569 tests, with 12 skips. The fix is local and has not been released.
-
-The aligned Harness uses its existing count/age policy, backup and vacuum settings, and passes
-`skip_pending=True` to both preview and pruning. It requires memory 1.0.4. Octop retires the v2 archive by
-migrating its history before starting maintenance. Offline migration still honors the caller's explicit
-`protected_ids` list. Checkpoint upserts keep existing IDs in place.
-
-A rehearsal on a SQLite copy matched all 764 surviving checkpoints. The dry run and actual pass
-removed 745 checkpoints and 1,112 writes. Octop returned identical history and trajectory pages for 52
-threads, preserved the next model input, and copied a 57-message prefix when forking from an old reply.
-
-Harness can now opt in to replaying its messages DeltaChannel at a root-only retention boundary.
-The SQLite planner prepares a snapshot only where the boundary's sole replay dependency is messages.
-The snapshot, parent detachment and ancestor deletion commit together. Dry runs prepare the same plan.
-Other hosts keep the dependency-preserving default.
-
-Using the Harness timer entry point on the previously pruned main database copy reduced 764 checkpoints
-to 283 and 1,050 writes to 353. After incremental vacuum the file fell from 6.99 MiB to 4.52 MiB.
-All 283 retained graph states and Harness history cursors matched. Octop history and trajectories matched
-across 31 threads and 69 history pages, and dashboard fork and continuation passed. Real Harness tests also
-cover pending parent and subagent approvals. Subgraph retention is still pending because a Harness history
-cursor can read a subgraph stream when the checkpoint list lacks a namespace filter.
-
-PostgreSQL uses the same retention planner. The PG checkpoint tables lack agent ownership, and a live fork
-can hold a checkpoint in memory before it writes. `prune_checkpoints` therefore requires an explicitly selected,
-caller-verified PG thread, with execution, resume and fork paused across hosts before applying. Scheduled
-retention skips PG. Opt-in PG subgraph removal retains any thread with persistent or unrecognized subgraph
-streams and supports completed task-scoped streams whose final reply must be replayed from DeltaChannel.
-Boundary snapshots use native versioned blobs and check surviving peers before writing a shared version.
-
-Local branch `fix/subgraph-checkpoint-retention` includes develop at `50127ac` (PR #48).
-With disposable PostgreSQL 16, `make all` passed 1,631 tests with 12 skips, including eight PG retention
-cases. The companion Harness branch, loading this memory source, passed `make all` with 2,076 tests
-and 17 skips. Its PG approval tests exercise both scheduled deferral and explicit offline pruning.
+- **Status:** Dependency-preserving SQLite retention shipped in 1.0.4 ([#43](https://github.com/TencentCloud/octop-memory/pull/43)).
+  Boundary snapshots and scoped PostgreSQL retention merged in [#49](https://github.com/TencentCloud/octop-memory/pull/49)
+  at `c9c551f`, but have not shipped. The follow-up fixes on `fix/checkpoint-retention-review` are local review work.
+  Companion [Harness #262](https://github.com/TencentCloud/octop-harness/pull/262) remains unmerged.
+- **Problem:** Historical PG forks can reuse integer blob keys and reload a main-branch file value. SQLite's explicit
+  subgraph removal can delete persistent state. PG inspection, reclamation and backup can target a different schema
+  from the saver. Completed task subgraphs stored as DeltaChannel snapshots can be incorrectly retained.
+- **⚠️ Recall/write path change:** PG checkpoint writes now delegate version generation to the native saver. The
+  compatibility adapter normalizes legacy integers for graph comparisons and keeps the original blob keys on disk.
+  Both backends retain persistent and unknown subgraph streams; explicit task-subgraph cleanup checks a stored or
+  replayed final reply. PG maintenance resolves the saver tables using the same connection options. Atom recall,
+  capture, extraction and promotion are unchanged.
+- **Scope and acceptance:** Compare restored state, historical fork continuation, pending approvals, preview/apply
+  counts, cross-agent isolation and backup restoration on SQLite and real dedicated PG. An integer-version upgrade
+  must preserve both the historical main branch and the new fork. SQLite force must not bypass persistent-subgraph
+  protection. A restore session with a different search path must still populate the intended schema.
+- **Consumer contract:** Harness supplies the graph's messages reducer for scheduled SQLite root-thread pruning.
+  Its PG tick returns before calling any Memory pruner, including released 1.0.4. PG apply requires a verified
+  thread ID and `offline=True` after execution, resumes and forks are paused across every host. No automated
+  ownership discovery or cross-host pause is introduced. Ordinary VACUUM enables reuse; VACUUM FULL needs a
+  separate maintenance window. All writers of a shared PG store must upgrade together before writing native versions.
+- **Validation:** Both repositories passed `make all` using the same Python 3.12 environment, actual local sources,
+  and separate dedicated PostgreSQL 16 databases. Memory passed 1,663 tests with 3 optional cases skipped;
+  all 15 retention cases ran. Focused storage/checkpoint tests passed 124 cases; real Harness durability,
+  pruning and backup tests passed 46. Harness with released Memory 1.0.4 passed 27 compatibility cases.
+  LangGraph 1.2.20, deepagents 0.7.35 and langgraph-checkpoint-postgres 3.1.0 were loaded. A four-turn
+  real-Harness comparison (including 3-tool and 28-tool turns) produced 370 checkpoints / 544 writes in
+  async mode versus 5 / 24 in exit mode on each backend, with identical states, model inputs and history.
+  These are synthetic row counts, not production disk-reclamation measurements.
+- **Remaining delivery:** Review and merge the local fixes, release Memory, then adopt the compatible Memory API
+  with Harness #262 and release its consumers. [Octop #2960](https://github.com/TencentCloud/Octop/pull/2960) merged
+  report-only PG orphan handling into develop, but its schema-reporting follow-up is separate from this change.
+  No production database has been pruned. Publishing is outside this local-only review.
+- **Wiki pending:** Development-Status and Development-Status-zh need these source/status updates when publishing
+  is authorized; the current request explicitly prohibits pushing.
 
 ### Atom-only automatic recall
 

@@ -1700,6 +1700,13 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     # Checkpointer delegation (BaseCheckpointSaver protocol)
     # ------------------------------------------------------------------
 
+    def get_next_version(self, current: Any, channel: Any) -> Any:
+        """Use native branch-safe versions on PostgreSQL."""
+        if self._checkpointer_pool is not None or self._is_postgres_backend():
+            self._ensure_checkpointer()
+            return self._checkpointer.get_next_version(current, channel)
+        return super().get_next_version(current, channel)
+
     def get_tuple(self, config: Any) -> Any:
         """Get a checkpoint tuple by config. Delegates to internal checkpointer."""
         self._ensure_checkpointer()
@@ -2350,9 +2357,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             return None
 
         try:
-            from langgraph.checkpoint.postgres import PostgresSaver
-
             from octop_memory.storage.backends.postgres import PostgresMemoryBackend
+            from octop_memory.storage.backends.postgres_checkpoint import CompatiblePostgresSaver
             from octop_memory.storage.backends.postgres_pool import acquire_pool
         except ImportError:
             return None
@@ -2365,7 +2371,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
         pool = acquire_pool(backend._dsn, purpose="checkpoint", connect_kwargs=backend._connect_kwargs)
         try:
-            saver = PostgresSaver(pool)
+            saver = CompatiblePostgresSaver(pool)
 
             def initialize() -> None:
                 saver.setup()
