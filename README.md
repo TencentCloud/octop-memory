@@ -192,6 +192,8 @@ Run `<command> --help` for arguments. `db slim FILE` previews SQLite checkpoint 
 
 For PostgreSQL `thread prune`, verify the ownership of `--thread-id` first. The global `--namespace` does not scope shared checkpoint tables. Before applying, pause the thread's execution, approval resumes and historical forks on every host until pruning returns. `--offline` confirms that you have done this.
 
+Hosts can coordinate PostgreSQL maintenance with `Memory.checkpoint_activity(thread_id)` for synchronous graphs or `async with Memory.acheckpoint_activity(thread_id)` for asynchronous graphs and `Memory.checkpoint_maintenance(thread_id)` around preview, backup and pruning. The latter yields `False` while the thread is busy. Every writer must participate before enabling scheduled pruning; these guards do not stop older hosts. They use the saver's actual schema, one additional shared activity connection per process/configuration while active, and a separate short-lived maintenance connection. Run preview, backup and prune in the same maintenance context; async hosts should offload that whole action together. The async API tracks inherited saver tasks on both backends: exit drains accepted I/O and rejects late writes from ended scopes. SQLite adds no database lock; keep its host pause gate. `backup_postgres_checkpoints(memory, output, thread_id=...)` backs up only that verified thread, including its writes and blobs.
+
 > Note: The local dashboard is available from a source checkout with `[dashboard]` dependencies; its modules are currently excluded from the wheel. Installing `octop-memory[dashboard]` from PyPI alone does not provide the dashboard command.
 
 <a id="external-agent-adapters"></a>

@@ -342,3 +342,32 @@ For recognized subject/field combinations, query expansion uses both existing le
 ## ADR-048: Make semantic Atom retrieval an optional derived projection (local implementation)
 
 SQL owns the fact, its evidence and its lifecycle. Configured Chroma collections are scoped to a store and model generation. Retrieval verifies the indexed assertion fingerprint against a live Atom, respects entity and time constraints, and admits low-overlap wording only above the configured cosine floor. A bounded vector worker pool lets keyword hits return when a model endpoint is slow. Reconciliation derives pending work from durable Atom rows and index metadata. A process can retry after interruption without maintaining a second queue of fact text.
+
+## ADR-049: Cooperating graph activity guards for PostgreSQL checkpoint retention (Accepted; unreleased)
+
+A transaction-level writer lock cannot see a graph that already read a checkpoint and has not written yet.
+Hosts therefore hold a shared advisory guard for the entire thread operation and try an exclusive guard for
+preview, backup and retention. Apply reserves only the target thread's existing rows with NOWAIT and replans;
+other threads keep writing. Guards/offline coordination must still exclude new inserts for the target. Identity is the actual saver schema/table and thread ID, not the memory namespace;
+the host still verifies thread ownership. Every writer must upgrade before online retention is enabled.
+
+Active scopes share a separate coordination session per process/connection configuration with PostgreSQL's
+reference-counted session locks. It closes when the final scope exits, independently of Memory instance closure.
+Maintenance gets a separate session, preventing same-session lock upgrades. Preview, scoped backup and apply
+reuse that same exclusive session, so its failure aborts pending deletes. A context token keeps this reuse
+explicit; maintenance from an unrelated local execution context is rejected rather than falling back to a pool. Neither scope holds a saver-pool
+checkout while another saver operation runs; otherwise four parallel turns could exhaust that pool and deadlock.
+Activity admission waits at most 30 seconds; maintenance returns busy immediately. Python locks cover only SQL,
+allowing asynchronous callers to enter and exit on different workers. The async host must finish release even
+when cancellation arrives. Memory async saver methods settle even queued workers before propagating cancellation,
+`Memory.acheckpoint_activity` binds a backend-neutral inherited scope token on the async owner. It stops new I/O,
+drains only accepted saver workers, then releases the PG session; SQLite uses the same drain without a database
+lock. Late inherited child tasks fail closed after scope exit, including workers whose coroutine did not start
+before the graph owner ended. Stream pulls and close must share that execution context. Offload the complete synchronous maintenance
+action together, keeping preview/backup/apply inside the owning context. SQLite retains its existing host pause requirement.
+
+Cost: one active coordination connection per process/configuration plus a short-lived maintenance connection.
+Advisory locks are cooperative; old hosts, direct saver calls and external scripts still require an offline window.
+Each participating saver operation also holds a shared transaction-level guard and validates the activity session
+before its SQL. A lost session therefore fences later graph reads/writes; loss after validation is covered until
+the saver transaction commits. Never silently reconnect while active scopes would be unprotected.

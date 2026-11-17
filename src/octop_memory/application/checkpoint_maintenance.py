@@ -35,14 +35,18 @@ def run_checkpoint_retention(memory: Memory, *, keep_last: int) -> CheckpointGcS
     return prune_checkpoints(memory, keep_last=keep_last, skip_pending=True)
 
 
-def backup_postgres_checkpoints(memory: Memory, output: BinaryIO) -> None:
-    """Stream a logical backup of the saver tables for offline maintenance."""
+def backup_postgres_checkpoints(memory: Memory, output: BinaryIO, *, thread_id: str | None = None) -> None:
+    """Back up saver tables, optionally limited to a caller-verified thread.
+
+    Keep the thread's maintenance guard (or an offline window across all hosts)
+    until backup and pruning complete. With no thread_id the whole store is copied.
+    """
     backend = _postgres_backend(memory)
     if backend is None:
         raise ValueError("PostgreSQL checkpoint backup requires a PostgreSQL backend")
     from octop_memory.storage.backends.postgres_checkpoint_retention import backup_checkpoint_tables
 
-    backup_checkpoint_tables(backend, output)
+    backup_checkpoint_tables(backend, output, thread_id=thread_id)
 
 
 def maintain_checkpoints(db_path: Path, *, backend: str = "sqlite", **options: Any) -> dict[str, Any]:

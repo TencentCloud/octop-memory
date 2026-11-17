@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -45,17 +45,28 @@ class _UnsafeMessageSnapshot(ValueError):
 
 
 @contextmanager
-def _connection(backend: PostgresMemoryBackend) -> Iterator[Connection[dict[str, Any]]]:
+def _connection(
+    backend: PostgresMemoryBackend, *, thread_id: str | None = None
+) -> Iterator[Connection[dict[str, Any]]]:
+    if thread_id is not None:
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import maintenance_connection_for_thread
+
+        reserved = maintenance_connection_for_thread(backend._dsn, backend._connect_kwargs, thread_id)
+        if reserved is not None:
+            yield reserved
+            return
     # Share LangGraph's connection budget without initializing DDL or retaining
     # a new pool lease for every idle agent.
     with maintenance_connection(backend._dsn, connect_kwargs=backend._connect_kwargs) as conn:
         yield conn
 
 
-def backup_checkpoint_tables(backend: PostgresMemoryBackend, output: BinaryIO) -> None:
-    """Write a transactional SQL data backup for a matching initialized schema."""
-    with _connection(backend) as conn, conn.transaction(), conn.cursor() as cur:
+def backup_checkpoint_tables(backend: PostgresMemoryBackend, output: BinaryIO, *, thread_id: str | None = None) -> None:
+    """Write a transactional SQL backup, optionally restricted to one thread."""
+    with _connection(backend, thread_id=thread_id) as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        if thread_id is not None:
+            cur.execute("SET LOCAL statement_timeout = '30s'")
         cur.execute("SET LOCAL client_encoding TO 'UTF8'")
         targets = []
         for name in CHECKPOINT_TABLES:
@@ -65,11 +76,17 @@ def backup_checkpoint_tables(backend: PostgresMemoryBackend, output: BinaryIO) -
             table = sql.Identifier(*relation)
             cur.execute(sql.SQL("SELECT * FROM {} LIMIT 0").format(table))
             columns = sql.SQL(", ").join(sql.Identifier(column.name) for column in cur.description or ())
-            targets.append(sql.SQL("{} ({})").format(table, columns))
+            target = sql.SQL("{} ({})").format(table, columns)
+            source = (
+                sql.SQL("(SELECT {} FROM {} WHERE thread_id = {})").format(columns, table, sql.Literal(thread_id))
+                if thread_id is not None
+                else target
+            )
+            targets.append((target, source))
         output.write(b"\\set ON_ERROR_STOP on\nBEGIN;\nSET LOCAL client_encoding TO 'UTF8';\n")
-        for target in targets:
+        for target, source in targets:
             output.write(sql.SQL("COPY {} FROM stdin;\n").format(target).as_string(conn).encode())
-            with cur.copy(sql.SQL("COPY {} TO STDOUT").format(target)) as copy:
+            with cur.copy(sql.SQL("COPY {} TO STDOUT").format(source)) as copy:
                 for block in copy:
                     output.write(block)
             output.write(b"\\.\n")
@@ -94,10 +111,11 @@ def read_delta_history(
 ) -> dict[str, DeltaChannelHistory]:
     """Read the whole chain in one MVCC snapshot, including a concurrent cut."""
     pool = saver.conn
-    if not isinstance(pool, ConnectionPool):
-        raise TypeError("PostgreSQL replay requires a pooled checkpoint saver")
-    with pool.connection() as conn, conn.transaction():
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    pooled = isinstance(pool, ConnectionPool)
+    connection = pool.connection() if isinstance(pool, ConnectionPool) else nullcontext(pool)
+    with connection as conn, conn.transaction():
+        if pooled:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         reader = PostgresSaver(conn, serde=saver.serde)
         target = reader.get_tuple(config) if "messages" in channels else None
         if target and target.parent_config is None and target.checkpoint.get(_SNAPSHOT_MARKER):
@@ -361,7 +379,7 @@ def _prune_thread(
 def prune_postgres(
     backend: PostgresMemoryBackend, *, thread_id: str, dry_run: bool, **options: Any
 ) -> tuple[int, int, int, int, bool] | None:
-    with _connection(backend) as conn, conn.cursor(row_factory=tuple_row) as cur:
+    with _connection(backend, thread_id=thread_id) as conn, conn.cursor(row_factory=tuple_row) as cur:
         tables = cur.execute(
             "SELECT to_regclass('checkpoints'), to_regclass('checkpoint_writes'), to_regclass('checkpoint_blobs')"
         ).fetchone()
@@ -373,10 +391,20 @@ def prune_postgres(
                 if dry_run:
                     cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 else:
-                    # Other threads can still write to these shared tables.
-                    cur.execute(
-                        "LOCK TABLE checkpoints, checkpoint_blobs, checkpoint_writes IN SHARE ROW EXCLUSIVE MODE NOWAIT"
-                    )
+                    # Lock only this thread's existing rows, then plan again
+                    # inside the transaction. Unrelated threads keep writing.
+                    # New rows cannot be fenced by these locks: the caller must
+                    # still pause the thread (or hold its maintenance guard).
+                    # Acquire the ordinary SELECT FOR UPDATE relation locks
+                    # without waiting for schema changes; ROW SHARE permits DML.
+                    cur.execute("LOCK TABLE checkpoints, checkpoint_blobs, checkpoint_writes IN ROW SHARE MODE NOWAIT")
+                    for name in CHECKPOINT_TABLES:
+                        cur.execute(
+                            sql.SQL("SELECT 1 FROM {} WHERE thread_id = %s FOR UPDATE NOWAIT").format(
+                                sql.Identifier(name)
+                            ),
+                            (thread_id,),
+                        ).fetchall()
                 return _prune_thread(cur, reader, thread_id, dry_run=dry_run, **options)
         except LockNotAvailable:
             _LOG.debug("prune_checkpoints: concurrent PostgreSQL writer for thread=%s", thread_id)

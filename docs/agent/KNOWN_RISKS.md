@@ -47,7 +47,10 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   Row deletion, checkpoint retention, and physical reclamation are different operations; none proves a host schedules them automatically.
 - PostgreSQL checkpoint retention requires a caller-verified thread ID. To apply, callers must pause execution,
   resumes and forks for that thread across all hosts. A transaction-level writer reservation cannot see a graph
-  that has read a checkpoint but has yet to write. Scheduled retention skips the shared tables. Threads with
+  that has read a checkpoint but has yet to write. Generic scheduled retention skips the shared tables. Hosts may
+  coordinate with whole-operation activity and maintenance guards only after every writer is upgraded. Old hosts,
+  raw saver access, and external scripts bypass advisory guards; they still need an offline window. Guards add one
+  active coordination session per process/configuration plus a short-lived session for maintenance. Threads with
   persistent or unrecognized subgraph streams are preserved. Ordinary VACUUM makes deleted space reusable.
   Field deduplication and expansion apply to SQLite files.
 - PostgreSQL graph writers must upgrade together before writing new checkpoint versions to a shared thread.

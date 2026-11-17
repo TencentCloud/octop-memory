@@ -17,6 +17,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 - Python, the CLI, and the standalone MCP server can enable semantic Atom search with OpenAI-compatible embeddings and persistent Chroma. Use `db sync-embeddings` to index existing Atoms stored in SQLite or PostgreSQL.
 - Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
 
+### Changed
+
+- Added cooperative checkpoint guards (`Memory.checkpoint_activity(thread_id)`, `acheckpoint_activity(thread_id)`, and `checkpoint_maintenance(thread_id)`) so hosts can coordinate PostgreSQL graph turns with per-thread retention and backup without occupying the saver pool. `backup_postgres_checkpoints(..., thread_id=...)` exports a single verified thread. Async activity scopes drain accepted saver I/O on cancellation and reject late writes from ended scopes on both backends.
+
 ### Fixed
 
 - PostgreSQL checkpoint forks from retained history points now use native versions instead of sharing integer blob keys across messages and file state. Backup, check, and VACUUM locate checkpoint tables using the saver's connection configuration. SQLite pruning preserves persistent and unrecognized subgraphs, and both backends recognize snapshotted DeltaChannel final replies.

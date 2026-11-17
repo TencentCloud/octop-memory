@@ -152,6 +152,31 @@ Each version, corpus and backend received 512 timed public recall calls with war
 
 The library gate passed with the dedicated PG instance (1,646 passed, 12 skipped). All 14 focused entity and lexical field parity cases ran, including every PG variant. The three Harness integration suites passed all 96 cases. The separate ten-project same-field SQLite control retained 10/10 first hits.
 
+### Coordinated PostgreSQL maintenance
+
+- **Status:** Local implementation for the user's requested PG scheduled retention and Octop maintenance buttons;
+  not pushed or released. Builds on `d948383` and the checkpoint retention work below.
+- **Scope:** Memory owns generic coordination and thread-scoped backup; Harness guards full graph operations;
+  Octop owns verified thread enumeration, scheduling, user authorization and the maintenance UI.
+- **⚠️ Recall/write path change:** New `Memory.checkpoint_activity` / `acheckpoint_activity` / `checkpoint_maintenance` context managers
+  coordinate PostgreSQL advisory guards spanning reads through final writes. Async scope tokens on both backends
+  drain accepted saver I/O and reject late inherited writes. SQLite adds no database lock.
+  Memory recall, extraction and promotion remain unchanged. `backup_postgres_checkpoints(..., thread_id=...)`
+  excludes other threads from every saver table.
+- **Acceptance:** Independent PG sessions must exclude maintenance during execution; nested and multiworker guards
+  must release correctly without occupying saver connections. Backups must restore the target thread and leave
+  other threads unchanged. Custom saver search paths must select distinct guards. Short per-I/O transaction guards
+  must fence stale graph reads/writes when the activity session disconnects. Maintenance connection loss must abort
+  backup/apply, and cancellation must drain accepted I/O while rejecting inherited late child writes on both backends.
+  Final checkpoint/checkpointer/architecture/documentation checks passed 119 cases on dedicated PostgreSQL 16
+  and SQLite, followed by the completed-worker drain regression. `make all RUN="uv run python -m"` passed formatting,
+  lint, strict mypy (117 source files), and 1,688 tests; 3 optional Hermes/Linux cases skipped, no relevant PG skips.
+  Companion Harness focused checks passed 178 cases, including real SQLite/PG final-flush cancellation and forks.
+- **Limits:** Every writer must participate; old hosts and direct saver access still require an offline window.
+  Activity uses one extra shared session per process/configuration while active; maintenance uses a separate session.
+  Release Memory before adopting the APIs in Harness/Octop. Wiki Development-Status and Development-Status-zh
+  remain pending because the user explicitly requested local review without pushing.
+
 ### Checkpoint retention
 
 - **Status:** Dependency-preserving SQLite retention shipped in 1.0.4 ([#43](https://github.com/TencentCloud/octop-memory/pull/43)).
@@ -172,8 +197,8 @@ The library gate passed with the dedicated PG instance (1,646 passed, 12 skipped
   protection. A restore session with a different search path must still populate the intended schema.
 - **Consumer contract:** Harness supplies the graph's messages reducer for scheduled SQLite root-thread pruning.
   Its PG tick returns before calling any Memory pruner, including released 1.0.4. PG apply requires a verified
-  thread ID and `offline=True` after execution, resumes and forks are paused across every host. No automated
-  ownership discovery or cross-host pause is introduced. Ordinary VACUUM enables reuse; VACUUM FULL needs a
+  thread ID and `offline=True` after execution, resumes and forks are paused across every host. That base fix introduced no automated
+  ownership discovery or cross-host pause; the coordinated host contract above adds guarded online maintenance. Ordinary VACUUM enables reuse; VACUUM FULL needs a
   separate maintenance window. All writers of a shared PG store must upgrade together before writing native versions.
 - **Validation:** Both repositories passed `make all` using the same Python 3.12 environment, actual local sources,
   and separate dedicated PostgreSQL 16 databases. Memory passed 1,663 tests with 3 optional cases skipped;

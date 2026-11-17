@@ -135,16 +135,25 @@ def test_age_window_pending_and_subgraph_policy(store):
     assert len(list(memory.list(_config(thread)))) == 1
 
 
-def test_defers_when_a_writer_holds_a_checkpoint_table(store, postgres_dsn):
+@pytest.mark.parametrize("table", ["checkpoints", "checkpoint_blobs", "checkpoint_writes"])
+def test_defers_when_a_writer_holds_target_thread_rows(store, postgres_dsn, table):
     import psycopg
-    from langgraph.checkpoint.base import create_checkpoint, empty_checkpoint
+    from langgraph.checkpoint.base import empty_checkpoint
+    from psycopg import sql
 
     memory, thread = store
     config = _config(thread)
     for step in range(3):
-        config = memory.put(config, create_checkpoint(empty_checkpoint(), None, step), {}, {})
+        checkpoint = empty_checkpoint()
+        checkpoint["channel_values"]["value"] = [step]
+        checkpoint["channel_versions"]["value"] = str(step)
+        config = memory.put(config, checkpoint, {}, {"value": str(step)})
+        memory.put_writes(config, [("value", step)], "task")
     with closing(psycopg.connect(postgres_dsn)) as other, other.transaction():
-        other.execute("LOCK TABLE checkpoint_writes IN ROW EXCLUSIVE MODE")
+        assert other.execute(
+            sql.SQL("SELECT 1 FROM {} WHERE thread_id = %s LIMIT 1 FOR UPDATE").format(sql.Identifier(table)),
+            (thread,),
+        ).fetchall()
         result = prune_checkpoints(memory, thread_id=thread, keep_last=1, offline=True)
         assert result.checkpoints_deleted == 0
         assert result.parent_prunes_skipped == 1
@@ -152,6 +161,52 @@ def test_defers_when_a_writer_holds_a_checkpoint_table(store, postgres_dsn):
 
         assert '"parent_prunes_skipped": 1' in _stats_to_json(result)
     assert prune_checkpoints(memory, thread_id=thread, keep_last=1, offline=True).checkpoints_deleted == 2
+
+
+def test_pruning_does_not_block_another_threads_saver_writes(store, postgres_dsn, monkeypatch):
+    import psycopg
+    from langgraph.checkpoint.base import create_checkpoint, empty_checkpoint
+    from langgraph.checkpoint.postgres import PostgresSaver
+    from psycopg.rows import dict_row
+
+    from octop_memory.storage.backends import postgres_checkpoint_retention as retention
+
+    memory, thread = store
+    other_thread = uuid4().hex
+    config = _config(thread)
+    for step in range(3):
+        config = memory.put(config, create_checkpoint(empty_checkpoint(), None, step), {}, {})
+    locked = Event()
+    proceed = Event()
+    original = retention._prune_thread
+
+    def pause_after_locks(*args, **kwargs):
+        locked.set()
+        assert proceed.wait(5), "test did not release the paused maintenance transaction"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(retention, "_prune_thread", pause_after_locks)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(prune_checkpoints, memory, thread_id=thread, keep_last=1, offline=True)
+            try:
+                assert locked.wait(5), "maintenance did not acquire its target row locks"
+                with closing(psycopg.connect(postgres_dsn, autocommit=True, row_factory=dict_row)) as conn:
+                    # This saver must finish while the maintenance transaction
+                    # remains open; a shared-table write lock fails this check.
+                    conn.execute("SET lock_timeout = '1s'")
+                    saver = PostgresSaver(conn)
+                    checkpoint = empty_checkpoint()
+                    checkpoint["channel_values"]["value"] = ["other agent"]
+                    checkpoint["channel_versions"]["value"] = "1"
+                    saved = saver.put(_config(other_thread), checkpoint, {}, {"value": "1"})
+                    saver.put_writes(saved, [("value", "pending")], "other-task")
+                    assert saver.get_tuple(saved).checkpoint["channel_values"]["value"] == ["other agent"]
+            finally:
+                proceed.set()
+            assert future.result(timeout=5).checkpoints_deleted == 2
+    finally:
+        memory.delete_thread(other_thread)
 
 
 def test_pruning_leaves_shared_integer_versions_available_to_a_retained_branch(store):
@@ -492,6 +547,13 @@ def test_pg_backup_restore_and_reclamation_follow_saver_search_path(postgres_dsn
                     checkpoint["channel_values"]["files"] = {"version": version}
                     config = owner.put(config, checkpoint, {}, {"files": version})
                     owner.put_writes(config, [("files", {"version": version})], "task")
+
+            # The same thread name in another physical saver schema is independent.
+            with public.checkpoint_activity("thread"):
+                with custom.checkpoint_maintenance("thread") as acquired:
+                    assert acquired
+                with public.checkpoint_maintenance("thread") as acquired:
+                    assert not acquired
 
             result = prune_checkpoints(custom, thread_id="thread", keep_last=1, offline=True)
             assert result.checkpoints_deleted == 3

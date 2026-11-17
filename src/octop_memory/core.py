@@ -10,6 +10,7 @@ import os
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,6 +24,7 @@ from octop_memory.storage.backends import (
     SearchIndexMaintenance,
     _Unset,
 )
+from octop_memory.storage.checkpoint_activity import ActivityScope, current_scope
 from octop_memory.storage.driver_errors import DRIVER_ERRORS, vector_errors
 from octop_memory.storage.vector.managed import ManagedEmbedding, revision
 from octop_memory.types import (
@@ -76,6 +78,58 @@ try:
 except ImportError:  # pragma: no cover
     _LANGGRAPH_AVAILABLE = False
     _CheckpointerBase = object
+
+
+async def _run_checkpoint_io[T](operation: Callable[..., T], /, *args: Any, _activity: Any = None, **kwargs: Any) -> T:
+    """Settle even a queued saver worker before a cancelled host releases its guard."""
+    if _activity is not None and not _activity.accepting:
+        raise RuntimeError("checkpoint activity scope has ended")
+
+    async def run() -> T:
+        if _activity is None:
+            return await asyncio.to_thread(operation, *args, **kwargs)
+        with _activity.accepted_io():
+            return await asyncio.to_thread(operation, *args, **kwargs)
+
+    worker = asyncio.create_task(run())
+    if _activity is not None:
+        _activity.pending.add(worker)
+        worker.add_done_callback(_activity.pending.discard)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        worker.result()
+        raise
+
+
+async def _drain_checkpoint_activity(scope: Any) -> bool:
+    """Close new admission and settle only this invocation's accepted saver I/O."""
+    scope.accepting = False
+    cancelled = False
+    while scope.pending:
+        # A worker may be done before its discard callback gets a loop turn.
+        # gather(done_tasks) can also finish immediately: remove them here so
+        # the drain cannot spin forever and starve the callbacks it awaits.
+        finished = {worker for worker in scope.pending if worker.done()}
+        for worker in finished:
+            if not worker.cancelled():
+                worker.exception()
+        scope.pending.difference_update(finished)
+        if not scope.pending:
+            break
+        batch = asyncio.gather(*tuple(scope.pending), return_exceptions=True)
+        while not batch.done():
+            try:
+                await asyncio.shield(batch)
+            except asyncio.CancelledError:
+                cancelled = True
+        batch.result()
+    return cancelled
 
 
 class Memory(_CheckpointerBase):  # type: ignore[misc]
@@ -1707,10 +1761,129 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             return self._checkpointer.get_next_version(current, channel)
         return super().get_next_version(current, channel)
 
+    @contextmanager
+    def checkpoint_activity(self, thread_id: str) -> Iterator[None]:
+        """Protect a complete graph read/execute/update operation from PG pruning.
+
+        Every host accessing a PostgreSQL checkpoint thread must hold this guard
+        from before its first read until its final write, including resume and
+        historical forks. It is cooperative and cannot protect older hosts that
+        bypass the guard. SQLite remains governed by its existing host pause gate.
+        Async hosts must enter/exit off the event loop and finish exiting on
+        cancellation. Neither the saver pool nor a Python lock is held across yield.
+        """
+        backend = self._postgres_backend()
+        if backend is None:
+            yield
+            return
+        self._ensure_checkpointer()
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import checkpoint_activity
+
+        with checkpoint_activity(backend._dsn, backend._connect_kwargs, thread_id):
+            yield
+
+    @asynccontextmanager
+    async def acheckpoint_activity(self, thread_id: str) -> AsyncIterator[None]:
+        """Guard an async graph and its saver tasks, including cancellation.
+
+        Child tasks inherit a scope token. Exit stops new I/O, drains accepted
+        saver workers, then releases the PG guard. A late child cannot fall back
+        to unguarded storage after its owner ends. SQLite drains I/O without an
+        extra database lock; its host pause gate remains necessary.
+        Keep async generator pulls and close in the same execution context.
+        """
+        backend = self._postgres_backend()
+        context = None
+        if backend is None:
+            scope = ActivityScope((id(self), thread_id))
+        else:
+            await _run_checkpoint_io(self._ensure_checkpointer)
+            from octop_memory.storage.backends.postgres_checkpoint_coordination import checkpoint_activity
+
+            context = checkpoint_activity(backend._dsn, backend._connect_kwargs, thread_id)
+            try:
+                scope = await _run_checkpoint_io(context.__enter__)
+            except asyncio.CancelledError:
+                await _run_checkpoint_io(context.__exit__, None, None, None)
+                raise
+        with scope.bind():
+            try:
+                yield
+            finally:
+                cancelled = await _drain_checkpoint_activity(scope)
+                if context is not None:
+                    try:
+                        await _run_checkpoint_io(context.__exit__, None, None, None)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                else:
+                    scope.active = False
+                if cancelled:
+                    raise asyncio.CancelledError
+
+    def _checkpoint_activity_scope(self, config: Any) -> Any:
+        backend = self._postgres_backend()
+        thread_id = (config or {}).get("configurable", {}).get("thread_id")
+        if backend is None:
+            return current_scope((id(self), thread_id))
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import current_activity_scope
+
+        return current_activity_scope(backend._dsn, backend._connect_kwargs, thread_id)
+
+    @contextmanager
+    def checkpoint_maintenance(self, thread_id: str) -> Iterator[bool]:
+        """Try to reserve a caller-verified thread for backup and retention.
+
+        PostgreSQL yields False when another activity/maintenance guard exists.
+        When True, keep this scope open across preview, backup and pruning; the
+        caller may pass ``offline=True`` only if all hosts use activity guards.
+        Ownership is the host's responsibility. SQLite yields True and still
+        requires the host's existing pause coordination.
+
+        Backup and pruning reuse the exclusive connection, so connection loss
+        aborts maintenance instead of silently continuing without its lock.
+        Offload the complete synchronous scope together from async hosts; do
+        not enter it on one worker and call maintenance from unrelated contexts.
+        """
+        backend = self._postgres_backend()
+        if backend is None:
+            yield True
+            return
+        self._ensure_checkpointer()
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import checkpoint_maintenance
+
+        with checkpoint_maintenance(backend._dsn, backend._connect_kwargs, thread_id) as acquired:
+            yield acquired
+
     def get_tuple(self, config: Any) -> Any:
         """Get a checkpoint tuple by config. Delegates to internal checkpointer."""
+        with self._checkpoint_operation(config) as saver:
+            return saver.get_tuple(config)
+
+    @contextmanager
+    def _checkpoint_operation(self, config: Any, *, repeatable_read: bool = False) -> Iterator[Any]:
+        """Use a short fenced transaction when a PG activity guard is active."""
+        scope = self._checkpoint_activity_scope(config)
+        if scope is not None:
+            scope.assert_usable()
         self._ensure_checkpointer()
-        return self._checkpointer.get_tuple(config)
+        backend = self._postgres_backend()
+        thread_id = (config or {}).get("configurable", {}).get("thread_id")
+        if backend is None or thread_id is None:
+            yield self._checkpointer
+            return
+        from octop_memory.storage.backends.postgres_checkpoint import CompatiblePostgresSaver
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import guarded_connection
+
+        assert self._checkpointer_pool is not None
+        with guarded_connection(
+            backend._dsn,
+            backend._connect_kwargs,
+            self._checkpointer_pool,
+            thread_id,
+            repeatable_read=repeatable_read,
+        ) as conn:
+            yield self._checkpointer if conn is None else CompatiblePostgresSaver(conn, serde=self._checkpointer.serde)
 
     def get_delta_channel_history(self, *, config: Any, channels: Sequence[str]) -> Any:
         """Replay PostgreSQL ancestry in one consistent read transaction."""
@@ -1719,13 +1892,19 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
         from octop_memory.storage.backends.postgres_checkpoint_retention import read_delta_history
 
-        return read_delta_history(self._checkpointer, config, channels)
+        with self._checkpoint_operation(config, repeatable_read=True) as saver:
+            return read_delta_history(saver, config, channels)
 
     async def aget_delta_channel_history(self, *, config: Any, channels: Sequence[str]) -> Any:
         """Use the same PostgreSQL replay view for async graph readers."""
         if self._checkpointer_pool is None:
             return await super().aget_delta_channel_history(config=config, channels=channels)
-        return await asyncio.to_thread(self.get_delta_channel_history, config=config, channels=channels)
+        return await _run_checkpoint_io(
+            self.get_delta_channel_history,
+            config=config,
+            channels=channels,
+            _activity=self._checkpoint_activity_scope(config),
+        )
 
     def put(
         self,
@@ -1735,8 +1914,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         new_versions: Any,
     ) -> Any:
         """Persist a checkpoint. Delegates to internal checkpointer."""
-        self._ensure_checkpointer()
-        return self._checkpointer.put(config, checkpoint, metadata, new_versions)
+        with self._checkpoint_operation(config) as saver:
+            return saver.put(config, checkpoint, metadata, new_versions)
 
     def put_writes(
         self,
@@ -1746,8 +1925,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         task_path: str = "",
     ) -> None:
         """Persist intermediate writes. Delegates to internal checkpointer."""
-        self._ensure_checkpointer()
-        self._checkpointer.put_writes(config, writes, task_id, task_path)
+        with self._checkpoint_operation(config) as saver:
+            saver.put_writes(config, writes, task_id, task_path)
 
     def list(
         self,
@@ -1758,8 +1937,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         limit: int | None = None,
     ) -> Iterator[Any]:
         """List checkpoints. Delegates to internal checkpointer."""
-        self._ensure_checkpointer()
-        yield from self._checkpointer.list(config, filter=filter, before=before, limit=limit)
+        with self._checkpoint_operation(config) as saver:
+            yield from saver.list(config, filter=filter, before=before, limit=limit)
 
     # ------------------------------------------------------------------
     # Async checkpointer delegation
@@ -1767,8 +1946,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
     async def aget_tuple(self, config: Any) -> Any:
         """Async version of get_tuple. Wraps sync call via asyncio.to_thread."""
-        self._ensure_checkpointer()
-        return await asyncio.to_thread(self._checkpointer.get_tuple, config)
+        return await _run_checkpoint_io(self.get_tuple, config, _activity=self._checkpoint_activity_scope(config))
 
     async def aput(
         self,
@@ -1778,8 +1956,9 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         new_versions: Any,
     ) -> Any:
         """Async version of put. Wraps sync call via asyncio.to_thread."""
-        self._ensure_checkpointer()
-        return await asyncio.to_thread(self._checkpointer.put, config, checkpoint, metadata, new_versions)
+        return await _run_checkpoint_io(
+            self.put, config, checkpoint, metadata, new_versions, _activity=self._checkpoint_activity_scope(config)
+        )
 
     async def aput_writes(
         self,
@@ -1789,8 +1968,9 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         task_path: str = "",
     ) -> None:
         """Async version of put_writes. Wraps sync call via asyncio.to_thread."""
-        self._ensure_checkpointer()
-        await asyncio.to_thread(self._checkpointer.put_writes, config, writes, task_id, task_path)
+        await _run_checkpoint_io(
+            self.put_writes, config, writes, task_id, task_path, _activity=self._checkpoint_activity_scope(config)
+        )
 
     async def alist(
         self,
@@ -1801,9 +1981,9 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         limit: int | None = None,
     ) -> AsyncIterator[Any]:
         """Async version of list. Wraps sync iteration via asyncio.to_thread."""
-        self._ensure_checkpointer()
-        results = await asyncio.to_thread(
-            lambda: builtins.list(self._checkpointer.list(config, filter=filter, before=before, limit=limit))
+        results = await _run_checkpoint_io(
+            lambda: builtins.list(self.list(config, filter=filter, before=before, limit=limit)),
+            _activity=self._checkpoint_activity_scope(config),
         )
         for item in results:
             yield item
@@ -1836,9 +2016,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
     def get_thread_state(self, thread_id: str) -> ThreadState | None:
         """Get the latest state for a thread."""
-        self._ensure_checkpointer()
         config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
-        result = self._checkpointer.get_tuple(config)
+        result = self.get_tuple(config)
         if result is None:
             return None
         ts = result.checkpoint.get("ts")
@@ -1857,17 +2036,21 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         delete support — silently keeping data the caller asked to
         delete is not an acceptable fallback (privacy/retention).
         """
-        self._ensure_checkpointer()
-        if not hasattr(self._checkpointer, "delete_thread"):
-            raise NotImplementedError(
-                f"checkpointer {type(self._checkpointer).__name__!r} does not support "
-                f"delete_thread; thread {thread_id!r} was NOT deleted"
-            )
-        self._checkpointer.delete_thread(thread_id)
+        with self._checkpoint_operation({"configurable": {"thread_id": thread_id}}) as saver:
+            if not hasattr(saver, "delete_thread"):
+                raise NotImplementedError(
+                    f"checkpointer {type(saver).__name__!r} does not support "
+                    f"delete_thread; thread {thread_id!r} was NOT deleted"
+                )
+            saver.delete_thread(thread_id)
 
     async def adelete_thread(self, thread_id: str) -> None:
         """Async version of delete_thread. Wraps sync call via asyncio.to_thread."""
-        await asyncio.to_thread(self.delete_thread, thread_id)
+        await _run_checkpoint_io(
+            self.delete_thread,
+            thread_id,
+            _activity=self._checkpoint_activity_scope({"configurable": {"thread_id": thread_id}}),
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers
