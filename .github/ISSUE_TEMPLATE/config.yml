@@ -1,8 +1,14 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Security advisory
+  - name: GitHub Discussions (Q&A, Bad Cases & Roadmap) / 社区讨论、Bad Case 与路线图
+    url: https://github.com/TencentCloud/octop-memory/discussions
+    about: Ask usage questions, discuss unconfirmed bad cases, vote on the public roadmap, or join the Memory Officers program / 使用问答、未确认 Bad Case 讨论、路线图投票与「记忆官」招募
+  - name: Discord Community / Discord 实时交流群
+    url: https://discord.gg/QnWdhJxq9h
+    about: Real-time discussion with maintainers and the Octop ecosystem community / 与维护者及 Octop 生态开发者实时交流
+  - name: Security advisory / 安全漏洞私密报告
     url: https://github.com/TencentCloud/octop-memory/security/policy
-    about: Report security vulnerabilities privately (do not open a public issue)
-  - name: Contributing guide
-    url: https://github.com/TencentCloud/octop-memory/blob/main/CONTRIBUTING.md
-    about: Development setup, branching, and release workflow
+    about: Report security vulnerabilities privately (do not open a public issue) / 请私密报告安全漏洞，勿提交公开 Issue
+  - name: Contributing guide / 贡献指南
+    url: https://github.com/TencentCloud/octop-memory/blob/develop/CONTRIBUTING.md
+    about: 5-minute external quick path, development setup, and release workflow / 5 分钟外部贡献快速路径、本地开发与发布流程

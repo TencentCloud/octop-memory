@@ -1,0 +1,79 @@
+name: Bug report / 缺陷反馈
+description: Report a defect or unexpected behavior in octop-memory / 反馈 Bug 或不符合预期的行为
+title: "[bug] "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please sanitize logs, credentials, and personal paths before submitting.
+        For general usage questions, please use [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions).
+
+        感谢反馈问题！提交前请先脱敏日志、密钥与个人路径；日常使用咨询欢迎前往 [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened? / 问题描述与期望行为
+      description: Clear description of the bug and what you expected instead. / 请清晰描述实际现象，以及你期望的结果。
+      placeholder: |
+        Actual / 实际现象: ...
+        Expected / 期望行为: ...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      description: Minimal commands, Python snippet, or MCP call with synthetic data. / 请提供最小复现命令、Python 代码片段或 MCP 调用（使用脱敏/合成数据）。
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: octop-memory version / 版本号
+      placeholder: e.g. 1.0.7 or commit SHA / 例如 1.0.7 或提交哈希
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Storage backend / 存储后端
+      options:
+        - SQLite
+        - PostgreSQL
+        - Both SQLite and PostgreSQL / 两者均复现
+        - Not applicable / 不涉及
+    validations:
+      required: true
+  - type: dropdown
+    id: integration
+    attributes:
+      label: Integration surface / 接入方式
+      options:
+        - Python API (Memory / MemoryService)
+        - Standalone HTTP MCP server (octop-memory serve)
+        - Terminal hooks (Claude Code / Codex / Cursor / Kiro / DSH)
+        - CLI (octop-memory)
+        - OpenClaw plugin
+        - Hermes plugin
+        - JSON-RPC bridge
+        - Octop / octop-harness
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs / traceback（脱敏日志或报错栈）
+      description: Remove credentials, personal paths, and private memory content. / 请移除密钥、个人路径与隐私记忆内容。
+      render: shell
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission check / 提交前确认
+      options:
+        - label: I have removed personal data, secrets, and real database files. / 我已清理个人隐私、密钥及真实数据库文件。
+          required: true
