@@ -10,14 +10,15 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_FILES = [
+    ROOT / "ACKNOWLEDGMENTS.md",
     ROOT / "AGENTS.md",
+    ROOT / "CODE_OF_CONDUCT.md",
     ROOT / "CONTRIBUTING.md",
     ROOT / "README.md",
     ROOT / "README_CN.md",
     *sorted((ROOT / "docs").glob("*.md")),
     *sorted((ROOT / "docs" / "agent").glob("*.md")),
-    ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.md",
-    ROOT / ".github" / "ISSUE_TEMPLATE" / "feature_request.md",
+    *sorted((ROOT / ".github" / "ISSUE_TEMPLATE").glob("*.yml")),
     ROOT / ".github" / "pull_request_template.md",
     ROOT / "plugins" / "openclaw" / "octopmemory" / "README.md",
     ROOT / "plugins" / "hermes" / "octopmemory" / "README.md",

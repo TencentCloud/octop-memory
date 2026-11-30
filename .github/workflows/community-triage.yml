@@ -1,0 +1,199 @@
+name: Community Triage & Welcome
+
+on:
+  issues:
+    types: [opened]
+  pull_request_target:
+    types: [opened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  triage-issue:
+    name: Auto-label & welcome new issue
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const author = issue.user?.login || '';
+            if (issue.user?.type === 'Bot' || author.endsWith('[bot]')) return;
+
+            const assoc = issue.author_association || 'NONE';
+            const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc);
+            const text = `${issue.title || ''}\n${issue.body || ''}`.toLowerCase();
+            const hasChinese = /[\u4e00-\u9fff]/.test(`${issue.title || ''} ${issue.body || ''}`);
+
+            // Fetch existing repository labels so we never fail on missing labels
+            const repoLabels = await github.paginate(github.rest.issues.listLabelsForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 100,
+            });
+            const existingNames = new Set(repoLabels.map((l) => l.name));
+
+            const candidateLabels = new Set();
+            if (!isMaintainer) candidateLabels.add('needs-triage');
+
+            const rules = [
+              { label: 'area:recall', pattern: /\b(recall|fts|search|ranking|prefetch|atom_only|episode)\b|召回|检索|搜索|问句/ },
+              { label: 'area:extraction', pattern: /\b(extract|candidate|promotion|conflict|supersede|entity\s*page|dream)\b|提炼|抽取|候选|晋升|冲突/ },
+              { label: 'area:storage', pattern: /\b(sqlite|postgres|postgresql|checkpoint|vacuum|gc|hmpkg|portable|migration|schema)\b|存储|清理|迁移|数据库/ },
+              { label: 'area:mcp-server', pattern: /\b(mcp|serve|token|space|admin\s*api|omcp_)\b|独立服务/ },
+              { label: 'area:cli', pattern: /\b(cli|octop-memory\s+--|command)\b|命令行/ },
+              { label: 'plugin:harness', pattern: /\b(claude\s*code|cursor|codex|kiro|dsh|octop-memory-harness)\b/ },
+              { label: 'plugin:openclaw', pattern: /\bopenclaw\b/ },
+              { label: 'plugin:hermes', pattern: /\bhermes\b/ },
+              { label: 'documentation', pattern: /\b(readme|wiki|docs|typo|documentation)\b|文档/ },
+              { label: 'bad-case', pattern: /\[bad-case\]|\bbad\s*case\b|健忘|乱记|召回失败|漏召回/ },
+            ];
+
+            for (const rule of rules) {
+              if (rule.pattern.test(text)) candidateLabels.add(rule.label);
+            }
+
+            const existingOnIssue = new Set((issue.labels || []).map((l) => l.name));
+            const labelsToAdd = [...candidateLabels].filter(
+              (name) => existingNames.has(name) && !existingOnIssue.has(name)
+            );
+
+            if (labelsToAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: labelsToAdd,
+              });
+            }
+
+            // Welcome first-time external contributors (avoid spamming repeat reporters)
+            if (isMaintainer) return;
+            const priorIssues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              creator: author,
+              state: 'all',
+              per_page: 2,
+            });
+            if (priorIssues.data.length > 1) return;
+
+            const isBadCase = existingOnIssue.has('bad-case') || candidateLabels.has('bad-case');
+
+            const zhBody = isBadCase
+              ? `你好 @${author} 👋 非常感谢提交 **Bad Case Report**！\n\n` +
+                `维护者通常会在 **48 小时内** 完成初审与复现。如果该案例被采纳进官方评测/回归测试集（打上 \`eval-adopted\` 标签），我们会在 \`CHANGELOG.md\` 和 [ACKNOWLEDGMENTS.md](https://github.com/TencentCloud/octop-memory/blob/main/ACKNOWLEDGMENTS.md) 中署名致谢 🐙\n\n` +
+                `- 💡 讨论调优、Bad Case 交流与 Roadmap 投票：[GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
+                `- 💬 实时交流：[Discord](https://discord.gg/QnWdhJxq9h)`
+              : `你好 @${author} 👋 欢迎来到 **Octop Memory**！感谢提交你的第一个 Issue。\n\n` +
+                `维护者通常会在 **48 小时内** 进行分类和回复。如果方便，欢迎补充复现步骤或脱敏样例，能帮我们更快定位。\n\n` +
+                `- 💡 使用问答、Bad Case 讨论与公开路线图：[GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
+                `- 💬 实时交流：[Discord](https://discord.gg/QnWdhJxq9h)`;
+
+            const enBody = isBadCase
+              ? `Hi @${author} 👋 Thanks for submitting a **Bad Case Report**!\n\n` +
+                `Maintainers typically triage new bad cases within **48 hours**. Accepted sanitized cases (labeled \`eval-adopted\`) are added to our regression/evaluation suite with credit in \`CHANGELOG.md\` and [ACKNOWLEDGMENTS.md](https://github.com/TencentCloud/octop-memory/blob/main/ACKNOWLEDGMENTS.md) 🐙\n\n` +
+                `- 💡 Open tuning discussions & public roadmap: [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
+                `- 💬 Real-time chat: [Discord](https://discord.gg/QnWdhJxq9h)`
+              : `Hi @${author} 👋 Welcome to **Octop Memory**, and thanks for opening your first issue!\n\n` +
+                `Maintainers typically triage new issues within **48 hours**. Any minimal reproduction or sanitized example helps us respond faster.\n\n` +
+                `- 💡 Q&A, bad case discussions & public roadmap: [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
+                `- 💬 Real-time chat: [Discord](https://discord.gg/QnWdhJxq9h)`;
+
+            const body = hasChinese ? `${zhBody}\n\n---\n\n${enBody}` : `${enBody}\n\n---\n\n${zhBody}`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body,
+            });
+
+  welcome-pr:
+    name: Welcome new PR & check target branch
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const author = pr.user?.login || '';
+            if (pr.user?.type === 'Bot' || author.endsWith('[bot]')) return;
+
+            const assoc = pr.author_association || 'NONE';
+            const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc);
+            const baseBranch = pr.base?.ref || '';
+            const headBranch = pr.head?.ref || '';
+            const isReleaseOrHotfix = /^(release\/|hotfix\/)/.test(headBranch);
+            const wrongBase = baseBranch === 'main' && !isReleaseOrHotfix;
+
+            // Check if first-time PR author
+            let isFirstPr = false;
+            if (!isMaintainer) {
+              const prior = await github.rest.search.issuesAndPullRequests({
+                q: `repo:${context.repo.owner}/${context.repo.repo} is:pr author:${author}`,
+                per_page: 2,
+              });
+              isFirstPr = (prior.data.total_count || 0) <= 1;
+            }
+
+            if (!isFirstPr && !wrongBase) return;
+
+            const lines = [];
+            if (isFirstPr) {
+              lines.push(
+                `Hi @${author} 👋 Thanks for opening your first pull request to **Octop Memory**!`,
+                '',
+                '- Maintainers will review your PR and approve CI runs for first-time contributors.',
+                '- You do **not** need to update internal `docs/agent/*` files or the GitHub Wiki yourself — maintainers will help sync those during review.',
+                '- Quick checklist: run `make all` locally and include synthetic behavior tests where applicable ([CONTRIBUTING.md](https://github.com/TencentCloud/octop-memory/blob/develop/CONTRIBUTING.md#quick-path-for-external-contributors)).',
+                ''
+              );
+            }
+            if (wrongBase) {
+              lines.push(
+                '> **Branch tip / 分支提示:** Feature and fix PRs target the **`develop`** branch (`main` is reserved for `release/*` and `hotfix/*` merges). You can switch the base branch using the **Edit** button at the top right of this PR.',
+                ''
+              );
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body: lines.join('\n').trim(),
+            });
+
+  clear-needs-triage:
+    name: Clear needs-triage on maintainer response
+    if: github.event_name == 'issue_comment' && !github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const comment = context.payload.comment;
+            const issue = context.payload.issue;
+            const assoc = comment.author_association || 'NONE';
+            const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc);
+            if (!isMaintainer) return;
+
+            const hasNeedsTriage = (issue.labels || []).some((l) => l.name === 'needs-triage');
+            if (!hasNeedsTriage) return;
+
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                name: 'needs-triage',
+              });
+            } catch (err) {
+              if (err.status !== 404) throw err;
+            }

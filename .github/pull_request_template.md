@@ -2,9 +2,9 @@
 
 <!-- What does this PR change and why? -->
 
-## Clarification and acceptance
+## Related issue / context
 
-<!-- Link the Issue or, for code-related work, docs/agent/HANDOFF.md task. State agreed scope, acceptance results and unresolved questions. -->
+<!-- Link the Issue or Discussion (e.g. Fixes #123). External first-time contributors do NOT need to edit docs/agent/HANDOFF.md or Wiki — maintainers will help sync those during review. -->
 
 ## Target branch
 
@@ -16,8 +16,8 @@
 - [ ] Bug fix
 - [ ] New feature
 - [ ] Breaking change
-- [ ] Documentation
-- [ ] Refactor / chore
+- [ ] Documentation / examples
+- [ ] Refactor / chore / CI
 - [ ] Release / hotfix
 
 ## Test plan
@@ -25,11 +25,11 @@
 <!-- How did you verify this? Include commands run (e.g. `make all`). -->
 
 - [ ] `make all` passes locally
-- [ ] Added/updated tests
+- [ ] Added/updated behavior tests with synthetic data
 
 ## Checklist
 
 - [ ] PR title is in English (unless another language was explicitly requested)
 - [ ] Updated `CHANGELOG.md` (if user-facing)
-- [ ] README / docs / HANDOFF updated (if needed)
-- [ ] GitHub Wiki synchronized for `docs/` issue/status/risk/plan changes; pending work clearly distinguished from released behavior
+- [ ] Updated affected user docs (`README.md` / `README_CN.md` / `docs/integrations*.md`, if needed)
+- [ ] *(Maintainers / coding agents)* Synchronized `docs/agent/*` and GitHub Wiki when architecture, risks, or public contracts changed
