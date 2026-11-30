@@ -7,7 +7,7 @@ Implements the cleanup rules from design doc §17 plus journal retention
 |-------------------------------------|-----------|-----------------|
 | ``rejected`` candidate              | 30 days   | DELETE          |
 | ``deprecated`` atom (superseded)    | 90 days   | DELETE          |
-| Raw event with no atom referencing it | 180 days | DELETE         |
+| Raw event without an Atom, Candidate or Episode reference | 180 days | DELETE         |
 | Pipeline journal (``extract_run``,  | 14 days   | DELETE          |
 | ``gc_*``, ``page_regen*``,          |           | (not journaled) |
 | ``consolidate``)                    |           |                 |
@@ -85,6 +85,7 @@ class GcStats:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     dry_run: bool = False
+    stale_leaves_deleted: int = 0
 
     @property
     def total_deleted(self) -> int:
@@ -93,6 +94,7 @@ class GcStats:
             + self.deprecated_atoms_deleted
             + self.orphan_raw_events_deleted
             + self.journal_rows_deleted
+            + self.stale_leaves_deleted
         )
 
 
@@ -115,15 +117,16 @@ def run_gc(
 ) -> GcStats:
     """Run one full GC pass over the namespace.
 
-    Four sub-passes execute in this order, each capped by
+    Retention passes execute in this order, each capped by
     ``max_rows_per_pass``:
 
     1. Rejected candidates older than ``rejected_candidate_days``.
-    2. Deprecated atoms older than ``deprecated_atom_days``.
-    3. Orphan raw events (no atom or candidate references them) older than
+    2. Stale atom leaves left by older writers.
+    3. Deprecated atoms older than ``deprecated_atom_days``.
+    4. Raw events without an Atom, Candidate or Episode reference older than
        ``orphan_raw_days``. Skipped when ``include_orphan_raw`` is
        false (startup compact — that pass used to load every raw row).
-    4. Pipeline journal rows older than ``journal_pipeline_days``.
+    5. Pipeline journal rows older than ``journal_pipeline_days``.
        This pass does not write journal.
 
     Set ``dry_run=True`` to count without deleting; useful for the
@@ -154,6 +157,11 @@ def run_gc(
         limit=max_rows_per_pass,
         dry_run=dry_run,
     )
+
+    # Custom backends implementing the original retention contract still run their existing passes.
+    repair_leaves = getattr(backend, "delete_stale_atom_leaves", None)
+    if callable(repair_leaves):
+        stats.stale_leaves_deleted = repair_leaves(limit=max_rows_per_pass, dry_run=dry_run)
 
     atom_cutoff = cutoff_now - timedelta(days=deprecated_atom_days)
     stats.deprecated_atoms_deleted = _gc_deprecated_atoms(

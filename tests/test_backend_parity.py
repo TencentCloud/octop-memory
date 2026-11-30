@@ -2483,6 +2483,72 @@ def test_codex_reconciles_only_durable_evidence(backend: Any) -> None:
 class TestLifecycleGcParity:
     """Lifecycle GC runs identically on SQLite and PostgreSQL."""
 
+    def test_episode_evidence_survives_orphan_gc(self, backend: Any) -> None:
+        from octop_memory.pipeline.lifecycle import run_gc
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        old = _now() - timedelta(days=200)
+        ids = ("quote-only", "list-only", "also-listed", "orphan")
+        memory.add_raw_batch([_make_raw(id=key, timestamp=old, content=key) for key in ids])
+        memory.add_episodes([_make_episode(quote_event_id=ids[0], raw_event_ids=list(ids[1:3]))])
+
+        assert run_gc(memory, dry_run=True).orphan_raw_events_deleted == 1
+        assert memory.get_raw("orphan") is not None
+        assert run_gc(memory).orphan_raw_events_deleted == 1
+        assert memory.get_raw("orphan") is None
+        for key in ids[:3]:
+            assert memory.get_raw(key).content == key
+        assert run_gc(memory).total_deleted == 0
+
+    def test_deprecate_unlinks_leaf_in_same_transaction(self, backend: Any) -> None:
+        memory = Memory(namespace=backend._ns, backend=backend)
+        leaf = memory.store("retired fact", topic="architecture")
+        live = memory.store("live fact", topic="architecture")
+        with pytest.raises(RuntimeError, match="rollback"), backend.transaction():
+            assert memory.deprecate_atom(leaf.atom_id)
+            assert memory.get(leaf.id) is None
+            raise RuntimeError("rollback")
+        assert memory.get(leaf.id).content == "retired fact"
+        assert memory.get_atom(leaf.atom_id).deprecated_at is None
+        assert memory.deprecate_atom(leaf.atom_id)
+        assert not memory.deprecate_atom(leaf.atom_id)
+        assert memory.get_atom(leaf.atom_id).deprecated_at is not None
+        assert memory.get(leaf.id) is None
+        assert backend.get_node_by_atom_id(leaf.atom_id) is None
+        assert leaf.id not in {n.id for n in backend.get_children(leaf.parent_id)}
+        assert {n.id for n in memory.get_tree() if n.level == "leaf"} == {live.id}
+
+    def test_gc_repairs_legacy_leaves_in_batches(self, backend: Any) -> None:
+        from dataclasses import replace
+
+        from octop_memory.pipeline.lifecycle import run_gc
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        live = memory.store("still active")
+        old = _now() - timedelta(days=200)
+        memory.add_atom(_make_atom(id="archived", deprecated_at=old))
+        # Recreate a pre-fix store, including leaves whose atoms were already purged.
+        for atom_id in ("archived", "missing-1", "missing-2"):
+            if backend.get_node_by_atom_id(atom_id) is None:
+                backend.save_node(replace(live, id=atom_id, atom_id=atom_id))
+
+        before = {n.id for n in memory.get_tree()}
+        preview = run_gc(memory, dry_run=True, max_rows_per_pass=1)
+        assert preview.stale_leaves_deleted == 1
+        assert before == {n.id for n in memory.get_tree()}
+        with pytest.raises(RuntimeError, match="rollback"), backend.transaction():
+            run_gc(memory, max_rows_per_pass=1)
+            raise RuntimeError("rollback")
+        assert before == {n.id for n in memory.get_tree()}
+        assert memory.get_atom("archived") is not None
+        first = run_gc(memory, max_rows_per_pass=1)
+        assert first.deprecated_atoms_deleted == 1
+        assert backend.get_node_by_atom_id("archived") is None
+        for _ in range(3):
+            run_gc(memory, max_rows_per_pass=1)
+        assert {n.id for n in memory.get_tree() if n.level == "leaf"} == {live.id}
+        assert run_gc(memory).total_deleted == 0
+
     def test_gc_deletes_expired_and_keeps_recent_and_referenced(self, backend: Any) -> None:
         from octop_memory.pipeline.lifecycle import run_gc
 
@@ -2866,6 +2932,24 @@ def test_postgres_gc_isolates_namespaces(postgres_dsn: str) -> None:
                 JournalEntry(id="shared-journal", timestamp=old, action="extract_run", actor="auto", note="old")
             )
 
+        # An Episode in B must not protect either raw row in A. A stale leaf in A
+        # must not unlink a same-ID leaf in B.
+        for mem in (mem_a, mem_b):
+            mem.add_raw_batch([_make_raw(id=k, timestamp=old) for k in ("ep-quote", "ep-list")])
+            mem.backend.save_node(
+                MemoryNode(
+                    id="legacy",
+                    level="leaf",
+                    atom_id="historical",
+                    parent_id=None,
+                    content="",
+                    topic=None,
+                    conversation_id=None,
+                    created_at=old,
+                    updated_at=old,
+                )
+            )
+        mem_b.add_episodes([_make_episode(quote_event_id="ep-quote", raw_event_ids=["ep-list"])])
         mem_b.add_atom(
             _make_atom(
                 id="b-live-atom",
@@ -2880,7 +2964,9 @@ def test_postgres_gc_isolates_namespaces(postgres_dsn: str) -> None:
         stats_a = run_gc(mem_a, now=now)
         assert stats_a.rejected_candidates_deleted == 1
         assert stats_a.deprecated_atoms_deleted == 1
-        assert stats_a.orphan_raw_events_deleted == 1
+        assert stats_a.orphan_raw_events_deleted == 3
+        assert mem_a.get("legacy") is None
+        assert mem_b.get("legacy") is not None
         assert stats_a.journal_rows_deleted == 1
 
         # ns_b must remain completely untouched.
@@ -2895,6 +2981,7 @@ def test_postgres_gc_isolates_namespaces(postgres_dsn: str) -> None:
         assert stats_b.rejected_candidates_deleted == 1
         assert stats_b.deprecated_atoms_deleted == 1
         assert stats_b.orphan_raw_events_deleted == 0
+        assert mem_b.get_raw("ep-quote") and mem_b.get_raw("ep-list")
         assert stats_b.journal_rows_deleted == 1
         assert mem_b.get_raw("shared-raw") is not None
     finally:

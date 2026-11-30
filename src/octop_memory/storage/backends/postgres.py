@@ -1650,11 +1650,16 @@ class PostgresMemoryBackend:
     def deprecate_atom(self, atom_id: str, *, deprecated_at: datetime) -> bool:
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE atoms SET deprecated_at = %s WHERE namespace = %s AND id = %s",
+                "UPDATE atoms SET deprecated_at = %s WHERE namespace = %s AND id = %s AND deprecated_at IS NULL",
                 (deprecated_at, self._ns, atom_id),
             )
-            count = _rowcount(cur.rowcount)
-        return count > 0
+            if not cur.rowcount:
+                return False
+            cur.execute(
+                "DELETE FROM memory_nodes WHERE namespace = %s AND level = 'leaf' AND atom_id = %s",
+                (self._ns, atom_id),
+            )
+        return True
 
     def search_atoms(
         self,
@@ -2519,11 +2524,32 @@ class PostgresMemoryBackend:
                 row = cur.fetchone()
                 return int(row["n"]) if row else 0
             cur.execute(
-                f"DELETE FROM atoms WHERE (namespace, id) IN ({subquery})",
+                f"""WITH purged AS (
+                        DELETE FROM atoms WHERE (namespace, id) IN ({subquery}) RETURNING namespace, id
+                    ), unlinked AS (
+                        DELETE FROM memory_nodes n USING purged p
+                        WHERE n.namespace = p.namespace AND n.level = 'leaf' AND n.atom_id = p.id
+                    )
+                    SELECT count(*) AS n FROM purged""",
                 params,
             )
-            deleted = int(cur.rowcount)
-        return deleted
+            return int(cur.fetchone()["n"])
+
+    def delete_stale_atom_leaves(self, *, limit: int, dry_run: bool = False) -> int:
+        victims = """
+            SELECT n.namespace, n.id FROM memory_nodes n
+            WHERE n.namespace = %s AND n.level = 'leaf' AND n.atom_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM atoms a
+                WHERE a.namespace = n.namespace AND a.id = n.atom_id AND a.deprecated_at IS NULL
+            ) ORDER BY n.id LIMIT %s
+        """
+        params = (self._ns, max(0, limit))
+        with self._cursor() as cur:
+            if dry_run:
+                cur.execute(f"SELECT COUNT(*) AS n FROM ({victims}) victims", params)
+                return int(cur.fetchone()["n"])
+            cur.execute(f"DELETE FROM memory_nodes WHERE (namespace, id) IN ({victims})", params)
+            return int(cur.rowcount)
 
     def delete_orphan_raw_events(
         self,
@@ -2535,30 +2561,17 @@ class PostgresMemoryBackend:
         if limit < 1:
             return 0
         cutoff = as_utc(before)
-        params = (self._ns, self._ns, self._ns, self._ns, self._ns, cutoff, limit)
+        params = (self._ns, self._ns, self._ns, self._ns, cutoff, limit)
         cte = """
-            WITH referenced AS (
-                SELECT quote_event_id AS raw_id
-                FROM atoms
-                WHERE namespace = %s AND quote_event_id IS NOT NULL AND quote_event_id <> ''
-                UNION
-                SELECT elem AS raw_id
-                FROM atoms,
-                     LATERAL jsonb_array_elements_text(
-                         CASE WHEN jsonb_typeof(raw_event_ids) = 'array' THEN raw_event_ids ELSE '[]'::jsonb END
-                     ) AS elem
-                WHERE namespace = %s AND elem <> ''
-                UNION
-                SELECT quote_event_id AS raw_id
-                FROM candidates
-                WHERE namespace = %s AND quote_event_id IS NOT NULL AND quote_event_id <> ''
-                UNION
-                SELECT elem AS raw_id
-                FROM candidates,
-                     LATERAL jsonb_array_elements_text(
-                         CASE WHEN jsonb_typeof(raw_event_ids) = 'array' THEN raw_event_ids ELSE '[]'::jsonb END
-                     ) AS elem
-                WHERE namespace = %s AND elem <> ''
+            WITH citations AS (
+                SELECT quote_event_id, raw_event_ids FROM atoms WHERE namespace = %s
+                UNION ALL SELECT quote_event_id, raw_event_ids FROM candidates WHERE namespace = %s
+                UNION ALL SELECT quote_event_id, raw_event_ids FROM episodes WHERE namespace = %s
+            ), referenced AS (
+                SELECT quote_event_id AS raw_id FROM citations WHERE quote_event_id IS NOT NULL
+                UNION SELECT elem FROM citations, LATERAL jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(raw_event_ids) = 'array' THEN raw_event_ids ELSE '[]'::jsonb END
+                ) AS elem
             ),
             victims AS (
                 SELECT r.namespace, r.id

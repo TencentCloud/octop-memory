@@ -13,7 +13,7 @@ review parity when extending an API.
 
 ## ADR-002: RawEvent is evidence for derived memory (Accepted)
 
-L0 is append-only; Candidates/AtomCards retain raw references and verbatim quotations for tracing and re-extraction.
+L0 records supply original evidence. Candidates, AtomCards and Episodes retain their referenced raw events through lifecycle GC. An Episode may outlive the raw retention window, so its source records can remain for its lifetime.
 Model rewrites do not replace valuable originals. Cost: evidence storage and privacy retention require separate management;
 review them when changing retention.
 Raw recall indexes a text projection that removes serialized image blocks and attachment placeholders before ranking.

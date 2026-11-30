@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
+- 废弃 Atom 时立即移除其树叶。GC 分批修复旧树叶，并保留同一命名空间中 Episode 引用的原始事件。
+
 - `run_gc()` 的被拒候选与已停用 Atom 清理改为在数据库侧按时间条件过滤并升序限流，修复活跃或新记录数量超过 `max_rows_per_pass` 时旧记录无法被清理的问题。
 
 ## [1.0.7] - 2026-11-26

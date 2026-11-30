@@ -644,7 +644,7 @@ class MemoryBackend(Protocol):
     ) -> int:
         """Delete up to ``limit`` unreferenced raw events with ``timestamp < before``.
 
-        Excludes raw events referenced by any atom or candidate in the same
+        Excludes raw events referenced by any atom, candidate or episode in the same
         namespace. Must not hydrate ``content`` / ``payload`` blobs.
         ``dry_run`` counts without deleting. Returns the row count.
         """

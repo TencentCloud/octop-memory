@@ -71,6 +71,7 @@ def run_cmd(
     label = "(dry run) would delete" if stats.dry_run else "deleted"
     click.echo(f"{label}:")
     click.echo(f"  rejected_candidates : {stats.rejected_candidates_deleted}")
+    click.echo(f"  stale_tree_leaves   : {stats.stale_leaves_deleted}")
     click.echo(f"  deprecated_atoms    : {stats.deprecated_atoms_deleted}")
     click.echo(f"  orphan_raw_events   : {stats.orphan_raw_events_deleted}")
     click.echo(f"  journal_rows        : {stats.journal_rows_deleted}")
@@ -82,6 +83,7 @@ def _stats_to_json(stats: GcStats) -> str:
         {
             "dry_run": stats.dry_run,
             "rejected_candidates_deleted": stats.rejected_candidates_deleted,
+            "stale_leaves_deleted": stats.stale_leaves_deleted,
             "deprecated_atoms_deleted": stats.deprecated_atoms_deleted,
             "orphan_raw_events_deleted": stats.orphan_raw_events_deleted,
             "journal_rows_deleted": stats.journal_rows_deleted,

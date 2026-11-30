@@ -83,18 +83,6 @@ def locked_sqlite_operation[**P, R](
     return guarded
 
 
-def _json_id_list(raw: str | None) -> list[str]:
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(parsed, list):
-        return []
-    return [item for item in parsed if isinstance(item, str) and item]
-
-
 class SqliteMemoryBackend:
     """Memory backend using SQLite + FTS5.
 
@@ -1446,12 +1434,15 @@ class SqliteMemoryBackend:
     @locked_sqlite_operation
     def deprecate_atom(self, atom_id: str, *, deprecated_at: datetime) -> bool:
         ns = self._ns
-        cur = self._conn.execute(
-            f"UPDATE {ns}_atoms SET deprecated_at = ? WHERE id = ?",
-            (deprecated_at.isoformat(), atom_id),
-        )
-        self._commit()
-        return cur.rowcount > 0
+        with self.transaction():
+            cur = self._conn.execute(
+                f"UPDATE {ns}_atoms SET deprecated_at = ? WHERE id = ? AND deprecated_at IS NULL",
+                (deprecated_at.isoformat(), atom_id),
+            )
+            if not cur.rowcount:
+                return False
+            self._conn.execute(f"DELETE FROM {ns}_memory_nodes WHERE level = 'leaf' AND atom_id = ?", (atom_id,))
+            return True
 
     @locked_sqlite_operation
     def find_atom_by_signature(self, sig: str) -> AtomCard | None:
@@ -2343,7 +2334,26 @@ class SqliteMemoryBackend:
         if dry_run:
             row = self._conn.execute(f"SELECT COUNT(*) FROM ({subquery})", params).fetchone()
             return int(row[0]) if row else 0
-        cur = self._conn.execute(f"DELETE FROM {ns}_atoms WHERE id IN ({subquery})", params)
+        with self.transaction():
+            self._conn.execute(
+                f"DELETE FROM {ns}_memory_nodes WHERE level = 'leaf' AND atom_id IN ({subquery})", params
+            )
+            cur = self._conn.execute(f"DELETE FROM {ns}_atoms WHERE id IN ({subquery})", params)
+            return int(cur.rowcount)
+
+    @locked_sqlite_operation
+    def delete_stale_atom_leaves(self, *, limit: int, dry_run: bool = False) -> int:
+        ns = self._ns
+        victims = f"""
+            SELECT n.id FROM {ns}_memory_nodes n
+            WHERE n.level = 'leaf' AND n.atom_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM {ns}_atoms a WHERE a.id = n.atom_id AND a.deprecated_at IS NULL
+            ) ORDER BY n.id LIMIT ?
+        """
+        params = (max(0, limit),)
+        if dry_run:
+            return int(self._conn.execute(f"SELECT COUNT(*) FROM ({victims})", params).fetchone()[0])
+        cur = self._conn.execute(f"DELETE FROM {ns}_memory_nodes WHERE id IN ({victims})", params)
         self._commit()
         return int(cur.rowcount)
 
@@ -2368,45 +2378,29 @@ class SqliteMemoryBackend:
         ):
             return 0
 
-        referenced: set[str] = set()
-        for row in self._conn.execute(f"SELECT quote_event_id, raw_event_ids FROM {ns}_atoms"):
-            quote_id = row["quote_event_id"]
-            if quote_id:
-                referenced.add(str(quote_id))
-            referenced.update(_json_id_list(row["raw_event_ids"]))
-        for row in self._conn.execute(f"SELECT quote_event_id, raw_event_ids FROM {ns}_candidates"):
-            quote_id = row["quote_event_id"]
-            if quote_id:
-                referenced.add(str(quote_id))
-            referenced.update(_json_id_list(row["raw_event_ids"]))
-
-        victims: list[str] = []
-        for row in self._conn.execute(
-            f"SELECT id FROM {ns}_raw_events WHERE timestamp < ? ORDER BY timestamp ASC, id ASC",
-            (cutoff_iso,),
-        ):
-            raw_id = str(row["id"])
-            if raw_id in referenced:
-                continue
-            victims.append(raw_id)
-            if len(victims) >= limit:
-                break
-
-        if dry_run or not victims:
-            return len(victims)
-
-        deleted = 0
-        chunk_size = 500
-        for start in range(0, len(victims), chunk_size):
-            batch = victims[start : start + chunk_size]
-            placeholders = ",".join("?" * len(batch))
-            cur = self._conn.execute(
-                f"DELETE FROM {ns}_raw_events WHERE id IN ({placeholders})",
-                batch,
+        # The reference snapshot and deletion share one SQL statement across all writers.
+        victims = f"""
+            WITH citations AS (
+                SELECT quote_event_id, raw_event_ids FROM {ns}_atoms
+                UNION ALL SELECT quote_event_id, raw_event_ids FROM {ns}_candidates
+                UNION ALL SELECT quote_event_id, raw_event_ids FROM {ns}_episodes
+            ), referenced(id) AS (
+                SELECT quote_event_id FROM citations WHERE quote_event_id IS NOT NULL
+                UNION SELECT j.value FROM citations, json_each(
+                    CASE WHEN json_valid(raw_event_ids) THEN
+                        CASE WHEN json_type(raw_event_ids) = 'array' THEN raw_event_ids END
+                    END
+                ) j WHERE j.type = 'text'
             )
-            deleted += int(cur.rowcount)
+            SELECT id FROM {ns}_raw_events WHERE timestamp < ? AND id NOT IN (SELECT id FROM referenced)
+            ORDER BY timestamp, id LIMIT ?
+        """
+        params = (cutoff_iso, limit)
+        if dry_run:
+            return int(self._conn.execute(f"SELECT COUNT(*) FROM ({victims})", params).fetchone()[0])
+        cur = self._conn.execute(f"DELETE FROM {ns}_raw_events WHERE id IN ({victims})", params)
         self._commit()
-        return deleted
+        return int(cur.rowcount)
 
     @locked_sqlite_operation
     def get_meta(self, key: str) -> str | None:
