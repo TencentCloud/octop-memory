@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: GitHub Discussions (Q&A, Roadmap & Show and Tell)
+  - name: GitHub Discussions (Q&A, Bad Cases & Roadmap)
     url: https://github.com/TencentCloud/octop-memory/discussions
-    about: Ask usage questions, vote on the public roadmap, share integrations, or join the Memory Officers program
+    about: Ask usage questions, discuss unconfirmed bad cases, vote on the public roadmap, or join the Memory Officers program
   - name: Discord Community
     url: https://discord.gg/QnWdhJxq9h
     about: Real-time discussion with maintainers and the Octop ecosystem community

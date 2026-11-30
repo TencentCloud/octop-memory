@@ -16,7 +16,8 @@ changelog:
       labels:
         - "area:recall"
         - "area:extraction"
-        - "memory-case"
+        - "bad-case"
+        - "eval-adopted"
     - title: "💾 Storage & Maintenance"
       labels:
         - "area:storage"

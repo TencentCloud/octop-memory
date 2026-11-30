@@ -1,6 +1,6 @@
 # Acknowledgments
 
-Thank you to everyone who has helped build and improve **Octop Memory** — whether by contributing code and documentation, diagnosing subtle bugs, proposing architecture improvements, or sharing sanitized memory failure cases.
+Thank you to everyone who has helped build and improve **Octop Memory** — whether by contributing code and documentation, diagnosing subtle bugs, proposing architecture improvements, or submitting sanitized bad case reports.
 
 GitHub's [Contributors graph](https://github.com/TencentCloud/octop-memory/graphs/contributors) and automatic Release Notes track merged commits and PRs. This document additionally recognizes **PR contributors**, **issue reporters**, and **Octop Memory Officers (记忆官)** whose feedback shapes the project even when it does not show up as a commit.
 
@@ -31,16 +31,16 @@ Alphabetical list of contributors who filed actionable bug reports, root-cause a
 | [@HankGuo](https://github.com/HankGuo) | `memory_candidates` ignoring `session_id` filter ([#74](https://github.com/TencentCloud/octop-memory/issues/74)) |
 | [@henryZhouLikeStudy](https://github.com/henryZhouLikeStudy) | Candidate semantic deduplication and stable fingerprinting analysis ([#27](https://github.com/TencentCloud/octop-memory/issues/27)) |
 | [@leidake](https://github.com/leidake) | Unbounded extraction session batching & in-memory cursor restart bug ([#25](https://github.com/TencentCloud/octop-memory/issues/25)) |
-| [@ningblue](https://github.com/ningblue) | Interrogative recall failure case report ([#53](https://github.com/TencentCloud/octop-memory/issues/53)) |
+| [@ningblue](https://github.com/ningblue) | Interrogative recall bad case report ([#53](https://github.com/TencentCloud/octop-memory/issues/53)) |
 
-## Memory Failure Cases & Octop Memory Officers (记忆官)
+## Bad Case Contributors & Octop Memory Officers (记忆官)
 
-Sanitized real-world memory failure cases submitted via the [Memory Failure Case template](.github/ISSUE_TEMPLATE/memory_failure_case.yml) and adopted into our official regression suite (`evals/` / `tests/`) are credited here.
+Sanitized real-world bad cases submitted via the [Bad Case Report template](.github/ISSUE_TEMPLATE/bad_case_report.yml) (or promoted from [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)) and adopted into our official regression suite (`evals/` / `tests/`, labeled `eval-adopted`) are credited here.
 
-*No community-submitted eval cases have been merged yet — [submit the first sanitized case](https://github.com/TencentCloud/octop-memory/issues/new?template=memory_failure_case.yml) to join this section!*
+*No community-submitted eval cases have been merged yet — [submit the first Bad Case Report](https://github.com/TencentCloud/octop-memory/issues/new?template=bad_case_report.yml) to join this section!*
 
 ## Attribution Policy
 
 - **Merged PRs:** Credited in [CHANGELOG.md](CHANGELOG.md) (`by @username`), GitHub Release notes, and this file.
-- **Adopted issue reports & memory failure cases:** Credited in [CHANGELOG.md](CHANGELOG.md) when fixed or incorporated into `evals/`, and listed in this file.
+- **Adopted issue & bad case reports:** Credited in [CHANGELOG.md](CHANGELOG.md) when fixed or incorporated into `evals/`, and listed in this file.
 - **Updates & opt-out:** If your entry is missing, outdated, or you prefer to change or remove your listing, please open a PR or let a maintainer know.

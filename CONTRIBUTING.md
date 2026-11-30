@@ -1,7 +1,7 @@
 # Contributing
 
-Welcome! We appreciate bug reports, sanitized memory failure cases, documentation improvements, host integrations, and code PRs.
-Read the [README](README.md) ([中文](README_CN.md)) for an overview, and follow our [Code of Conduct](CODE_OF_CONDUCT.md).
+Welcome! We appreciate bug reports, sanitized bad case reports, documentation improvements, host integrations, and code PRs.
+Read the [README](README.md) ([Chinese](README_CN.md)) for an overview, and follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 Shared coding-agent rules live in [AGENTS.md](AGENTS.md). Host installation, configuration, and integration contracts
 are maintained in the [integration guide](docs/integrations.md) ([Chinese](docs/integrations_CN.md)).
 
@@ -17,7 +17,7 @@ If you are making your first contribution, you do **not** need to learn every in
 
 > **First-time PRs & internal docs:** External contributors submitting a focused bug fix, test, example, or doc update do **not** need to update `docs/agent/HANDOFF.md`, `PROJECT_MAP.md`, `README_AUDIT.md`, or the GitHub Wiki themselves — maintainers will help synchronize internal engineering docs and bilingual Wiki pages during review.
 >
-> **Recognition:** Merged PRs and adopted issue / memory-failure-case reports are credited inline in [CHANGELOG.md](CHANGELOG.md) and listed in [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md).
+> **Recognition:** Merged PRs and adopted issue / bad case reports are credited inline in [CHANGELOG.md](CHANGELOG.md) and listed in [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md).
 
 ## Getting started
 

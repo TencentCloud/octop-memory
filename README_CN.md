@@ -256,10 +256,10 @@ Candidate 不代表每条都需要人工审批：promotion 会按价值、证据
 
 ## 💬 社区与共建
 
-Octop Memory 正在开源演进中——无论是反馈“健忘 / 乱记”的真实案例、给新 Agent 写适配插件，还是参与 Roadmap 投票，都非常欢迎你加入：
+Octop Memory 正在开源演进中——无论是提交记忆 Bad Case Report、给新 Agent 写适配插件，还是参与 Roadmap 投票，都非常欢迎你加入：
 
-- **💡 [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)** — 问答交流、公开 Roadmap 投票、宿主玩法分享，以及加入 **「Octop 记忆官」** 共建计划。
-- **🧪 [提交记忆翻车案例](https://github.com/TencentCloud/octop-memory/issues/new?template=memory_failure_case.yml)** — 遇到 Agent 健忘、乱记、问句搜不到或冲突没更新？提交脱敏案例，采纳后将直接沉淀进官方评测回归集并在 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md) 中署名致谢！
+- **💡 [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)** — 问答交流、未确认 Bad Case 讨论与调优、公开 Roadmap 投票、宿主玩法分享，以及加入 **「Octop 记忆官」** 共建计划。
+- **🧪 [提交 Bad Case Report](https://github.com/TencentCloud/octop-memory/issues/new?template=bad_case_report.yml)** — 遇到可复现的漏召回、噪音注入、冲突未更新或提炼偏差？提交脱敏的 Bad Case Report（`bad-case` 标签），采纳进官方评测回归集（`eval-adopted`）后将在 [CHANGELOG.md](CHANGELOG.md) 与 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md) 中署名致谢！
 - **🎯 [新手友好任务（Good First Issues）](https://github.com/TencentCloud/octop-memory/labels/good%20first%20issue)** — 适合首次参与开源贡献的小步任务。
 - **💬 [Discord 社区](https://discord.gg/QnWdhJxq9h)** — 加入 Octop 生态 Discord 与开发者实时交流。
 - **📱 客户企业微信交流群** — 扫码入群，与维护者和记忆官们直接交流：
@@ -292,7 +292,7 @@ PostgreSQL 行为测试需通过 `TEST_POSTGRES_DSN` 连接真实测试服务；
 
 ### 贡献者与致谢
 
-感谢所有通过 PR、Issue 反馈、设计讨论和记忆翻车案例参与共建 Octop Memory 的开发者！完整致谢名单（含提 Issue 与非代码贡献者）见 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)，各版本逐条致谢见 [CHANGELOG.md](CHANGELOG.md)。
+感谢所有通过 PR、Issue 反馈、设计讨论和 Bad Case Report 参与共建 Octop Memory 的开发者！完整致谢名单（含提 Issue 与非代码贡献者）见 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)，各版本逐条致谢见 [CHANGELOG.md](CHANGELOG.md)。
 
 <a href="https://github.com/TencentCloud/octop-memory/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=TencentCloud/octop-memory" alt="Octop Memory contributors" />

@@ -256,10 +256,10 @@ Candidates do not all require human approval: promotion checks value, evidence, 
 
 ## 💬 Community & ecosystem
 
-We are building Octop Memory in the open — whether you want to share a tricky memory failure case, connect a new agent host, or vote on the roadmap, you are very welcome here:
+We are building Octop Memory in the open — whether you want to submit a reproducible bad case report, connect a new agent host, or vote on the roadmap, you are very welcome here:
 
-- **💡 [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)** — Ask questions, vote on the public roadmap, share integrations/presets, or join the **Octop Memory Officers (记忆官)** program.
-- **🧪 [Submit a Memory Failure Case](https://github.com/TencentCloud/octop-memory/issues/new?template=memory_failure_case.yml)** — Did your agent forget a decision, recall something irrelevant, or miss a conflict update? Share a sanitized case so we can turn it into an official evaluation test and credit you in [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)!
+- **💡 [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)** — Ask questions, discuss unconfirmed bad cases & tuning ideas, vote on the public roadmap, share integrations/presets, or join the **Octop Memory Officers (记忆官)** program.
+- **🧪 [Submit a Bad Case Report](https://github.com/TencentCloud/octop-memory/issues/new?template=bad_case_report.yml)** — Have a reproducible missed recall, noisy injection, stale conflict, or extraction error? Submit a sanitized Bad Case Report (`bad-case` label) — accepted cases (`eval-adopted`) enter our official regression suite with credit in [CHANGELOG.md](CHANGELOG.md) and [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)!
 - **🎯 [Good First Issues](https://github.com/TencentCloud/octop-memory/labels/good%20first%20issue)** — Bite-sized tasks for first-time contributors.
 - **💬 [Discord Community](https://discord.gg/QnWdhJxq9h)** — Join the Octop ecosystem Discord for real-time discussion.
 - **📱 WeCom User Group (企业微信交流群)** — Scan the QR code below to connect with maintainers and fellow builders:
@@ -293,7 +293,7 @@ Run PostgreSQL behavior tests against a real test server with `TEST_POSTGRES_DSN
 
 ### Contributors & acknowledgments
 
-Thanks to everyone who has contributed PRs, bug reports, design feedback, and memory failure cases to Octop Memory! See [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md) for the full list including issue reporters and non-code contributors, and [CHANGELOG.md](CHANGELOG.md) for per-release credits.
+Thanks to everyone who has contributed PRs, bug reports, design feedback, and bad case reports to Octop Memory! See [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md) for the full list including issue reporters and non-code contributors, and [CHANGELOG.md](CHANGELOG.md) for per-release credits.
 
 <a href="https://github.com/TencentCloud/octop-memory/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=TencentCloud/octop-memory" alt="Octop Memory contributors" />

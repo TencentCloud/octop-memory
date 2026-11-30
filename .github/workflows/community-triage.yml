@@ -51,7 +51,7 @@ jobs:
               { label: 'plugin:openclaw', pattern: /\bopenclaw\b/ },
               { label: 'plugin:hermes', pattern: /\bhermes\b/ },
               { label: 'documentation', pattern: /\b(readme|wiki|docs|typo|documentation)\b|文档/ },
-              { label: 'memory-case', pattern: /\[memory-case\]|翻车|健忘|乱记/ },
+              { label: 'bad-case', pattern: /\[bad-case\]|\bbad\s*case\b|健忘|乱记|召回失败|漏召回/ },
             ];
 
             for (const rule of rules) {
@@ -83,26 +83,26 @@ jobs:
             });
             if (priorIssues.data.length > 1) return;
 
-            const isMemoryCase = existingOnIssue.has('memory-case') || candidateLabels.has('memory-case');
+            const isBadCase = existingOnIssue.has('bad-case') || candidateLabels.has('bad-case');
 
-            const zhBody = isMemoryCase
-              ? `你好 @${author} 👋 非常感谢提交记忆翻车案例！\n\n` +
-                `维护者通常会在 **48 小时内** 完成初审与复现。如果该案例被采纳，我们会将其脱敏收录进官方评测/回归测试集，并在致谢名单中标注你的贡献 🐙\n\n` +
-                `- 💡 日常交流与 Roadmap 投票：[GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
+            const zhBody = isBadCase
+              ? `你好 @${author} 👋 非常感谢提交 **Bad Case Report**！\n\n` +
+                `维护者通常会在 **48 小时内** 完成初审与复现。如果该案例被采纳进官方评测/回归测试集（打上 \`eval-adopted\` 标签），我们会在 \`CHANGELOG.md\` 和 [ACKNOWLEDGMENTS.md](https://github.com/TencentCloud/octop-memory/blob/main/ACKNOWLEDGMENTS.md) 中署名致谢 🐙\n\n` +
+                `- 💡 讨论调优、Bad Case 交流与 Roadmap 投票：[GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
                 `- 💬 实时交流：[Discord](https://discord.gg/QnWdhJxq9h)`
               : `你好 @${author} 👋 欢迎来到 **Octop Memory**！感谢提交你的第一个 Issue。\n\n` +
                 `维护者通常会在 **48 小时内** 进行分类和回复。如果方便，欢迎补充复现步骤或脱敏样例，能帮我们更快定位。\n\n` +
-                `- 💡 使用问答与公开路线图：[GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
+                `- 💡 使用问答、Bad Case 讨论与公开路线图：[GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
                 `- 💬 实时交流：[Discord](https://discord.gg/QnWdhJxq9h)`;
 
-            const enBody = isMemoryCase
-              ? `Hi @${author} 👋 Thanks for submitting a memory failure case!\n\n` +
-                `Maintainers typically triage new cases within **48 hours**. Accepted sanitized cases are added to our regression/evaluation suite with credit to you 🐙\n\n` +
-                `- 💡 Discussions & public roadmap: [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
+            const enBody = isBadCase
+              ? `Hi @${author} 👋 Thanks for submitting a **Bad Case Report**!\n\n` +
+                `Maintainers typically triage new bad cases within **48 hours**. Accepted sanitized cases (labeled \`eval-adopted\`) are added to our regression/evaluation suite with credit in \`CHANGELOG.md\` and [ACKNOWLEDGMENTS.md](https://github.com/TencentCloud/octop-memory/blob/main/ACKNOWLEDGMENTS.md) 🐙\n\n` +
+                `- 💡 Open tuning discussions & public roadmap: [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
                 `- 💬 Real-time chat: [Discord](https://discord.gg/QnWdhJxq9h)`
               : `Hi @${author} 👋 Welcome to **Octop Memory**, and thanks for opening your first issue!\n\n` +
                 `Maintainers typically triage new issues within **48 hours**. Any minimal reproduction or sanitized example helps us respond faster.\n\n` +
-                `- 💡 Q&A & public roadmap: [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
+                `- 💡 Q&A, bad case discussions & public roadmap: [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)\n` +
                 `- 💬 Real-time chat: [Discord](https://discord.gg/QnWdhJxq9h)`;
 
             const body = hasChinese ? `${zhBody}\n\n---\n\n${enBody}` : `${enBody}\n\n---\n\n${zhBody}`;

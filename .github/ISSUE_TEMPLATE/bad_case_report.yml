@@ -1,18 +1,20 @@
-name: Memory failure case / 记忆翻车案例征集
-description: Share a real (sanitized) case where memory forgot, misremembered, failed to recall, or missed an update
-title: "[memory-case] "
-labels: ["memory-case", "needs-triage"]
+name: Bad Case Report / 记忆 Bad Case 反馈
+description: Report a reproducible memory bad case (missed recall, noisy injection, stale conflict, or extraction error)
+title: "[bad-case] "
+labels: ["bad-case", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Welcome to the **Octop Memory Officers (记忆官)** case collection!
-        Did your agent forget an earlier decision, pull irrelevant memories, miss a question phrasing, or keep an outdated fact?
-        Submit a **sanitized / synthetic** example below — accepted cases will be turned into official regression tests in our evaluation suite with credit to you!
+        Welcome to **Octop Memory Bad Case Reports** (Octop Memory Officers / 记忆官)!
+        Use this form for **reproducible** memory quality issues — missed recall, noisy injection, stale conflict, or wrong extraction.
+        Accepted sanitized cases are added to our official regression/evaluation suite (`evals/`) with credit in `CHANGELOG.md` and `ACKNOWLEDGMENTS.md`.
+
+        Not sure whether it's a bad case or a configuration/tuning question? Start a thread in [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions) first — maintainers can convert confirmed cases into tracked issues with one click.
   - type: dropdown
     id: failure-type
     attributes:
-      label: Failure category / 翻车类型
+      label: Bad case category / 问题类型
       options:
         - Missed recall / 存了但搜不到（含疑问句式或同义表达）
         - Irrelevant injection / 召回了不相关的噪音记忆
@@ -51,7 +53,7 @@ body:
   - type: checkboxes
     id: consent
     attributes:
-      label: Privacy & benchmark consent / 脱敏与评测收录确认
+      label: Privacy & eval adoption consent / 脱敏与评测收录确认
       options:
         - label: This case is fully sanitized / synthetic and contains no personal or confidential data.
           required: true
