@@ -16,6 +16,12 @@ Community PRs and adopted issue reports are credited inline per release and coll
 - Antigravity can search a memory space and read back the matching Atom through MCP. The terminal installer supports global and project-scoped registration.
 - Python, the CLI, and the standalone MCP server can enable semantic Atom search with OpenAI-compatible embeddings and persistent Chroma. Use `db sync-embeddings` to index existing Atoms stored in SQLite or PostgreSQL.
 - Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
+- Added an opt-in test suite, `tests/test_vector_chroma_real.py`, that runs the Chroma adapter and atom-only recall against a real local ChromaDB. Set `TEST_CHROMA_REAL=1` to run it. It uses a temporary directory and a stub embedding, so it downloads no model and needs no network (#88, @seung-waedet).
+
+### Fixed
+
+- `ChromaVectorIndex.search()` now requires every key of a multi-key `where` to match, like the Qdrant adapter. Before, ChromaDB rejected the filter and the adapter returned an empty list. Other query errors still log and return an empty list. A `limit` below 1 now returns an empty list instead of raising (#88, @seung-waedet).
+- `ChromaVectorIndex.upsert()` accepts a payload with no usable metadata. `ensure_collection()` now raises when the collection already holds vectors of another size, instead of letting every later write and query fail (#88, @seung-waedet).
 
 ### Changed
 

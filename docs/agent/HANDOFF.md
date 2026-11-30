@@ -266,6 +266,15 @@ The library gate passed with the dedicated PG instance (1,646 passed, 12 skipped
 - **Continuation:** Create linked English-title PRs into develop, synchronize bilingual GitHub Wiki development status and the workbench. Supporting dependency version is deferred until the library release exists; do not publish either package in this task.
 
 
+### Real ChromaDB suite and Chroma adapter fixes
+
+- **Status:** Validated on `test/88-chroma-real-integration`, rebased on develop after #112; pending PR review. Unreleased. [#88](https://github.com/TencentCloud/octop-memory/issues/88).
+- **Problem:** Chroma was tested only through fakes. Against a real ChromaDB, `ChromaVectorIndex.search()` returned `[]` for a `where` with several keys: Chroma rejects it and the adapter's fallback hid the `ValueError`. `limit <= 0` raised a `TypeError` outside `vector_errors()`, an empty payload raised, and a changed embedding size passed `ensure_collection()` silently, after which every write and query failed.
+- **Change:** `ChromaVectorIndex.search()` joins several `where` keys with `$and` (same meaning as Qdrant) and returns `[]` for `limit < 1`. It keeps the empty-result fallback for other query errors, as requested in review; changing that contract is a separate discussion. `upsert()` leaves out empty metadata. `ensure_collection()` raises `ValueError` when a stored vector has a different size. Recall, managed projection and write paths are unchanged.
+- **Key files:** `storage/vector/chroma.py`; `tests/test_vector_chroma_real.py` (opt-in, `TEST_CHROMA_REAL=1`); `tests/test_vector_chroma.py` pins the fallback in the default suite. `deterministic_recall` moved to `tests/conftest.py` and now also bypasses `vector_with_deadline`.
+- **Validation:** The real suite passed 21 cases on chromadb 1.5.9 and on 0.4.24 with `numpy<2` (Python 3.12, Intel macOS), with socket connects blocked and 0 attempts. Against develop 4024005, 6 of them fail on both versions: empty metadata, `limit` 0 and -1, the two multi-key `where` cases and the size check. The fallback, deprecated-atom and retired-crowding cases pass on both. `tests/test_managed_embeddings.py` passed 4 SQLite cases on both chromadb versions, with and without `TEST_CHROMA_REAL`; its 4 PostgreSQL cases skipped with no `TEST_POSTGRES_DSN`. `make all` without PostgreSQL passed Ruff, strict mypy and 1,561 tests (321 skipped, 2 xfailed).
+- **Continuation:** Decide whether `search()` should surface query errors to direct callers. Also consider a Qdrant suite and an optional CI job for `TEST_CHROMA_REAL=1`. Pending GitHub Wiki edits once merged: `Getting-Started` and `Getting-Started-zh` (vector adapter paragraph), `Architecture` and `Architecture-zh` (risk paragraph), `Development-Status` and `Development-Status-zh` (open validation paragraph) still say real Chroma is unverified.
+
 ## Task template
 
 - **Task / status / links:** Needs clarification → Ready → In progress → Awaiting validation → Complete; name any blocker.

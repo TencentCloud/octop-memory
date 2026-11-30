@@ -11,6 +11,12 @@
 - Antigravity 可以通过 MCP 搜索记忆空间，并按命中路径回读 Atom。终端安装器支持全局和项目级注册。
 - Python、CLI 和独立 MCP 服务可配置 OpenAI 兼容的 embedding 端点及持久化 Chroma，启用 Atom 语义搜索。可用 `db sync-embeddings` 为 SQLite 或 PostgreSQL 中的存量 Atom 补建索引。
 - 新增 [SQLite 决策更新示例](examples/decision_conflict_walkthrough.py)，演示如何替换已有决定、召回当前决定，并通过原始证据和编辑历史追溯变更（#82、#98，感谢 @mig-builds）。
+- 新增针对本地真实 ChromaDB 的可选测试 `tests/test_vector_chroma_real.py`。设置 `TEST_CHROMA_REAL=1` 后运行，使用临时目录和固定的桩向量，不下载模型，不联网（#88，@seung-waedet）。
+
+### 修复
+
+- `ChromaVectorIndex.search()` 的 `where` 含多个键时按全部匹配处理，与 Qdrant 一致。此前 ChromaDB 拒绝该过滤条件，适配器吞掉错误并返回空结果。其他查询错误仍记录日志并返回空列表。`limit` 小于 1 时返回空列表，不再报错（#88，@seung-waedet）。
+- `ChromaVectorIndex.upsert()` 接受过滤后为空的 payload。`ensure_collection()` 遇到已存有其他维度向量的集合时直接报错，不再让之后的写入和查询全部失败（#88，@seung-waedet）。
 
 ## [1.0.8] - 2026-12-02
 

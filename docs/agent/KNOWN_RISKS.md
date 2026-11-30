@@ -118,6 +118,10 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   an outage can be retried with `db sync-embeddings`. The Qdrant adapter still has mock-level coverage.
 - SQLite sqlite-vec and PostgreSQL pgvector can execute database-native nearest-neighbor queries. Selecting
   these extensions as managed projection backends would require separate adapters.
+- The Chroma adapter also has an opt-in suite against a real local ChromaDB (`TEST_CHROMA_REAL=1`, see
+  [TEST_MATRIX](TEST_MATRIX.md)); CI does not run it. `ChromaVectorIndex.search()` still logs and returns `[]`
+  on a failed query, so a direct caller cannot tell a rejected filter from no hits. Changing that contract is
+  left for a separate discussion.
 - Synthetic recall evaluation is not a production quality gate; see its labels, time sensitivity, and sample limitations in
   [TEST_MATRIX](TEST_MATRIX.md#validation-boundaries).
 - Driver, I/O, and payload errors degrade according to each entry point's exception tuples; other exceptions propagate.
