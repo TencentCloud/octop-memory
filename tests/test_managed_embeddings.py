@@ -178,3 +178,26 @@ def test_interrupted_and_concurrent_backfill(setup_projection, monkeypatch):
     assert obsolete.id not in indexed and successor.id in indexed
     assert idx.sync(1, status_only=True) == dict(current=3, indexed=0, removed=0, failed=0, pending=0, stale=0)
     mem.close()
+
+
+@pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
+def test_explicit_atom_search_can_wait_longer_than_prefetch(setup_projection, monkeypatch):
+    from time import sleep
+
+    from octop_memory.application.runtime import MemoryRuntime
+
+    ns, backend, settings, config = setup_projection
+    mem = Memory(ns, backend, settings, embedding_config={**config, "query_budget_ms": 1200})
+    monkeypatch.setattr(OpenAIEmbeddingProvider, "embed", lambda self, text: [1.0, 0.0])
+    target = mem.store("lunch in the cafeteria").atom_id
+
+    def slow(self, text):
+        sleep(0.4)
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(OpenAIEmbeddingProvider, "embed", slow)
+    runtime = MemoryRuntime(mem)
+    args = {"query": "midday meal", "corpus": "memory", "atomOnly": True}
+    assert runtime.memory_search(args)["hits"] == []
+    assert [hit["source_id"] for hit in runtime.memory_search(args, active_search=True)["hits"]] == [target]
+    mem.close()

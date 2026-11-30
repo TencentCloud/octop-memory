@@ -33,7 +33,8 @@ BGE-M3 exercised Python recall and authenticated MCP search/get on SQLite and de
 Both reached 4/4 paraphrases in the top five with zero false hits in three no-answer cases.
 These synthetic measurements do not establish deployment-scale quality or latency. Database-native
 sqlite-vec KNN and pgvector HNSW returned the same nearest three among 1,000 vectors. The local full gate passed
-the projection and concurrency cases with 11 existing host/platform skips. These cases ran on both backends. See the [test matrix](TEST_MATRIX.md)
+the projection and concurrency cases with 11 existing host/platform skips. These cases ran on both backends. Cold HTTP searches could use up the automatic 200 ms deadline. Explicit
+search now has a configurable model allowance. Both backends passed three consecutive real HTTP restart trials. See the [test matrix](TEST_MATRIX.md)
 and [setup](../integrations.md#atom-embeddings).
 
 ### Durable MCP raw capture

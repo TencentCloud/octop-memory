@@ -52,7 +52,7 @@ class ManagedEmbedding:
         if not isinstance(model, str) or not model.strip() or type(size) is not int or size < 1:
             raise ValueError("embedding.model and a positive integer embedding.dimensions are required")
         minimum = float(config.get("min_similarity", 0.75))
-        budget = config.get("query_budget_ms", 150)
+        budget = config.get("query_budget_ms", 1500)
         timeout = float(config.get("timeout_seconds", 3))
         if not -1 <= minimum <= 1 or type(budget) is not int or budget < 1:
             raise ValueError("embedding.min_similarity must be in [-1,1] and query_budget_ms must be positive")
