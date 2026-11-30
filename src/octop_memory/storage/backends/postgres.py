@@ -1690,11 +1690,16 @@ class PostgresMemoryBackend:
     def deprecate_atom(self, atom_id: str, *, deprecated_at: datetime) -> bool:
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE atoms SET deprecated_at = %s WHERE namespace = %s AND id = %s",
+                "UPDATE atoms SET deprecated_at = %s WHERE namespace = %s AND id = %s AND deprecated_at IS NULL",
                 (deprecated_at, self._ns, atom_id),
             )
-            count = _rowcount(cur.rowcount)
-        return count > 0
+            if not cur.rowcount:
+                return False
+            cur.execute(
+                "DELETE FROM memory_nodes WHERE namespace = %s AND level = 'leaf' AND atom_id = %s",
+                (self._ns, atom_id),
+            )
+        return True
 
     def search_atoms(
         self,
@@ -2485,7 +2490,7 @@ class PostgresMemoryBackend:
     ) -> int:
         if not actions or limit < 1:
             return 0
-        params = (self._ns, before, list(actions), limit)
+        params = (self._ns, as_utc(before), list(actions), limit)
         subquery = """
             SELECT namespace, id FROM journal
             WHERE namespace = %s AND timestamp < %s AND action = ANY(%s)
@@ -2499,6 +2504,138 @@ class PostgresMemoryBackend:
                 return int(row["n"]) if row else 0
             cur.execute(
                 f"DELETE FROM journal WHERE (namespace, id) IN ({subquery})",
+                params,
+            )
+            deleted = int(cur.rowcount)
+        return deleted
+
+    def delete_rejected_candidates(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        if limit < 1:
+            return 0
+        params = (self._ns, as_utc(before), limit)
+        subquery = """
+            SELECT namespace, id FROM candidates
+            WHERE namespace = %s
+              AND status = 'rejected'
+              AND decided_at IS NOT NULL
+              AND decided_at < %s
+            ORDER BY decided_at ASC, id ASC
+            LIMIT %s
+        """
+        with self._cursor() as cur:
+            if dry_run:
+                cur.execute(f"SELECT COUNT(*) AS n FROM ({subquery}) sub", params)
+                row = cur.fetchone()
+                return int(row["n"]) if row else 0
+            cur.execute(
+                f"DELETE FROM candidates WHERE (namespace, id) IN ({subquery})",
+                params,
+            )
+            deleted = int(cur.rowcount)
+        return deleted
+
+    def delete_deprecated_atoms(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        if limit < 1:
+            return 0
+        params = (self._ns, as_utc(before), limit)
+        subquery = """
+            SELECT namespace, id FROM atoms
+            WHERE namespace = %s
+              AND deprecated_at IS NOT NULL
+              AND deprecated_at < %s
+            ORDER BY deprecated_at ASC, id ASC
+            LIMIT %s
+        """
+        with self._cursor() as cur:
+            if dry_run:
+                cur.execute(f"SELECT COUNT(*) AS n FROM ({subquery}) sub", params)
+                row = cur.fetchone()
+                return int(row["n"]) if row else 0
+            cur.execute(
+                f"""WITH purged AS (
+                        DELETE FROM atoms WHERE (namespace, id) IN ({subquery}) RETURNING namespace, id
+                    ), unlinked AS (
+                        DELETE FROM memory_nodes n USING purged p
+                        WHERE n.namespace = p.namespace AND n.level = 'leaf' AND n.atom_id = p.id
+                    )
+                    SELECT count(*) AS n FROM purged""",
+                params,
+            )
+            return int(cur.fetchone()["n"])
+
+    def delete_stale_atom_leaves(self, *, limit: int, dry_run: bool = False) -> int:
+        victims = """
+            SELECT n.namespace, n.id FROM memory_nodes n
+            WHERE n.namespace = %s AND n.level = 'leaf' AND n.atom_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM atoms a
+                WHERE a.namespace = n.namespace AND a.id = n.atom_id AND a.deprecated_at IS NULL
+            ) ORDER BY n.id LIMIT %s
+        """
+        params = (self._ns, max(0, limit))
+        with self._cursor() as cur:
+            if dry_run:
+                cur.execute(f"SELECT COUNT(*) AS n FROM ({victims}) victims", params)
+                return int(cur.fetchone()["n"])
+            cur.execute(f"DELETE FROM memory_nodes WHERE (namespace, id) IN ({victims})", params)
+            return int(cur.rowcount)
+
+    def delete_orphan_raw_events(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        if limit < 1:
+            return 0
+        cutoff = as_utc(before)
+        params = (self._ns, self._ns, self._ns, self._ns, cutoff, limit)
+        cte = """
+            WITH citations AS (
+                SELECT quote_event_id, raw_event_ids FROM atoms WHERE namespace = %s
+                UNION ALL SELECT quote_event_id, raw_event_ids FROM candidates WHERE namespace = %s
+                UNION ALL SELECT quote_event_id, raw_event_ids FROM episodes WHERE namespace = %s
+            ), referenced AS (
+                SELECT quote_event_id AS raw_id FROM citations WHERE quote_event_id IS NOT NULL
+                UNION SELECT elem FROM citations, LATERAL jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(raw_event_ids) = 'array' THEN raw_event_ids ELSE '[]'::jsonb END
+                ) AS elem
+            ),
+            victims AS (
+                SELECT r.namespace, r.id
+                FROM raw_events r
+                WHERE r.namespace = %s
+                  AND r.timestamp < %s
+                  AND NOT EXISTS (SELECT 1 FROM referenced ref WHERE ref.raw_id = r.id)
+                ORDER BY r.timestamp ASC, r.id ASC
+                LIMIT %s
+            )
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM raw_events WHERE namespace = %s AND timestamp < %s LIMIT 1",
+                (self._ns, cutoff),
+            )
+            if cur.fetchone() is None:
+                return 0
+            if dry_run:
+                cur.execute(f"{cte} SELECT COUNT(*) AS n FROM victims", params)
+                row = cur.fetchone()
+                return int(row["n"]) if row else 0
+            cur.execute(
+                f"{cte} DELETE FROM raw_events WHERE (namespace, id) IN (SELECT namespace, id FROM victims)",
                 params,
             )
             deleted = int(cur.rowcount)

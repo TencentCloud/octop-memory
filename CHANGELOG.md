@@ -7,11 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- `run_gc()` 生命周期清理支持 PostgreSQL 后端：通过 `MemoryBackend` 统一提供被拒候选、已停用 Atom 与无引用原始事件的有界清理原语，SQLite 与 PostgreSQL 行为一致并严格按命名空间隔离。
+
 ### 修复
 
 - 独立 MCP 的 `memory_candidates` 按 `session_id` 过滤候选，避免返回其他会话的候选。
 - Codex 工具结果按结构化事件类型过滤，兼容仍发送 `role=user` 的旧客户端。默认只含工具结果的批次跳过提取。
 - MCP 在 SQLite 和 PostgreSQL 中按来源键持久去重。长会话重投可返回原证据 ID，旧 raw 及其引用保留。
+- 废弃 Atom 时立即移除其树叶。GC 分批修复旧树叶，并保留同一命名空间中 Episode 引用的原始事件。
+- `run_gc()` 的被拒候选与已停用 Atom 清理改为在数据库侧按时间条件过滤并升序限流，修复活跃或新记录数量超过 `max_rows_per_pass` 时旧记录无法被清理的问题。
 
 ## [1.0.7] - 2026-11-26
 

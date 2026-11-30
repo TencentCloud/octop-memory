@@ -733,8 +733,10 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     # ------------------------------------------------------------------
 
     def add_atom(self, atom: AtomCard, *, parent_id: str | None = None) -> None:
-        self._backend.save_atom(atom)
-        self._link_atom_to_tree(atom, parent_id=parent_id)
+        with self._backend.transaction():
+            self._backend.save_atom(atom)
+            if atom.deprecated_at is None:
+                self._link_atom_to_tree(atom, parent_id=parent_id)
 
     def get_atom(self, atom_id: str) -> AtomCard | None:
         return self._backend.get_atom(atom_id)
@@ -795,7 +797,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
         Side effects performed atomically with the backend update:
 
-        * ``deprecated_at`` is set on the atom row.
+        * ``deprecated_at`` is set and the atom's tree leaf is removed.
         * The owning entity's ``atom_count`` is decremented by 1.
         * The owning entity page is marked dirty so the next regen
           picks up the loss of evidence.
@@ -812,25 +814,26 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             return False
 
         timestamp = when or datetime.now(UTC)
-        updated = self._backend.deprecate_atom(atom_id, deprecated_at=timestamp)
-        if not updated:
-            return False
+        with self._backend.transaction():
+            updated = self._backend.deprecate_atom(atom_id, deprecated_at=timestamp)
+            if not updated:
+                return False
 
-        self._backend.bump_entity_atom_count(atom.entity_id, delta=-1)
-        self._backend.mark_entity_page_dirty(atom.entity_id, when=timestamp)
-        self._backend.append_journal(
-            JournalEntry(
-                id=str(uuid.uuid4()),
-                timestamp=timestamp,
-                action="deprecate",
-                actor=actor,
-                target_entity_id=atom.entity_id,
-                target_atom_id=atom.id,
-                target_candidate_id=atom.candidate_id,
-                before={"assertion": atom.assertion},
-                note=note or "Atom deprecated without replacement.",
+            self._backend.bump_entity_atom_count(atom.entity_id, delta=-1)
+            self._backend.mark_entity_page_dirty(atom.entity_id, when=timestamp)
+            self._backend.append_journal(
+                JournalEntry(
+                    id=str(uuid.uuid4()),
+                    timestamp=timestamp,
+                    action="deprecate",
+                    actor=actor,
+                    target_entity_id=atom.entity_id,
+                    target_atom_id=atom.id,
+                    target_candidate_id=atom.candidate_id,
+                    before={"assertion": atom.assertion},
+                    note=note or "Atom deprecated without replacement.",
+                )
             )
-        )
         return True
 
     def create_atom(
@@ -1348,6 +1351,48 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         """Delete expired pipeline journal rows. See ADR-028."""
         return self._backend.delete_journal(
             actions=actions,
+            before=before,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    def delete_rejected_candidates(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete expired rejected candidates."""
+        return self._backend.delete_rejected_candidates(
+            before=before,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    def delete_deprecated_atoms(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete expired deprecated atoms."""
+        return self._backend.delete_deprecated_atoms(
+            before=before,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    def delete_orphan_raw_events(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete expired unreferenced raw events without hydrating payloads."""
+        return self._backend.delete_orphan_raw_events(
             before=before,
             limit=limit,
             dry_run=dry_run,
