@@ -165,9 +165,16 @@ def cleanup_groups(dry_run: bool) -> None:
 @click.option("--port", default=None, type=int)
 def serve(host: str | None, port: int | None) -> None:
     """Run the MCP + admin HTTP service."""
-    import uvicorn
+    try:
+        import uvicorn
 
-    from octop_memory.server.app import build_app
+        from octop_memory.server.app import build_app
+    except ImportError as exc:
+        missing = exc.name or "a server dependency"
+        raise click.ClickException(
+            f"octop-memory serve needs the [server] extra (missing: {missing}).\n"
+            'Install it with: pip install "octop-memory[server]"'
+        ) from exc
 
     server_cfg, _control_cfg = load_server_config()
     uvicorn.run(
