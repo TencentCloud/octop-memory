@@ -130,7 +130,7 @@ curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plug
 }
 ```
 
-空间配置、token 轮换/撤销与管理 API 见[独立服务指南](SERVER.md)；终端 hook 选项与 Windows PowerShell 安装见 [`plugins/harness/README.md`](plugins/harness/README.md)。
+空间配置、token 轮换/撤销与管理 API 见[独立服务指南](SERVER.md)；终端 hook 选项与 Windows PowerShell 安装见 [`plugins/harness/README_CN.md`](plugins/harness/README_CN.md)（[English](plugins/harness/README.md)）。
 
 ### 可选依赖
 
