@@ -51,6 +51,35 @@ Explicit reconciliation uses `reconcile_manual_documents()`; `manual_context` is
 The public background-review entry point is available from 1.0.3; see
 [manual document governance](agent/PROJECT_MAP.md#manual-document-governance) for statuses/version checks.
 
+## Atom embeddings
+
+Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL). Set the named environment variable to the endpoint's key, or a placeholder for a local endpoint accepting unauthenticated requests. Enabling the feature sends the Atom assertion and search query to that endpoint. Supply the model's actual output dimension. This example uses a multilingual model served on a local OpenAI-compatible endpoint.
+
+```json
+{
+  "embedding": {
+    "enabled": true,
+    "base_url": "http://127.0.0.1:11434/v1",
+    "model": "bge-m3",
+    "dimensions": 1024,
+    "api_key_env": "EMBEDDING_API_KEY",
+    "directory": "~/.octop-memory/chroma",
+    "min_similarity": 0.59
+  }
+}
+```
+
+Pass the inner object as `Memory(..., embedding_config=config["embedding"])` in Python. The CLI and built-in MCP read the top-level section. Search through `MemoryService.recall()` or MCP `memory_search`; a returned path opens with `memory_get`. Call `memory.close()` when the host releases its instance.
+
+Use the same database and namespace as the service for maintenance. For PostgreSQL, replace `--db ./example.db` with `--backend postgres --dsn "$TEST_POSTGRES_DSN"` pointing at the intended database.
+
+```sh
+octop-memory --config config.json --namespace example --db ./example.db db sync-embeddings --status
+octop-memory --config config.json --namespace example --db ./example.db db sync-embeddings --batch-size 128
+```
+
+New writes update the projection after relational commit. After an import, restore, outage or interrupted rebuild, rerun the sync and inspect pending, failed and stale counts. Each batch skips persisted fingerprints already current. Use one process to write a local Chroma directory at a time. Stop its MCP service before running the standalone repair CLI against that directory. To change models, build and verify the new generation with the new config, then restart the service with that config. Explicitly bump `revision` when replacing weights under the same model name. To disable semantic recall, set `enabled` to false and reopen the instance. Tune `min_similarity` with labeled retrieval and no-answer cases for the selected model.
+
 ## JSON-RPC bridge
 
 The base installation provides `octopmemory-bridge` without the CLI extra.

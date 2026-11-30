@@ -108,7 +108,7 @@ and saving a Task does not create a reminder. Releases up to v1.0.3 do not accep
 | `pip install "octop-memory[langgraph]"` | SQLite LangGraph checkpointer |
 | `pip install "octop-memory[langgraph-postgres]"` | PostgreSQL LangGraph checkpointer |
 
-Vector search interfaces and Chroma/Qdrant adapters exist in the code, but current tests use fake/mock implementations; real Chroma/Qdrant integration remains unverified. Vector search is not enabled by default and is not yet presented as a fully supported installation option. Using it requires initializing an index and injecting `vector_index` and `embedding_provider` into `Memory`; installing dependencies alone does not enable it. The database backend remains `sqlite` or `postgres`.
+Install the `chroma` extra and configure an OpenAI-compatible embedding endpoint to add semantic Atom recall to SQLite or PostgreSQL. Python, the CLI and the built-in MCP server support this opt-in projection. Query hits are checked against the live relational Atom. See [embedding setup and backfill](docs/integrations.md#atom-embeddings). Python callers can also inject a custom index and provider. The Qdrant adapter has mock-level coverage.
 
 ```python
 memory = Memory(

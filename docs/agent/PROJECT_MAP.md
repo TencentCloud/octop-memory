@@ -90,6 +90,19 @@ Tool search retains its multi-source policies and file sources.
 
 ## Memory configuration
 
+### Optional embedding configuration
+
+`embedding.enabled` defaults to false. Python accepts the section via `Memory(embedding_config=...)`.
+The CLI and standalone MCP SpaceRegistry pass the same section. Required fields are `model` and positive
+`dimensions`. The OpenAI-compatible `base_url` defaults to `https://api.openai.com/v1`. `api_key_env`
+defaults to `OPENAI_API_KEY`. The local Chroma `directory` defaults to `~/.octop-memory/chroma`.
+`revision` defaults to `"1"`. Store identity, model endpoint, name, dimension and revision select the collection.
+`min_similarity` is a cosine floor in [-1,1], default 0.75. `query_budget_ms` defaults to 150 and is
+clamped to the remaining recall budget. `timeout_seconds` defaults to 3 for the HTTP call itself.
+Reopen instances to apply settings. Inspect or reconcile with `db sync-embeddings`. Both SQL backends
+provide keyset scans and defer projection I/O until the outer transaction commits.
+[Setup and maintenance](../integrations.md#atom-embeddings)
+
 ### Recall threshold and result limits
 
 `recall.min_token_coverage` sets the minimum fraction of distinct query terms a candidate must cover.

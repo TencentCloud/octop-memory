@@ -9,7 +9,7 @@ import logging
 import os
 import threading
 import uuid
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,7 +23,8 @@ from octop_memory.storage.backends import (
     SearchIndexMaintenance,
     _Unset,
 )
-from octop_memory.storage.driver_errors import DRIVER_ERRORS, VECTOR_ERRORS
+from octop_memory.storage.driver_errors import DRIVER_ERRORS, vector_errors
+from octop_memory.storage.vector.managed import ManagedEmbedding, revision
 from octop_memory.types import (
     ActiveEntity,
     Alias,
@@ -104,10 +105,17 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         *,
         vector_index: VectorIndex | None = None,
         embedding_provider: EmbeddingProvider | None = None,
+        embedding_config: dict[str, Any] | None = None,
     ) -> None:
         if _LANGGRAPH_AVAILABLE:
             super().__init__()
 
+        settings = embedding_config if embedding_config is not None else {}
+        if not isinstance(settings, dict) or not isinstance(settings.get("enabled", False), bool):
+            raise ValueError("embedding config must be an object with a boolean enabled field")
+        enabled = settings.get("enabled", False)
+        if enabled and (vector_index is not None or embedding_provider is not None):
+            raise ValueError("supply either embedding_config or injected vector components")
         self._namespace = namespace
         if isinstance(backend, str):
             self._backend = _resolve_memory_backend(backend, namespace, backend_config or {})
@@ -115,6 +123,17 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             self._backend = backend
 
         # Vector-search enhancement layer (optional)
+        try:
+            self.managed_embedding = ManagedEmbedding.open(self._backend, settings) if enabled else None
+        except BaseException:
+            if isinstance(backend, str):
+                close = getattr(self._backend, "close", None)
+                if close is not None:
+                    close()
+            raise
+        if self.managed_embedding:
+            vector_index = self.managed_embedding.index
+            embedding_provider = self.managed_embedding.provider
         self._vector_index = vector_index
         self._embedding_provider = embedding_provider
 
@@ -123,6 +142,22 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         # the lock keeps concurrent checkpoint calls from opening two pools.
         self._checkpointer_lock = threading.Lock()
         self._checkpointer = self._create_checkpointer()
+
+    def close(self) -> None:
+        """Release the configured projection, checkpoint handles and business backend."""
+        try:
+            if self.managed_embedding is not None:
+                self.managed_embedding.index.close()
+        finally:
+            try:
+                if self._checkpointer_pool is not None:
+                    self._checkpointer_pool.close()
+                elif self._checkpointer is not None:
+                    self._checkpointer.conn.close()
+            finally:
+                close = getattr(self._backend, "close", None)
+                if close is not None:
+                    close()
 
     @property
     def backend(self) -> MemoryBackend:
@@ -283,6 +318,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             if atom is None:
                 continue
             self._backend.deprecate_atom(atom.id, deprecated_at=now)
+            self._drop_atom_vector(atom.id)
             self._backend.bump_entity_atom_count(atom.entity_id, delta=-1)
             self._backend.mark_entity_page_dirty(atom.entity_id, when=now)
             self._backend.append_journal(
@@ -737,6 +773,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             self._backend.save_atom(atom)
             if atom.deprecated_at is None:
                 self._link_atom_to_tree(atom, parent_id=parent_id)
+        if atom.deprecated_at is None:
+            self._index_atom_vector(atom)
 
     def get_atom(self, atom_id: str) -> AtomCard | None:
         return self._backend.get_atom(atom_id)
@@ -777,6 +815,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             for node in self._backend.get_tree():
                 if node.atom_id == old_atom_id:
                     self._backend.delete_node(node.id)
+            self._drop_atom_vector(old_atom_id)
         return updated
 
     def deprecate_atom(
@@ -834,6 +873,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                     note=note or "Atom deprecated without replacement.",
                 )
             )
+        self._drop_atom_vector(atom_id)
         return True
 
     def create_atom(
@@ -1058,7 +1098,6 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 )
             )
         self._index_atom_vector(new_atom)
-        self._drop_atom_vector(old.id)
         logger.info(
             "memory.trigger replace_atom ns=%s old=%s new=%s",
             self._namespace,
@@ -1958,6 +1997,13 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         )
         return leaf
 
+    def _after_vector_commit(self, action: Callable[[], None]) -> None:
+        after_commit = getattr(self._backend, "after_commit", None)
+        if after_commit is None:
+            action()
+        else:
+            after_commit(action)
+
     def _index_atom_vector(
         self,
         atom: AtomCard,
@@ -1975,37 +2021,54 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         if self._vector_index is None:
             return
 
+        def action() -> None:
+            self._write_atom_vector(atom, embedding)
+
+        self._after_vector_commit(action)
+
+    def _write_atom_vector(self, atom: AtomCard, embedding: builtins.list[float] | None) -> None:
+        if self._vector_index is None:
+            return
         vec = embedding
         if vec is None:
             if self._embedding_provider is None:
                 return  # No vector source available, silently skip
             try:
                 vec = self._embedding_provider.embed(atom.assertion)
-            except VECTOR_ERRORS:
+            except vector_errors():
                 # embedding_provider is a user-supplied plugin; its concrete exception
                 # types are unknown. Degrade the vector index, not the caller's write.
                 logger.warning("atom embedding failed for %s", atom.id, exc_info=True)
                 return
 
         payload: dict[str, object] = {
+            "revision": revision(atom.assertion),
             "entity_id": atom.entity_id or "",
             "occurred_at": atom.occurred_at.isoformat(),
             "importance": atom.importance,
             "confidence": atom.confidence,
         }
         try:
-            self._vector_index.upsert(atom.id, vec, payload)
-        except VECTOR_ERRORS:
+            if self.managed_embedding:
+                self.managed_embedding.publish(atom, vec)
+            else:
+                self._vector_index.upsert(atom.id, vec, payload)
+        except vector_errors():
             logger.warning("vector upsert failed for %s", atom.id, exc_info=True)
 
     def _drop_atom_vector(self, atom_id: str) -> None:
         """Remove an atom from the vector index when one is configured."""
         if self._vector_index is None:
             return
-        try:
-            self._vector_index.delete(atom_id)
-        except VECTOR_ERRORS:
-            logger.warning("vector delete failed for %s", atom_id, exc_info=True)
+
+        def action() -> None:
+            assert self._vector_index is not None
+            try:
+                self._vector_index.delete(atom_id)
+            except vector_errors():
+                logger.warning("vector delete failed for %s", atom_id, exc_info=True)
+
+        self._after_vector_commit(action)
 
     def _find_live_duplicate(
         self,

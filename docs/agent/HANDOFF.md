@@ -24,6 +24,18 @@ baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
 
+### Optional semantic Atom recall (om-112)
+
+⚠️ Recall/write path change. Local development adds config-driven OpenAI-compatible embeddings, a
+space/model-scoped persistent Chroma projection, verified semantic candidates and resumable reconciliation.
+Both built-in SQL backends defer writes to the projection until commit. A six-fact Chinese smoke test with
+BGE-M3 exercised Python recall and authenticated MCP search/get on SQLite and dedicated PostgreSQL.
+Both reached 4/4 paraphrases in the top five with zero false hits in three no-answer cases.
+These synthetic measurements do not establish deployment-scale quality or latency. Database-native
+sqlite-vec KNN and pgvector HNSW returned the same nearest three among 1,000 vectors. The local full gate passed
+1,788 cases with 11 existing host/platform skips. The configured projection cases ran on both backends. See the [test matrix](TEST_MATRIX.md)
+and [setup](../integrations.md#atom-embeddings).
+
 ### Durable MCP raw capture
 
 ⚠️ Recall/write path change. Structured Codex tool results previously entered L0 with a user role,

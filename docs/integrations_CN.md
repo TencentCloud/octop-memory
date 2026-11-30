@@ -46,6 +46,35 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 `reconcile_manual_documents()`；`manual_context` 则是实际聊天快照，两者不可互相替代。
 公共后台入口从 1.0.3 可用，详细状态与版本校验见 [手动文档治理](agent/PROJECT_MAP.md#manual-document-governance)。
 
+## Atom 向量检索
+
+安装 `octop-memory[chroma,server]`，使用 PostgreSQL 时加装 `postgres` 可选依赖。把端点密钥写入配置指定的环境变量，本机免鉴权端点可以使用占位值。启用后会把 Atom 正文和查询文本发送到该端点。维度填写模型实际输出的长度。以下示例使用本机提供 OpenAI 兼容接口的中文模型。
+
+```json
+{
+  "embedding": {
+    "enabled": true,
+    "base_url": "http://127.0.0.1:11434/v1",
+    "model": "bge-m3",
+    "dimensions": 1024,
+    "api_key_env": "EMBEDDING_API_KEY",
+    "directory": "~/.octop-memory/chroma",
+    "min_similarity": 0.59
+  }
+}
+```
+
+Python 传入 `Memory(..., embedding_config=config["embedding"])`，CLI 和内置 MCP 服务读取顶层的 `embedding`。通过 `MemoryService.recall()` 或 MCP `memory_search` 查询，用 `memory_get` 回读路径。宿主释放实例时调用 `memory.close()`。
+
+补建时指定服务实际使用的数据库及空间。PostgreSQL 将下例的 `--db ./example.db` 替换成指向目标库的 `--backend postgres --dsn "$TEST_POSTGRES_DSN"`。
+
+```sh
+octop-memory --config config.json --namespace example --db ./example.db db sync-embeddings --status
+octop-memory --config config.json --namespace example --db ./example.db db sync-embeddings --batch-size 128
+```
+
+新增写入在主库提交后同步。导入、恢复备份、端点故障或补建中断后可重跑命令，已写入且仍有效的指纹会被跳过。检查 pending、failed、stale 计数。本地 Chroma 目录按单进程写入部署，运行独立修复 CLI 前先停止使用该目录的 MCP 服务。更换模型时，用新配置补建并核对新索引，再用新配置重启服务。模型名不变但权重更新时递增 `revision`。设置 `enabled` 为 false 并重新打开实例即可关闭。余弦阈值 `min_similarity` 需结合所用模型的正例和无答案样本校准。
+
 ## JSON-RPC bridge
 
 基础安装即提供 `octopmemory-bridge`，无需 CLI extra；先运行 `octopmemory-bridge --probe`

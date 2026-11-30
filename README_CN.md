@@ -106,7 +106,7 @@ print(result.rendered)
 | `pip install "octop-memory[langgraph]"` | SQLite LangGraph checkpointer |
 | `pip install "octop-memory[langgraph-postgres]"` | PostgreSQL LangGraph checkpointer |
 
-代码已有向量检索接口和 Chroma/Qdrant 适配实现，但当前测试使用 fake/mock，尚缺真实 Chroma/Qdrant 集成验证。向量检索默认不启用，暂不作为已完整支持的安装选项。使用时需初始化索引，并将 `vector_index` 和 `embedding_provider` 注入 `Memory`；仅安装依赖不会启用。关系存储的 `backend` 仍是 `sqlite` 或 `postgres`。
+SQLite 和 PostgreSQL 都可启用 Atom 语义召回。安装 `chroma` 可选依赖并配置兼容 OpenAI 的 embedding 端点后，Python、CLI 和内置 MCP 服务会使用持久化的 Chroma 索引，命中结果回主库核实。默认关闭。见[配置与历史数据补建](docs/integrations_CN.md#atom-向量检索)。Python 也可手动注入索引和 provider。Qdrant 适配器已有模拟测试。
 
 ```python
 memory = Memory(

@@ -105,6 +105,7 @@ class SqliteMemoryBackend:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._closed = False
         self._conn_lock = threading.RLock()
+        self._after_commit: list[Callable[[], None]] = []
         self._in_transaction = False
         self._connection = self._new_connection()
         try:
@@ -144,6 +145,14 @@ class SqliteMemoryBackend:
             self._closed = True
             self._connection.close()
 
+    def after_commit(self, action: Callable[[], None]) -> None:
+        """Run projection work outside the lock and only after an outer transaction commits."""
+        with self._conn_lock:
+            if self._in_transaction:
+                self._after_commit.append(action)
+                return
+        action()
+
     @contextmanager
     def transaction(self) -> Generator[None, None, None]:
         """Wrap multiple writes in a single atomic SQLite transaction.
@@ -168,6 +177,9 @@ class SqliteMemoryBackend:
                         self._conn.execute("ROLLBACK")
                 finally:
                     self._in_transaction = False
+                    actions, self._after_commit = self._after_commit, []
+        for action in actions:
+            action()
 
     def _commit(self) -> None:
         """Commit only when not inside an explicit transaction block.
@@ -1418,6 +1430,14 @@ class SqliteMemoryBackend:
             (atom_id,),
         ).fetchone()
         return self._row_to_atom(row) if row else None
+
+    @locked_sqlite_operation
+    def embedding_store_id(self, proposed: str) -> str:
+        table = f"{self._ns}_meta"
+        self._conn.execute(f"INSERT OR IGNORE INTO {table}(key, value) VALUES ('embedding.store_id', ?)", (proposed,))
+        self._commit()
+        store_id = self._conn.execute(f"SELECT value FROM {table} WHERE key='embedding.store_id'").fetchone()[0]
+        return json.dumps([self._ns, str(self._db_path.resolve()), store_id])
 
     @locked_sqlite_operation
     def list_atoms(
