@@ -160,7 +160,7 @@ curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plug
   )
   ```
   实际凭据从部署配置注入。SQLite 使用 namespace 表名前缀；PostgreSQL 在共享 `octop_memory` schema 中使用 namespace-first key/index 隔离。同一进程、相同连接配置的 PostgreSQL 实例共享业务池（最多 8 条连接）及 checkpoint/维护池（最多 4 条），不随 agent 数量增加。每池最多等待 30 秒、最多排队 64 个请求；池满超时或队列已满会明确报错。空闲池可收缩到 0，关闭一个实例不影响其它实例。多进程、不同连接配置及宿主自身数据库连接需另计容量。
-- **可选向量检索（实验性接口）：** 代码已有向量检索接口和 Chroma/Qdrant 适配实现，但当前测试使用 fake/mock，尚缺真实 Chroma/Qdrant 集成验证。向量检索默认不启用，暂不作为已完整支持的安装选项。使用时需初始化索引并将 `vector_index` 与 `embedding_provider` 注入 `Memory`；仅安装依赖不会启用。关系存储 `backend` 仍是 `sqlite` 或 `postgres`。
+- **可选向量检索（实验性接口）：** 代码已有向量检索接口和 Chroma/Qdrant 适配实现。Chroma 现有针对本地真实 ChromaDB 的可选集成测试，使用桩 `EmbeddingProvider`（`TEST_CHROMA_REAL=1`）；Qdrant 仍未针对真实后端测试。向量检索默认不启用，暂不作为已完整支持的安装选项。使用时需初始化索引并将 `vector_index` 与 `embedding_provider` 注入 `Memory`；仅安装依赖不会启用。关系存储 `backend` 仍是 `sqlite` 或 `postgres`。
 
 </details>
 

@@ -9,6 +9,17 @@
 ### 新增
 
 - 新增 [SQLite 决策更新示例](examples/decision_conflict_walkthrough.py)，演示如何替换已有决定、召回当前决定，并通过原始证据和编辑历史追溯变更（#82、#98，感谢 @mig-builds）。
+- 新增针对本地真实 ChromaDB 的可选测试 `tests/test_vector_chroma_real.py`。设置 `TEST_CHROMA_REAL=1` 后运行，使用临时目录和固定的桩向量，不下载模型，不联网（#88，@seung-waedet）。
+
+### 修复
+
+- `ChromaVectorIndex.search()` 的 `where` 含多个键时按全部匹配处理，与 Qdrant 一致。此前 ChromaDB 拒绝该过滤条件，适配器吞掉错误并返回空结果。`limit` 小于 1 时返回空列表（#88，@seung-waedet）。
+- `ChromaVectorIndex.upsert()` 接受过滤后为空的 payload。`ensure_collection()` 遇到已存有其他维度向量的集合时直接报错，不再让之后的写入和查询全部失败（#88，@seung-waedet）。
+- 向量召回跳过已废弃的 Atom。除 `replace_atom()` 外，废弃、删除和取代 Atom 都不会移除其向量，此前这些 Atom 会被自动注入（#88，@seung-waedet）。
+
+### 变更
+
+- `ChromaVectorIndex.search()` 不再吞掉查询错误，直接调用者会收到异常。召回仍在自身边界按 `VECTOR_ERRORS` 降级（#88，@seung-waedet）。
 
 ## [1.0.8] - 2026-12-02
 

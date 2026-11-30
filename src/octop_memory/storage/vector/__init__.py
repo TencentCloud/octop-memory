@@ -93,6 +93,10 @@ class VectorIndex(Protocol):
 
         Returns:
             A list of atom_ids, sorted descending by similarity.
+
+        Raises:
+            Client and filter errors may propagate. Recall catches ``VECTOR_ERRORS``
+            and continues without vector hits.
         """
         ...
 

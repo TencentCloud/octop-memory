@@ -438,7 +438,9 @@ def _gather_vector_atoms(
     for atom_id in atom_ids:
         try:
             atom = memory.get_atom(atom_id)
-            if atom is not None:
+            # get_atom also returns deprecated rows, and only replace_atom()
+            # removes a retired atom's vector from the index.
+            if atom is not None and atom.deprecated_at is None:
                 atoms.append(atom)
         except DRIVER_ERRORS:
             _log.warning("recall vector atom fetch failed for %r", atom_id, exc_info=True)
