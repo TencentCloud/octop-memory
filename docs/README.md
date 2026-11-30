@@ -1,7 +1,7 @@
 # Documentation
 
 Start with the [English README](../README.md) or [Chinese README](../README_CN.md).
-See [CHANGELOG](../CHANGELOG.md) for release changes.
+See [CHANGELOG](../CHANGELOG.md) for release changes and [ACKNOWLEDGMENTS](../ACKNOWLEDGMENTS.md) for contributor & issue-reporter credits.
 
 ## Use and integrate
 

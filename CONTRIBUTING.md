@@ -1,8 +1,23 @@
 # Contributing
 
-Read the [README](README.md) for an introduction and this guide for implementation and contribution workflows.
+Welcome! We appreciate bug reports, sanitized bad case reports, documentation improvements, host integrations, and code PRs.
+Read the [README](README.md) ([Chinese](README_CN.md)) for an overview, and follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 Shared coding-agent rules live in [AGENTS.md](AGENTS.md). Host installation, configuration, and integration contracts
 are maintained in the [integration guide](docs/integrations.md) ([Chinese](docs/integrations_CN.md)).
+
+## Quick path for external contributors
+
+If you are making your first contribution, you do **not** need to learn every internal engineering document upfront:
+
+1. **Pick a task** from [`good first issue`](https://github.com/TencentCloud/octop-memory/labels/good%20first%20issue) or [`help wanted`](https://github.com/TencentCloud/octop-memory/labels/help%20wanted), or discuss larger changes in [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions) first.
+2. **Fork and branch from `develop`**: `git checkout -b fix/short-topic origin/develop` (or `feature/...`).
+3. **Implement with a synthetic test**: reproduce the bug or cover the new behavior using synthetic data and a temporary database.
+4. **Run the local gate**: `make install && make all`.
+5. **Open a PR against `develop`** with a clear English title and a brief summary of what changed and how you tested it.
+
+> **First-time PRs & internal docs:** External contributors submitting a focused bug fix, test, example, or doc update do **not** need to update `docs/agent/HANDOFF.md`, `PROJECT_MAP.md`, `README_AUDIT.md`, or the GitHub Wiki themselves — maintainers will help synchronize internal engineering docs and bilingual Wiki pages during review.
+>
+> **Recognition:** Merged PRs and adopted issue / bad case reports are credited inline in [CHANGELOG.md](CHANGELOG.md) and listed in [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md).
 
 ## Getting started
 
