@@ -226,6 +226,11 @@ This repository's `adapters/dashboard/` is a source diagnostic tool; edit Octop 
 
 ## Data and writes
 
+Lifecycle GC checks both `quote_event_id` and `raw_event_ids` on Episodes, Candidates and AtomCards
+in the namespace before removing expired L0 rows. Deprecation unlinks the L2 tree leaf in the same
+transaction as the audit and count updates. GC repairs old leaves pointing to missing or inactive
+atoms in bounded batches. The CLI reports this repair pass as `stale_leaves_deleted` in JSON.
+
 | Data | Purpose |
 |---|---|
 | L0 `RawEvent` | Original evidence, filtered by capture/privacy policy |

@@ -6,7 +6,7 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-The current code baseline is **1.0.3**, as declared in `pyproject.toml`. The following work is merged and no longer
+The current code baseline is **1.0.7**, as declared in `pyproject.toml`. The following work is merged and no longer
 awaiting review or release. Inclusion in the baseline does not mean the current environment has revalidated
 PostgreSQL, real hosts, or release artifacts.
 
@@ -33,6 +33,29 @@ Both reported cases failed against 1.0.7 on SQLite. All 14 focused cases passed 
 including SQLite and dedicated PostgreSQL coverage of a service restart after 5,001 subsequent
 deliveries, source-key conflicts, and a race between separate backend handles. See the [test matrix](TEST_MATRIX.md).
 The changes are local pending review and release. Roll all writers for a space forward together.
+
+### PostgreSQL lifecycle GC parity
+
+- **Status:** Validated on `feature/pg-lifecycle-gc`; pending PR review against `develop`. Unreleased.
+- **Problem and scenario:** `run_gc()` previously poked private SQLite attributes (`_conn`, `_ns`) and returned empty stats on PostgreSQL (D46-C / M6 gap). In addition, rejected-candidate and deprecated-atom passes fetched `ORDER BY created_at DESC LIMIT max_rows_per_pass` before filtering by decision/deprecation timestamps in Python, starving older expired rows whenever newer or active rows exceeded the per-pass cap.
+- **Scope and acceptance:** Add bounded retention methods (`delete_rejected_candidates`, `delete_deprecated_atoms`, `delete_orphan_raw_events`) to `MemoryBackend`, `SqliteMemoryBackend`, `PostgresMemoryBackend`, and `Memory`, matching `delete_journal`. Route `run_gc()` through those methods while preserving safe no-op behavior for partial/custom backends without them. Issues #70 and #71 define the follow-up tree and Episode retention behavior below.
+- **Approach and key files:** `storage/backends/__init__.py`, `storage/backends/sqlite.py`, `storage/backends/postgres.py`, `core.py`, `pipeline/lifecycle/gc.py`. SQL filtering orders eligible rows ascending by timestamp with `LIMIT` to eliminate starvation and avoid hydrating full rows. `delete_orphan_raw_events` runs a `LIMIT 1` index probe on `raw_events` before scanning references, avoiding SQLite full-table reference scans and PostgreSQL CTE JIT compilation overhead (~284 ms down to ~0.04 ms on a 50k-atom/50k-raw empty-expiration benchmark with default `jit=on`). PostgreSQL reference exclusion and deletion are strictly scoped by `namespace`.
+- **Validation:** Verified against SQLite and dedicated PostgreSQL 16 via `TEST_POSTGRES_DSN=... make all RUN=".venv/bin/python -m"` (ruff, strict mypy, full pytest including `TestLifecycleGcParity` and `test_postgres_gc_isolates_namespaces`). Optional external-host suites (`octop_harness` middleware and `HERMES_SOURCE` E2E) skipped without those checkouts.
+- [PR #69](https://github.com/TencentCloud/octop-memory/pull/69) supplies the shared lifecycle implementation.
+
+### Episode evidence and deprecated tree leaves
+
+⚠️ Recall/write path change. [#70](https://github.com/TencentCloud/octop-memory/issues/70) and
+[#71](https://github.com/TencentCloud/octop-memory/issues/71) are implemented locally on the dual-backend GC from #69.
+Expired raw events referenced only by an Episode were deleted. Archived atoms left visible or empty leaves.
+Both SQL backends must retain the two forms of Episode evidence, unlink leaves on deprecation, and repair
+legacy dangling leaves within the GC limit. See [the storage contract](PROJECT_MAP.md#data-and-writes).
+The six new SQLite/PostgreSQL regression cases failed before the fix. After the change, the focused
+GC, idle maintenance and deprecation selection passed all 49 cases with dedicated PostgreSQL 16 and SQLite.
+The full gate on the #69-based fix passed Ruff, strict mypy and 1,769 tests with 11 optional/platform skips.
+The local integration with develop at `585b4b2` passed all 50 selected tests, including the
+#75 MCP session-filter regression. See [TEST_MATRIX](TEST_MATRIX.md).
+Recovery of original text already deleted by older GC requires a backup.
 
 ### Codex memory setup prompt
 
