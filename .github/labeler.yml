@@ -1,0 +1,62 @@
+"area:storage":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/octop_memory/storage/**"
+          - "src/octop_memory/operations/**"
+
+"area:recall":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/octop_memory/pipeline/recall/**"
+          - "src/octop_memory/domain/**"
+          - "evals/**"
+
+"area:extraction":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/octop_memory/pipeline/extractor/**"
+          - "src/octop_memory/pipeline/promotion/**"
+          - "src/octop_memory/pipeline/page/**"
+          - "src/octop_memory/pipeline/episode/**"
+
+"area:mcp-server":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/octop_memory/server/**"
+          - "SERVER.md"
+
+"area:cli":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/octop_memory/adapters/cli/**"
+
+"plugin:harness":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "plugins/harness/**"
+
+"plugin:openclaw":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "plugins/openclaw/**"
+
+"plugin:hermes":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "plugins/hermes/**"
+
+"documentation":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "*.md"
+          - "docs/**"
+
+"tests":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "tests/**"
+
+"ci":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"

@@ -1,0 +1,65 @@
+name: Bad Case Report / 记忆 Bad Case 反馈
+description: Report a reproducible memory bad case (missed recall, noisy injection, stale conflict, or extraction error) / 提交可复现的记忆 Bad Case（搜不到、噪音注入、冲突未更新或提炼偏差）
+title: "[bad-case] "
+labels: ["bad-case", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Welcome to **Octop Memory Bad Case Reports** (Octop Memory Officers / 记忆官)!
+        Use this form for **reproducible** memory quality issues — missed recall, noisy injection, stale conflict, or wrong extraction.
+        Accepted sanitized cases are added to our official regression/evaluation suite (`evals/`) with credit in `CHANGELOG.md` and `ACKNOWLEDGMENTS.md`.
+        Not sure whether it's a bad case or a configuration/tuning question? Start a thread in [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions) first — maintainers can convert confirmed cases into tracked issues with one click.
+
+        欢迎参与 **Octop Memory Bad Case 反馈（记忆官共建）**！请用此表单提交**可复现**的记忆质量问题（存了搜不到、误注入噪音、决策冲突未更新、提炼丢失限定条件等）。采纳的脱敏案例将收录进官方评测/回归测试集（`evals/`），并在 `CHANGELOG.md` 与 `ACKNOWLEDGMENTS.md` 中署名致谢。如不确定是 Bad Case 还是配置调优问题，欢迎先发到 [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)，确认后维护者可一键转为跟踪 Issue。
+  - type: dropdown
+    id: failure-type
+    attributes:
+      label: Bad case category / 问题类型
+      options:
+        - Missed recall / 存了但搜不到（含疑问句式或同义表达）
+        - Irrelevant injection / 召回了不相关的噪音记忆
+        - Stale conflict / 决策变更后仍返回旧结论
+        - Missed extraction / 重要信息没提炼出来
+        - Wrong extraction / 提炼丢了限定条件或曲解原意
+        - Duplicate candidates / 重复候选刷屏
+    validations:
+      required: true
+  - type: textarea
+    id: turns
+    attributes:
+      label: Sanitized conversation or stored facts / 脱敏对话或已有记忆
+      description: Replace real names, projects, and secrets with placeholders (e.g. Project Alpha, User A). / 请用占位符替换真实姓名、项目名与敏感信息。
+      placeholder: |
+        Turn 1 (User): "Project Alpha v2 APIs must return JSON; keep v1 XML unchanged."
+        Turn 2 (User, 3 days later): "What format should v1 APIs return?"
+
+        （示例）第 1 轮：「项目 Alpha 的 v2 新接口统一返回 JSON，v1 旧接口保持 XML 不变。」
+        第 2 轮（3 天后）：「v1 接口应该返回什么格式？」
+    validations:
+      required: true
+  - type: textarea
+    id: expected-vs-actual
+    attributes:
+      label: Expected vs. actual memory behavior / 期望结果 vs 实际表现
+      placeholder: |
+        Expected / 期望: Recall that v1 keeps XML while v2 uses JSON.
+        Actual / 实际: Returned empty / recalled v2 JSON rule for v1.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Version, backend & host / 版本、后端与宿主
+      placeholder: e.g. octop-memory 1.0.7, SQLite, Claude Code MCP / Python API
+    validations:
+      required: true
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: Privacy & eval adoption consent / 脱敏与评测收录确认
+      options:
+        - label: This case is fully sanitized / synthetic and contains no personal or confidential data. / 本案例已完全脱敏，不含个人隐私或机密数据。
+          required: true
+        - label: You may include this anonymized case in octop-memory's public regression tests / evals (optional). / 同意将本脱敏案例收录进官方开源回归测试与评测集（可选）。
+          required: false

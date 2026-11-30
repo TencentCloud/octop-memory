@@ -1,0 +1,49 @@
+name: Feature request / 功能建议
+description: Suggest a capability, host integration, or DX improvement / 提出新能力、宿主接入或体验优化建议
+title: "[feat] "
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea or want to connect a new agent host? Share the use case below.
+        For open-ended architecture brainstorming, start a thread in [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions).
+
+        有新点子或想接入新 Agent 宿主？欢迎在下方描述你的场景；开放式架构探讨欢迎直接发到 [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions)。
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case（痛点与使用场景）
+      description: Who needs this and what scenario does it solve? / 谁会在什么场景下遇到这个问题？
+      placeholder: Describe the scenario and why current behavior falls short... / 描述你的使用场景和当前缺口...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 期望方案
+      description: How should it work from a user or developer perspective? / 你希望它从用户或开发者视角如何工作？
+      placeholder: Describe the ideal CLI, API, MCP tool, or plugin behavior... / 描述理想的接口、命令或交互方式...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary area / 涉及模块
+      options:
+        - Capture & extraction / 采集与提炼
+        - Promotion & conflict governance / 晋升与冲突治理
+        - Recall & ranking / 召回与排序
+        - Storage & maintenance (SQLite / PostgreSQL) / 存储与维护
+        - Standalone HTTP MCP server / 独立 HTTP MCP 服务
+        - Host / terminal plugin (Claude Code / Cursor / Codex / OpenClaw / Hermes / new host) / 宿主与终端插件
+        - CLI / Visualization UI / DX / 命令行、可视化面板与开发体验
+        - Evals & benchmarks / 评测与基准集
+        - Documentation / 文档与示例
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or extra context / 备选方案或补充信息
+      description: Links, screenshots, compatibility notes, or whether you'd like to open a PR. / 可附参考链接、截图、兼容性说明，或注明是否愿意参与提交 PR。
