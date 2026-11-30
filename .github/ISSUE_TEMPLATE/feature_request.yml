@@ -1,0 +1,45 @@
+name: Feature request
+description: Suggest a capability, integration, or ergonomic improvement
+title: "[feat] "
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea or want to connect a new agent host? Share the use case below.
+        For open-ended architecture brainstorming, feel free to start a thread in [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: Who needs this and what scenario does it solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should it work from a user or developer perspective?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary area
+      options:
+        - Capture & extraction
+        - Promotion & conflict governance
+        - Recall & ranking
+        - Storage & maintenance (SQLite / PostgreSQL)
+        - Standalone HTTP MCP server
+        - Host / terminal plugin (Claude Code / Cursor / Codex / OpenClaw / Hermes / new host)
+        - CLI / Visualization UI / DX
+        - Evals & benchmarks
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or extra context
+      description: Links, screenshots, compatibility notes, or willingness to open a PR.

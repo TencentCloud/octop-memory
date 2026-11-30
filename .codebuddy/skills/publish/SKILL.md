@@ -115,6 +115,8 @@ git checkout -B {RELEASE_BRANCH_PREFIX}{version} {REMOTE}/{INTEGRATION_BRANCH}
 
    **CHANGELOG 内容必须用中文书写。** 将每个提交总结为简洁的中文要点 — 不要逐字翻译提交信息。适当合并相关提交。
 
+   **社区致谢约定：** 若条目源自社区或跨团队 PR / Issue / 记忆翻车案例，在条目末尾附编号与 `@username` 致谢（如 `（#59，by @user）` 或 `（#25，#29，感谢 @reporter 反馈、@author 修复）`），并同步检查 [ACKNOWLEDGMENTS.md](../../../ACKNOWLEDGMENTS.md) 是否已收录对应贡献者与反馈者。
+
    分类规则：
    - 以 `feat:` 或 `feat(` 开头 → **新增**
    - 以 `fix:` 或 `fix(` 开头 → **修复**

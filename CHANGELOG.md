@@ -5,28 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Community PRs and adopted issue reports are credited inline per release and collected in [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md).
+
 ## [Unreleased]
 
 ### 新增
 
-- `run_gc()` 生命周期清理支持 PostgreSQL 后端：通过 `MemoryBackend` 统一提供被拒候选、已停用 Atom 与无引用原始事件的有界清理原语，SQLite 与 PostgreSQL 行为一致并严格按命名空间隔离。
+- `run_gc()` 生命周期清理支持 PostgreSQL 后端：通过 `MemoryBackend` 统一提供被拒候选、已停用 Atom 与无引用原始事件的有界清理原语，SQLite 与 PostgreSQL 行为一致并严格按命名空间隔离（#69，by @fancyboi999）。
 
 ### 修复
 
-- 独立 MCP 的 `memory_candidates` 按 `session_id` 过滤候选，避免返回其他会话的候选。
+- 独立 MCP 的 `memory_candidates` 按 `session_id` 过滤候选，避免返回其他会话的候选（#74，#75，by @HankGuo）。
 - Codex 工具结果按结构化事件类型过滤，兼容仍发送 `role=user` 的旧客户端。默认只含工具结果的批次跳过提取。
 - MCP 在 SQLite 和 PostgreSQL 中按来源键持久去重。长会话重投可返回原证据 ID，旧 raw 及其引用保留。
-- 废弃 Atom 时立即移除其树叶。GC 分批修复旧树叶，并保留同一命名空间中 Episode 引用的原始事件。
-- `run_gc()` 的被拒候选与已停用 Atom 清理改为在数据库侧按时间条件过滤并升序限流，修复活跃或新记录数量超过 `max_rows_per_pass` 时旧记录无法被清理的问题。
+- 废弃 Atom 时立即移除其树叶。GC 分批修复旧树叶，并保留同一命名空间中 Episode 引用的原始事件（#70，#71，感谢 @fancyboi999 反馈）。
+- `run_gc()` 的被拒候选与已停用 Atom 清理改为在数据库侧按时间条件过滤并升序限流，修复活跃或新记录数量超过 `max_rows_per_pass` 时旧记录无法被清理的问题（#69，by @fancyboi999）。
 
 ## [1.0.7] - 2026-11-26
 
 ### 新增
 
-- 安装 `octop-memory[server]` 可运行独立的 HTTP MCP 服务，按记忆空间隔离数据，并为每个终端单独签发、轮换和撤销凭据。
+- 安装 `octop-memory[server]` 可运行独立的 HTTP MCP 服务，按记忆空间隔离数据，并为每个终端单独签发、轮换和撤销凭据（#59，by @ArvinQi）。
 - Codex 终端 hook 支持由当前对话模型或配套 Octop 服务复核记忆。启用面板同步后，终端可拉取并确认已发布的提取配置。复核按一条事实附一份原话证据提交，重复事实合并证据，明确变更可更新原记忆。
 - 宿主可用 `extraction.keep_rules` 和 `extraction.skip_rules` 指定提取时应保留或跳过的内容。
-- `memory_search` 和 `MemoryService.recall()` 支持设置词项覆盖率下限 `recall.min_token_coverage`。默认值 `0.0` 表示关闭。启用后，相关结果不足时可少于条数上限，也可以为空。
+- `memory_search` 和 `MemoryService.recall()` 支持设置词项覆盖率下限 `recall.min_token_coverage`。默认值 `0.0` 表示关闭。启用后，相关结果不足时可少于条数上限，也可以为空（#56，by @ArvinQi）。
 
 ### 修复
 
@@ -59,7 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 变更
 
-- 新增 `plugins/harness`（包名 `octop-memory-harness`）：为 Claude Code、Codex、Cursor、Kiro、DSH 安装召回与上报 hook。凭据在运行时传入，写进用户目录下权限 `0600` 的 `config.json`。客户端本地解析 transcript 后调用 `memory_capture(events=...)`，服务端不再解析对话记录。DSH 使用原生插件 `dsh-octop-memory`。安装脚本在 `develop` 分支，尚未进入 `main`。
+- 新增 `plugins/harness`（包名 `octop-memory-harness`）：为 Claude Code、Codex、Cursor、Kiro、DSH 安装召回与上报 hook。凭据在运行时传入，写进用户目录下权限 `0600` 的 `config.json`。客户端本地解析 transcript 后调用 `memory_capture(events=...)`，服务端不再解析对话记录。DSH 使用原生插件 `dsh-octop-memory`。安装脚本在 `develop` 分支，尚未进入 `main`（#47，by @ArvinQi）。
 - PostgreSQL checkpoint 裁剪需指定已核实归属的线程，实际裁剪前需在所有宿主上暂停该线程的执行、恢复和分叉。定时维护跳过共享 PG checkpoint 表。可预览并按数量、日期和恢复依赖裁剪，支持从 DeltaChannel 恢复最后一条回复后裁剪已结束的任务级子图。持久子图及其父线程保留。裁剪只回收删除后已无引用的候选 blob 版本。
 - SQLite checkpoint 裁剪支持由宿主提供 `messages` 的 DeltaChannel。在仅依赖消息增量的根图保留边界写入完整快照后，裁掉旧父链及写入，并保留窗口内的 checkpoint ID 和恢复状态。
 - Checkpoint 库不再随对话无限变大。长会话每轮都会落一份快照，旧快照会一直占空间。现在可以按线程裁掉已经用完的旧快照，只保留还能恢复和回放的检查点。正在执行的任务，以及还要继续用的子图，不会被裁掉。
@@ -84,19 +86,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
-- 候选提炼按单批事件数（默认 100）与字符预算（默认 20,000）分批调用模型，不再把整个 session 的事件塞进一次请求；此前长会话积压会让 prompt 超出上下文、以「长度截断 / 超时」失败（#25）。
-- 「已提炼」游标写入 `{ns}_meta`（`extracted_ids/v1/<session>`），重启后从 meta 恢复，不再整段重跑（#25）。增量提取路径以 `strict=True` 持久化游标：游标写失败会让整个事务回滚、候选写入一并撤销，事件留在未提炼状态等待重试，而非被默默跳过；仅非严格路径的持久化失败才只告警。
-- 旧手动文档审计记录缺少 `uncertain` 字段时，不再信任其已比较进度：只读状态将活跃事实列为待审，后续按现有批次上限重审一次；新格式的空未决集合保留有效进度，避免重复调用模型（#33）。
-- EntityPage 再生成写回校验页面修订号，拒绝覆盖模型调用期间的用户编辑、事实 dirty 标记或更新的生成结果；迟到的生成失败不会重新污染已成功的新页。SQLite/PostgreSQL schema 2 自动补充修订列，SQLite 并发首次迁移使用短写事务；原有 summary_version 含义及不带条件的旧页接口调用保持兼容。
-- Windows 宿主文件扫描忽略带根或驱动器的 allowlist glob，避免 rooted pattern 抛错；portable source 测试正确隔离 Windows 用户目录。
-- **Hermes 适配器不再丢弃 `llm` / `extraction` 配置**：`_bridge_config()` 现在按桥解析器的同一语义把两个配置块转发进 `MemoryRuntimeConfig`，`$HERMES_HOME/octopmemory.json` 里的模型端点与抽取开关能真正抵达运行时；非对象值按缺省处理，坏配置不会挡住启动，`stats` 输出依旧不回显 `api_key`。此前 Hermes 宿主永远落到 `NoopLLMClient`，模型辅助抽取静默不可用（无 candidate/atom，也不报错）（#9）。
+- 候选提炼按单批事件数（默认 100）与字符预算（默认 20,000）分批调用模型，不再把整个 session 的事件塞进一次请求；此前长会话积压会让 prompt 超出上下文、以「长度截断 / 超时」失败（#25，#29，感谢 @leidake 反馈、@TrueFurina 实现）。
+- 「已提炼」游标写入 `{ns}_meta`（`extracted_ids/v1/<session>`），重启后从 meta 恢复，不再整段重跑（#25，#29，by @TrueFurina）。增量提取路径以 `strict=True` 持久化游标：游标写失败会让整个事务回滚、候选写入一并撤销，事件留在未提炼状态等待重试，而非被默默跳过；仅非严格路径的持久化失败才只告警。
+- 旧手动文档审计记录缺少 `uncertain` 字段时，不再信任其已比较进度：只读状态将活跃事实列为待审，后续按现有批次上限重审一次；新格式的空未决集合保留有效进度，避免重复调用模型（#33，by @TrueFurina，感谢 @adogshz 在 #28 提出同类问题）。
+- EntityPage 再生成写回校验页面修订号，拒绝覆盖模型调用期间的用户编辑、事实 dirty 标记或更新的生成结果；迟到的生成失败不会重新污染已成功的新页。SQLite/PostgreSQL schema 2 自动补充修订列，SQLite 并发首次迁移使用短写事务；原有 summary_version 含义及不带条件的旧页接口调用保持兼容（#24，by @66cmw）。
+- Windows 宿主文件扫描忽略带根或驱动器的 allowlist glob，避免 rooted pattern 抛错；portable source 测试正确隔离 Windows 用户目录（#26，by @fengyue-xve）。
+- **Hermes 适配器不再丢弃 `llm` / `extraction` 配置**：`_bridge_config()` 现在按桥解析器的同一语义把两个配置块转发进 `MemoryRuntimeConfig`，`$HERMES_HOME/octopmemory.json` 里的模型端点与抽取开关能真正抵达运行时；非对象值按缺省处理，坏配置不会挡住启动，`stats` 输出依旧不回显 `api_key`。此前 Hermes 宿主永远落到 `NoopLLMClient`，模型辅助抽取静默不可用（无 candidate/atom，也不报错）（#9，#15，感谢 @AceJY 反馈、@fengyue-xve 修复）。
 - 补齐 `MemoryService.review_new_memory(max_atoms=20)` 公共入口，修复宿主保存后和定时维护静默跳过手动文档审核的问题；保存仍不等待模型。新增真实 octop-harness 中间件与 SQLite/PostgreSQL 的跨包测试，并纳入 CI 和发布检查（TencentCloud/Octop#2358）。
-- 手动文档审计中，无结论（`uncertain`）的比较仍推进游标，但不再被报告为 `complete`：未验证的 atom 按断言哈希记录，后续无待比对项的巡检仍返回 `uncertain`；新文档 revision 重新比对后可恢复 `complete`（TencentCloud/octop-memory#33）。
-- 手动文档审计的未决集合改按当前活跃 atom 计算：已停用、已删除或断言已变的记录不再滞留，`remaining` 与状态读取同样只统计活跃 atom，因此停用一个 atom 后无需修改文档即可清除 `uncertain`，SQLite/PostgreSQL 同组回归（TencentCloud/octop-memory#33）。
+- 手动文档审计中，无结论（`uncertain`）的比较仍推进游标，但不再被报告为 `complete`：未验证的 atom 按断言哈希记录，后续无待比对项的巡检仍返回 `uncertain`；新文档 revision 重新比对后可恢复 `complete`（#33，by @TrueFurina）。
+- 手动文档审计的未决集合改按当前活跃 atom 计算：已停用、已删除或断言已变的记录不再滞留，`remaining` 与状态读取同样只统计活跃 atom，因此停用一个 atom 后无需修改文档即可清除 `uncertain`，SQLite/PostgreSQL 同组回归（#33，by @TrueFurina）。
 
 ### 变更
 
-- **修正 Hermes 安装文档**：`docs/integrations.md` 与 provider README 收敛为一条可用路径——用 `hermes plugins install TencentCloud/octop-memory/plugins/hermes/octopmemory --ref <完整 40 位 SHA>` 从本仓子目录直接安装，无需独立插件仓库；并补充用 `hermes --print-runtime-command` 获取网关实际解释器。同时写明仓库未向 PyPI 发布独立的 `octop-memory-hermes` 插件包（按旧命令执行会 404），`installer.py` 仅为仓库内 E2E 工具（#10）。
+- **修正 Hermes 安装文档**：`docs/integrations.md` 与 provider README 收敛为一条可用路径——用 `hermes plugins install TencentCloud/octop-memory/plugins/hermes/octopmemory --ref <完整 40 位 SHA>` 从本仓子目录直接安装，无需独立插件仓库；并补充用 `hermes --print-runtime-command` 获取网关实际解释器。同时写明仓库未向 PyPI 发布独立的 `octop-memory-hermes` 插件包（按旧命令执行会 404），`installer.py` 仅为仓库内 E2E 工具（#10，#16，感谢 @AceJY 反馈、@fengyue-xve 修复）。
 
 ## [1.0.2] - 2026-10-16
 
@@ -115,10 +117,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
-- 线程 ident 复用时关闭被丢弃的 SQLite 连接，短命线程不再累积 fd 并最终进入不可恢复的 disk I/O error（TencentCloud/Octop#1339）。
-- PostgreSQL 空闲连接不再长期占用：连接建立时申请 `idle_session_timeout`（PostgreSQL 14+，旧版本自动降级）；本地按同一阈值主动关闭并重拨，不必等下一条语句。checkpointer 连接池 `min_size` 改为 0，空闲超过 `max_idle` 后关闭。常驻 agent 不再永久持有 1–2 个连接（TencentCloud/Octop#1795）。小时 checkpoint 裁剪在打开连接池之前会拒绝已空闲的 Postgres backend。
-- checkpointer 连接池在取出连接时做存活性探测，丢弃服务器已关闭的连接并重建（TencentCloud/Octop#1172）。
-- 提炼补全默认带 `max_tokens` 预算（2048）；调用方传入 `None` 视为未设置并回落到该默认值，避免推理模型占满上下文并超过读取超时（TencentCloud/Octop#1360）。
+- 线程 ident 复用时关闭被丢弃的 SQLite 连接，短命线程不再累积 fd 并最终进入不可恢复的 disk I/O error（#5，TencentCloud/Octop#1339，by @vicfei）。
+- PostgreSQL 空闲连接不再长期占用：连接建立时申请 `idle_session_timeout`（PostgreSQL 14+，旧版本自动降级）；本地按同一阈值主动关闭并重拨，不必等下一条语句。checkpointer 连接池 `min_size` 改为 0，空闲超过 `max_idle` 后关闭。常驻 agent 不再永久持有 1–2 个连接（#7，TencentCloud/Octop#1795，by @fengyue-xve）。小时 checkpoint 裁剪在打开连接池之前会拒绝已空闲的 Postgres backend。
+- checkpointer 连接池在取出连接时做存活性探测，丢弃服务器已关闭的连接并重建（#3，TencentCloud/Octop#1172，by @vicfei）。
+- 提炼补全默认带 `max_tokens` 预算（2048）；调用方传入 `None` 视为未设置并回落到该默认值，避免推理模型占满上下文并超过读取超时（#6，TencentCloud/Octop#1360，by @haiyu614）。
 - 提高删除后与空闲维护的 SQLite 增量 vacuum 页数，避免 300 页的小时预算在大批删除后追不上。compact 统计计入 SQLite 主库、WAL 与 shm，Postgres 则报告数据库大小与回收字节。
 
 ### 变更

@@ -1,0 +1,75 @@
+name: Bug report
+description: Report a defect or unexpected behavior in octop-memory
+title: "[bug] "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please sanitize logs, credentials, and personal paths before submitting.
+        For general questions, use [GitHub Discussions](https://github.com/TencentCloud/octop-memory/discussions).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+      placeholder: Describe what went wrong vs. expected behavior...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, Python snippet, or MCP call with synthetic data.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: octop-memory version
+      placeholder: e.g. 1.0.7 or commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Storage backend
+      options:
+        - SQLite
+        - PostgreSQL
+        - Both SQLite and PostgreSQL
+        - Not applicable
+    validations:
+      required: true
+  - type: dropdown
+    id: integration
+    attributes:
+      label: Integration surface
+      options:
+        - Python API (Memory / MemoryService)
+        - Standalone HTTP MCP server (octop-memory serve)
+        - Terminal hooks (Claude Code / Codex / Cursor / Kiro / DSH)
+        - CLI (octop-memory)
+        - OpenClaw plugin
+        - Hermes plugin
+        - JSON-RPC bridge
+        - Octop / octop-harness
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs / traceback
+      description: Remove credentials, personal paths, and private memory content.
+      render: shell
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission check
+      options:
+        - label: I have removed personal data, secrets, and real database files.
+          required: true
