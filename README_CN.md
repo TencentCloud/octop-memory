@@ -95,6 +95,11 @@ print(result.rendered)
 
 示例会创建本地 SQLite 数据库；最小 FTS 验证请使用原文中出现的词。`Memory.search()` 检索归档对话消息，与事实召回是不同入口。
 
+完整的决策更新示例可在开发仓库中运行 `uv run python examples/decision_conflict_walkthrough.py`。
+[示例](examples/decision_conflict_walkthrough.py)将 PostgreSQL 决策显式替换为 v1 使用 SQLite，展示当前决策召回、
+已被替代的历史，以及原始 `RawEvent` 和记录替换过程的 `Journal`。示例使用合成数据和临时 SQLite 数据库，
+无需 LLM、网络请求或凭据。这里演示的是用户显式更正，而非自动冲突检测。
+
 <a id="多终端共享记忆-mcp"></a>
 
 ### 方式二：让 Claude Code / Cursor / Codex 共享本地记忆（HTTP MCP）
