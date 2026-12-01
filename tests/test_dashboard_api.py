@@ -445,3 +445,60 @@ class TestDefaults:
         # Cleanup.
         app.state.default_db_path = ""
         app.state.default_namespace = ""
+
+
+# ---------------------------------------------------------------------------
+# Tests: read-only default and cross-origin protection
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def read_write_app():
+    """Temporarily start the app as if launched with --allow-write."""
+    app.state.read_only = False
+    yield app
+    app.state.read_only = True
+
+
+def _row_count(db_path: str, table: str) -> int:
+    conn = sqlite3.connect(db_path)
+    try:
+        return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def test_defaults_report_read_only(client: TestClient) -> None:
+    assert client.get("/api/defaults").json()["read_only"] is True
+
+
+def test_write_endpoints_rejected_by_default(client: TestClient, db_file: str) -> None:
+    params = {"db_path": db_file, "namespace": "openclaw__default"}
+    patch = client.patch("/api/candidates/openclaw__default_cand1", params=params, json={"status": "rejected"})
+    delete_raw = client.delete("/api/raw_events/openclaw__default_evt1", params=params)
+    delete_atom = client.delete("/api/atoms/openclaw__default_atom1", params=params)
+    assert (patch.status_code, delete_raw.status_code, delete_atom.status_code) == (403, 403, 403)
+    assert _row_count(db_file, "openclaw__default_raw_events") == 1
+    conn = sqlite3.connect(db_file)
+    try:
+        row = conn.execute("SELECT status FROM openclaw__default_candidates WHERE id=?", ("openclaw__default_cand1",))
+        assert row.fetchone()[0] == "pending"
+    finally:
+        conn.close()
+
+
+def test_write_endpoints_work_with_allow_write(client: TestClient, db_file: str, read_write_app) -> None:
+    params = {"db_path": db_file, "namespace": "openclaw__default"}
+    assert client.get("/api/defaults").json()["read_only"] is False
+    resp = client.patch("/api/candidates/openclaw__default_cand1", params=params, json={"status": "rejected"})
+    assert resp.status_code == 200
+    assert client.delete("/api/raw_events/openclaw__default_evt1", params=params).status_code == 200
+    assert _row_count(db_file, "openclaw__default_raw_events") == 0
+
+
+def test_cross_origin_requests_get_no_cors_headers(client: TestClient, db_file: str) -> None:
+    headers = {"Origin": "https://evil.example", "Access-Control-Request-Method": "DELETE"}
+    preflight = client.options("/api/raw_events/x", headers=headers)
+    assert "access-control-allow-origin" not in preflight.headers
+    resp = client.get("/api/defaults", headers={"Origin": "https://evil.example"})
+    assert "access-control-allow-origin" not in resp.headers

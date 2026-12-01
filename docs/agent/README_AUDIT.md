@@ -23,7 +23,7 @@ Check these claims and both READMEs when public behavior changes. Maintain curre
 | Host files | Defaults include MEMORY/USER/DREAMS, dated diaries, topics/projects. HostFilesIndex always uses SQLite; scanning is not semantic review. Service recall/Hermes prefetch do not inherit all tool-search configuration |
 | Data maintenance | Keep deduplication, retention, and vacuum distinct. Explain backups, the offline declaration, and old-reader compatibility |
 | Manual documents | USER.md/MEMORY.md take priority. save stores/notifies; a host worker calls synchronous `MemoryService.review_new_memory(max_atoms=20)` with a provider, off the reply path. Preserve source/confidence checks, atomic soft deactivation, and replacement candidates. Deduplicate only against actual session snapshots; do not import full documents into atoms/indexes; Service, retention, recall |
-| Distribution | Validate sdist allowlists, wheels, and standalone plugins separately. Do not present the source dashboard as a wheel feature |
+| Distribution | Validate sdist allowlists, wheels, and standalone plugins separately. The dashboard ships in the wheel behind the `dashboard` extra; verify it is read-only by default and SQLite-only |
 
 Entry points and commands live in [PROJECT_MAP](PROJECT_MAP.md) and [TEST_MATRIX](TEST_MATRIX.md).
 Correct the affected claim when it drifts; do not copy full README passages or record private runtime samples.

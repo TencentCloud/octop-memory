@@ -4,6 +4,7 @@ Usage:
     octop-memory dashboard
     octop-memory dashboard --db-path ~/.octopmemory/openclaw__default/memory.sqlite --namespace openclaw__default
     octop-memory dashboard --port 7861
+    octop-memory dashboard --allow-write   # enable review/deprecate/delete
 """
 
 from __future__ import annotations
@@ -54,6 +55,12 @@ def _find_free_port(start: int = 7860, attempts: int = 10) -> int:
     help="Listen address.",
 )
 @click.option(
+    "--allow-write",
+    is_flag=True,
+    default=False,
+    help="Enable review/deprecate/delete actions. Default is read-only.",
+)
+@click.option(
     "--no-browser",
     is_flag=True,
     default=False,
@@ -64,6 +71,7 @@ def dashboard_cmd(
     namespace: str | None,
     port: int | None,
     host: str,
+    allow_write: bool,
     no_browser: bool,
 ) -> None:
     """Launch the local memory visualization dashboard (FastAPI + static frontend).
@@ -83,6 +91,8 @@ def dashboard_cmd(
             f"Missing dependency fastapi. Run: pip install 'octop-memory[dashboard]'\nDetails: {e}"
         ) from e
 
+    app.state.read_only = not allow_write
+
     # Auto-detect a free port.
     actual_port = port if port is not None else _find_free_port(7860)
 
@@ -99,6 +109,7 @@ def dashboard_cmd(
     click.echo("  octop-memory dashboard")
     click.echo("=" * 60)
     click.echo(f"  URL: {url}")
+    click.echo(f"  Mode: {'read-write' if allow_write else 'read-only'}")
     if params_hint:
         click.echo(f"  Params: {', '.join(params_hint)}")
     click.echo("  Press Ctrl+C to stop the server")

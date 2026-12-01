@@ -182,7 +182,7 @@ octop-memory --help
 
 Run `<command> --help` for arguments. `db slim FILE` previews SQLite checkpoint deduplication; `--apply --offline` creates a backup and performs it without deleting history. Read [checkpoint compatibility and maintenance](CONTRIBUTING.md#checkpoint-maintenance) before migration or reader downgrade.
 
-> Note: The local dashboard is available from a source checkout with `[dashboard]` dependencies; its modules are currently excluded from the wheel. Installing `octop-memory[dashboard]` from PyPI alone does not provide the dashboard command.
+> Note: `pip install "octop-memory[dashboard]"` provides `octop-memory dashboard`, a local explorer for SQLite databases. It is read-only and listens on `127.0.0.1` by default; pass `--allow-write` to enable candidate review, atom deprecation and raw-event deletion. PostgreSQL databases are not supported by the dashboard.
 
 <a id="external-agent-adapters"></a>
 
@@ -214,7 +214,7 @@ src/octop_memory/
 ├── storage/              # SQLite / PostgreSQL, checkpoints, vector indexes
 ├── ports/                # External capability interfaces, including LLM clients
 ├── domain/               # Shared alias and time rules
-├── adapters/             # JSON-RPC bridge, CLI, source-only dashboard
+├── adapters/             # JSON-RPC bridge, CLI, local SQLite dashboard
 └── operations/           # Import/export, migration, portable packages
 plugins/                  # External agent adapters (harness, openclaw, hermes)
 examples/                 # Public API example

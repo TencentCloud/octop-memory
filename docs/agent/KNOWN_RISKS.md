@@ -76,7 +76,8 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   tool-search configuration or host-file sources.
 - Hermes/Python Runtime does not expand profile policies. Setting `profile="privacy"` alone does not tighten capture/redaction.
   Set policies explicitly and inspect stats. OpenClaw's TS profile table applies only to that plugin.
-- The dashboard accesses SQLite directly and is absent from the wheel. Optional-dependency versions, large migrations,
+- The dashboard accesses SQLite directly and does not support PostgreSQL. It has no authentication, so keep the default
+  `127.0.0.1` binding; `--allow-write` enables unaudited direct table writes. Optional-dependency versions, large migrations,
   and real host hooks require separate validation.
 - Validate Hermes installation interpreters, `.pth` locations, and standalone versus installer distributions separately.
   OpenClaw hybrid recall depends on a real host invoking prefetch.

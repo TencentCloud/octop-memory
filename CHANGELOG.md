@@ -11,6 +11,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### 新增
 
+- `octop-memory[dashboard]` 现在随 wheel 发布本地只读 explorer（`octop-memory dashboard`）；默认只读，需 `--allow-write` 才启用候选审核/废弃/删除；移除通配 CORS，避免其他网页跨域读取或修改本机数据库（#89）。
 - `run_gc()` 生命周期清理支持 PostgreSQL 后端：通过 `MemoryBackend` 统一提供被拒候选、已停用 Atom 与无引用原始事件的有界清理原语，SQLite 与 PostgreSQL 行为一致并严格按命名空间隔离（#69，by @fancyboi999）。
 
 ### 修复

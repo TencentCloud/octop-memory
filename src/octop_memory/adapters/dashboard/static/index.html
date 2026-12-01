@@ -148,6 +148,7 @@
     .btn-approve:hover { background: rgba(52,211,153,0.15); border-color: var(--green); }
     .btn-reject { border-color: rgba(248,113,113,0.5); color: var(--red); }
     .btn-reject:hover { background: rgba(248,113,113,0.15); border-color: var(--red); }
+    body.read-only .btn-action { display: none; }
     .btn-deprecate { border-color: rgba(100,116,139,0.5); color: var(--text3); }
     .btn-deprecate:hover { background: rgba(100,116,139,0.15); border-color: var(--text3); }
     .btn-delete { border-color: rgba(248,113,113,0.4); color: var(--red); }
@@ -170,7 +171,7 @@
     .btn-confirm-ok.warning { background: var(--yellow); color: #0f1117; }
   </style>
 </head>
-<body>
+<body class="read-only">
 
 <!-- Top bar -->
 <div class="topbar">
@@ -872,6 +873,7 @@ document.addEventListener('keydown', e => {
   try {
     const res = await fetch('/api/defaults');
     if (res.ok) {      const d = await res.json();
+      if (d.read_only === false) document.body.classList.remove('read-only');
       if (d.db_path) document.getElementById('inp-db').value = d.db_path;
       if (d.namespace) document.getElementById('inp-ns').value = d.namespace;
       if (d.db_path && d.namespace) {

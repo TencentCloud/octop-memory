@@ -19,7 +19,6 @@ from typing import Any
 # FastAPI is optional and only available when the dashboard extra is installed.
 try:
     from fastapi import Body, FastAPI, HTTPException, Query
-    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import FileResponse
     from fastapi.staticfiles import StaticFiles
 except ImportError as _e:
@@ -38,12 +37,8 @@ _STATS_ALLOWED_COLS = frozenset({"timestamp", "created_at", "occurred_at"})
 
 app = FastAPI(title="octop-memory Dashboard", version="1.0.0")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# No CORS middleware: the bundled frontend is served same-origin, and the API can read
+# arbitrary local SQLite files, so other origins must not be able to call it.
 
 # Mount static frontend files.
 if _STATIC_DIR.exists():
@@ -122,6 +117,12 @@ def _safe_order_dir(direction: str) -> str:
     if upper not in _ALLOWED_ORDER_DIRS:
         raise HTTPException(status_code=400, detail=f"非法的排序方向: {direction!r}")
     return upper
+
+
+def _require_write() -> None:
+    """Reject mutations unless the server was started with ``--allow-write``."""
+    if getattr(app.state, "read_only", True):
+        raise HTTPException(status_code=403, detail="dashboard is read-only; restart with --allow-write to modify data")
 
 
 def _safe_db_path(db_path: str) -> str:
@@ -583,6 +584,7 @@ def update_candidate_status(
     status: str = Body(..., embed=True),
 ) -> dict[str, Any]:
     """Review a candidate memory by updating its status."""
+    _require_write()
     allowed = {"promoted", "rejected", "pending", "needs_review"}
     if status not in allowed:
         raise HTTPException(status_code=400, detail=f"status 必须是 {allowed} 之一")
@@ -615,6 +617,7 @@ def deprecate_atom(
     namespace: str = Query(...),
 ) -> dict[str, Any]:
     """Soft-delete an atom by setting deprecated_at."""
+    _require_write()
     ns = _norm_ns(namespace)
     conn = _open_db(db_path, readonly=False)
     try:
@@ -644,6 +647,7 @@ def delete_raw_event(
     namespace: str = Query(...),
 ) -> dict[str, Any]:
     """Hard-delete a raw event for privacy cleanup."""
+    _require_write()
     ns = _norm_ns(namespace)
     conn = _open_db(db_path, readonly=False)
     try:
@@ -674,7 +678,7 @@ def get_defaults() -> dict[str, Any]:
     """
     db_path: str = getattr(app.state, "default_db_path", "")
     namespace: str = getattr(app.state, "default_namespace", "")
-    return {"db_path": db_path, "namespace": namespace}
+    return {"db_path": db_path, "namespace": namespace, "read_only": getattr(app.state, "read_only", True)}
 
 
 @app.get("/api/namespaces")
