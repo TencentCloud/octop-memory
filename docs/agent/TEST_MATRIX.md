@@ -112,6 +112,7 @@ without operating running agents or real user data.
 
 | Change | Repository and representative commands |
 |---|---|
+| Dashboard read-only default, packaging | memory: `uv run pytest tests/test_dashboard_api.py tests/test_dashboard_packaging.py -q`; then `uv build --wheel` and a wheel rebuilt from `uv build --sdist` must list identical files, including `adapters/dashboard/static/index.html` |
 | Service, management protocol, manual-document semantics | memory: `uv run pytest tests/test_service.py tests/test_bridge_extract.py tests/test_bridge_dashboard.py tests/test_manual_documents.py -q -rs`; persistence changes also use the dual-backend gate |
 | Turn capture, tool binding, scheduling, real Service wiring | Harness: `uv run pytest tests/test_memory_service_integration.py tests/test_memory_middleware.py tests/test_memory_tools.py tests/test_memory_integration.py -q` |
 | Memory instructions, file protection, session recall replay | Harness: `uv run pytest tests/test_strong_memory.py tests/test_memory_recall_replay.py tests/test_memory_tools.py tests/test_filesystem_guard.py -q` |

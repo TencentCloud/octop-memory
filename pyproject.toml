@@ -100,10 +100,6 @@ Changelog = "https://github.com/TencentCloud/octop-memory/blob/main/CHANGELOG.md
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/octop_memory"]
-exclude = [
-    "src/octop_memory/adapters/dashboard",
-    "src/octop_memory/adapters/cli/dashboard.py",
-]
 
 # The PyPI source distribution rebuilds the Python wheel. The full contributor
 # checkout (tests, plugins, CI, maintainer notes) remains in the source repository.

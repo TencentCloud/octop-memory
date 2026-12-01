@@ -43,7 +43,7 @@ Paths in this table are relative to `src/octop_memory/`.
 | `storage/driver_errors.py` | Exception tuples allowed to degrade at each boundary |
 | `storage/vector/`, `ports/llm/` | Optional vector indexes, embeddings, `LLMClient` |
 | `pipeline/` | extractor, promotion, page, episode, recall, lifecycle pipelines |
-| `adapters/bridge/`, `adapters/cli/`, `adapters/dashboard/` | JSON-RPC, Click CLI, source dashboard |
+| `adapters/bridge/`, `adapters/cli/`, `adapters/dashboard/` | JSON-RPC, Click CLI, local SQLite dashboard (`dashboard` extra, read-only unless `--allow-write`) |
 | `operations/migration/`, `operations/migration/portable/` | JSONL export/import, namespace migration, backfill, portable packages |
 | `operations/retention.py` | Historical runtime-error governance, semantic manual-document reconciliation, audit metadata |
 
@@ -222,7 +222,7 @@ Octop Python paths are relative to `src/octop/`; `dashboard/` starts at the Octo
 Octop's existing `infra/agents/memory/sqlite_storage.py`, `postgres_storage.py`, and `thread_cleanup.py`
 access memory tables directly. Audit those consumers when schema changes, even though algorithms belong to memory.
 Prefer library APIs for new generic SQL/data semantics; keep product ownership, runtime locks, and stop coordination in the host.
-This repository's `adapters/dashboard/` is a source diagnostic tool; edit Octop user memory pages in Octop's `dashboard/`.
+This repository's `adapters/dashboard/` is a local SQLite diagnostic tool shipped in the wheel (read-only by default; no CORS, so other origins cannot call it); edit Octop user memory pages in Octop's `dashboard/`.
 
 ## Data and writes
 

@@ -182,7 +182,7 @@ octop-memory --help
 
 参数以 `<command> --help` 为准。`db slim FILE` 默认只读预览 SQLite checkpoint 去重；添加 `--apply --offline` 后先备份再执行，不删除历史。迁移或降级 reader 前请阅读 [checkpoint 兼容性与维护](CONTRIBUTING.md#checkpoint-maintenance)。
 
-> 说明：本地 dashboard 当前仅供源码 checkout 配合 `[dashboard]` 依赖运行，其模块未打入 wheel；仅从 PyPI 安装 `octop-memory[dashboard]` 不会获得 dashboard 命令。
+> 说明：`pip install "octop-memory[dashboard]"` 即可使用 `octop-memory dashboard`，在本地浏览 SQLite 记忆库。默认只读并监听 `127.0.0.1`；加 `--allow-write` 才启用候选审核、Atom 废弃和原始事件删除。dashboard 不支持 PostgreSQL。
 
 <a id="外部-agent-适配"></a>
 
@@ -214,7 +214,7 @@ src/octop_memory/
 ├── storage/              # SQLite / PostgreSQL、checkpoint、向量索引
 ├── ports/                # LLM 等外部能力接口
 ├── domain/               # alias、时间等跨层规则
-├── adapters/             # JSON-RPC bridge、CLI、源码 dashboard
+├── adapters/             # JSON-RPC bridge、CLI、本地 SQLite dashboard
 └── operations/           # 导入导出、迁移、portable package
 plugins/                  # 外部 Agent 适配（harness、openclaw、hermes）
 examples/                 # 公共 API 示例
