@@ -296,3 +296,16 @@ class TestStrictInjectRaw:
         )
         assert result.snippets == []
         assert result.rendered == ""
+
+
+def test_interrogative_queries_recall_declarative_atoms(tmp_path) -> None:
+    """Issue #53: question forms must reach atoms written as statements."""
+    from octop_memory import Memory
+    from octop_memory.pipeline.recall import recall_for_prompt
+
+    m = Memory(namespace="q53", backend="sqlite", backend_config={"db_path": str(tmp_path / "m.sqlite")})
+    m.create_atom("用户姓王（王姓），可用于称呼。", entity_name="用户身份", actor="user")
+    m.create_atom("用户养了一只猫，名字叫墨团", entity_name="宠物", actor="user")
+    for query in ("我姓什么？", "我的姓氏是什么？", "猫叫什么"):
+        result = recall_for_prompt(m, query, thread_id="t9", session_id="s9")
+        assert result.snippets, query

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from octop_memory.pipeline.recall.parser import parse_query
+from octop_memory.pipeline.recall.parser import parse_query, topic_terms
 
 _NOW = datetime(2026, 6, 3, 12, 0, tzinfo=UTC)
 
@@ -96,3 +96,24 @@ class TestRawTokens:
     def test_latin_word_passthrough(self) -> None:
         p = parse_query("Hermes 项目", now=_NOW)
         assert "hermes" in p.raw_tokens
+
+
+def test_topic_terms_expand_surname_question() -> None:
+    for query in ("我姓什么？", "我的姓氏是什么？", "请问贵姓"):
+        assert "姓" in topic_terms(parse_query(query))
+
+
+def test_topic_terms_expand_name_question_keeps_subject() -> None:
+    terms = topic_terms(parse_query("猫叫什么"))
+    assert {"猫", "叫", "名字"} <= set(terms)
+    assert "猫叫" in terms  # original n-gram preserved
+
+
+def test_topic_terms_first_person_name_question_has_no_pronoun_term() -> None:
+    terms = topic_terms(parse_query("我叫什么名字"))
+    assert "我" not in terms
+    assert {"叫", "名字"} <= set(terms)
+
+
+def test_topic_terms_unrelated_question_unchanged() -> None:
+    assert "姓" not in topic_terms(parse_query("项目进度怎么样"))
