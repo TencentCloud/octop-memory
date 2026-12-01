@@ -268,12 +268,37 @@ _SCAFFOLD = re.compile(
 )
 
 
+# Interrogative attribute questions share no n-gram with the declarative fact that
+# answers them ("我姓什么" vs "用户姓王"). Map the question form to the words the
+# answer would contain. Additive only: the original n-grams stay in the term list.
+_SURNAME_ASK = re.compile(r"姓氏|贵姓|姓(?:什么|啥|哪个)")
+_NAME_ASK = re.compile(
+    r"(?P<subject>[^\W\d_]{1,6}?)(?:的名字)?叫(?:什么|啥)(?:名字)?"
+    r"|(?P<owner>[^\W\d_]{1,6}?)的名字(?:是什么)?"
+)
+_SPEAKER = frozenset("我你他她它咱您")
+
+
+def _question_attribute_terms(text: str) -> tuple[str, ...]:
+    terms: list[str] = []
+    if _SURNAME_ASK.search(text):
+        terms.append("姓")
+    for m in _NAME_ASK.finditer(text):
+        subject = (m.group("subject") or m.group("owner") or "").strip()
+        subject = subject.removesuffix("的")
+        terms.extend(("叫", "名字"))
+        if subject and not all(ch in _SPEAKER for ch in subject):
+            terms.insert(0, subject)
+    return tuple(terms)
+
+
 def topic_terms(parsed: ParsedQuery) -> tuple[str, ...]:
     text = parsed.topic if parsed.topic is not None else parsed.text
     if parsed.time_window:
         text = _ISO_DATE_RE.sub(" ", text)
+    attribute_terms = _question_attribute_terms(text)
     text = _SCAFFOLD.sub(" ", text)
-    return tuple(dict.fromkeys((*_word_tokens(text), *re.findall(r"(?<!\w)\d+(?!\w)", text))))[:96]
+    return tuple(dict.fromkeys((*_word_tokens(text), *re.findall(r"(?<!\w)\d+(?!\w)", text), *attribute_terms)))[:96]
 
 
 def parse_query(query: str, *, now: datetime | None = None) -> ParsedQuery:

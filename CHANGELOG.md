@@ -20,6 +20,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 - MCP 在 SQLite 和 PostgreSQL 中按来源键持久去重。长会话重投可返回原证据 ID，旧 raw 及其引用保留。
 - 废弃 Atom 时立即移除其树叶。GC 分批修复旧树叶，并保留同一命名空间中 Episode 引用的原始事件（#70，#71，感谢 @fancyboi999 反馈）。
 - `run_gc()` 的被拒候选与已停用 Atom 清理改为在数据库侧按时间条件过滤并升序限流，修复活跃或新记录数量超过 `max_rows_per_pass` 时旧记录无法被清理的问题（#69，by @fancyboi999）。
+- 召回：查询侧展开常见属性问句（姓氏类、「X叫什么」类），使「我姓什么？」「猫叫什么」能命中以陈述句写入的 atom（#53）。仅追加 term，不改变原有 n-gram；「我住在哪个城市？」这类无词法交集的问句仍需语义检索。
 
 ## [1.0.7] - 2026-11-26
 
