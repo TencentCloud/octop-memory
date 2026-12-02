@@ -63,7 +63,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 
 ## 🚀 Quick start
 
-Current release: **1.0.7**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current release: **1.0.8**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ### Option A: Embed in Python (zero dependencies)
 

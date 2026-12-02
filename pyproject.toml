@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "octop-memory"
-version = "1.0.7"
+version = "1.0.8"
 description = "Pluggable memory system with hierarchical recall, FTS search, and multiple backend support."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"
 authors = [{ name = "orcakit" }]
-keywords = ["memory", "agent", "llm", "recall", "fts", "sqlite"]
+keywords = ["memory", "agent", "llm", "mcp", "recall", "fts", "sqlite"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -93,6 +93,8 @@ octopmemory-bridge = "octop_memory.adapters.bridge.server:main"
 [project.urls]
 Homepage = "https://github.com/TencentCloud/octop-memory"
 Repository = "https://github.com/TencentCloud/octop-memory"
+Documentation = "https://github.com/TencentCloud/octop-memory/wiki"
+Discussions = "https://github.com/TencentCloud/octop-memory/discussions"
 Issues = "https://github.com/TencentCloud/octop-memory/issues"
 Changelog = "https://github.com/TencentCloud/octop-memory/blob/main/CHANGELOG.md"
 
@@ -114,6 +116,7 @@ include = [
     "/README_CN.md",
     "/LICENSE",
     "/CHANGELOG.md",
+    "/CHANGELOG_CN.md",
     "/AGENTS.md",
     "/CONTRIBUTING.md",
     "/SECURITY.md",

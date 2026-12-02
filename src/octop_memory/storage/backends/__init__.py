@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -93,6 +93,19 @@ class _Unset:
 
 
 _UNSET = _Unset()
+
+
+@runtime_checkable
+class RawCaptureBackend(Protocol):
+    def claim_capture_keys(
+        self, entries: dict[str, str], policy: str | None = None
+    ) -> dict[str, tuple[str, str | None]]:
+        """Reserve new keys and return the stored raw ID and privacy policy for conflicts."""
+        ...
+
+    def capture_history_pages(self, user: str, session: str) -> Iterator[list[RawEvent]]:
+        """Stream old raws in stable order inside the receipt transaction."""
+        ...
 
 
 @runtime_checkable
@@ -605,6 +618,47 @@ class MemoryBackend(Protocol):
     ) -> int:
         """Delete up to ``limit`` rows with ``action IN actions`` and ``timestamp < before``.
 
+        ``dry_run`` counts without deleting. Returns the row count.
+        """
+        ...
+
+    def delete_rejected_candidates(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete up to ``limit`` rejected candidates with ``decided_at < before``.
+
+        ``dry_run`` counts without deleting. Returns the row count.
+        """
+        ...
+
+    def delete_deprecated_atoms(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete up to ``limit`` deprecated atoms with ``deprecated_at < before``.
+
+        ``dry_run`` counts without deleting. Returns the row count.
+        """
+        ...
+
+    def delete_orphan_raw_events(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete up to ``limit`` unreferenced raw events with ``timestamp < before``.
+
+        Excludes raw events referenced by any atom, candidate or episode in the same
+        namespace. Must not hydrate ``content`` / ``payload`` blobs.
         ``dry_run`` counts without deleting. Returns the row count.
         """
         ...

@@ -6,7 +6,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import wraps
@@ -50,7 +50,7 @@ _FTS_VERSIONS = {"fts_text_version": FTS_TEXT_VERSION, "raw_fts_text_version": R
 # Stamped into {ns}_meta on every open. External tools (portable doctor,
 # portable list-sources) read it to distinguish a healthy octop-memory
 # store from a foreign/corrupt SQLite file. Bump when the DDL changes shape.
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 """Wait this long on a locked connection before raising ``database is locked``.
 
@@ -226,6 +226,11 @@ class SqliteMemoryBackend:
                 content TEXT NOT NULL,
                 payload TEXT NOT NULL DEFAULT '{{}}'
             );
+            CREATE TABLE IF NOT EXISTS {ns}_raw_capture_keys (
+                capture_key TEXT PRIMARY KEY,
+                raw_id TEXT NOT NULL,
+                policy TEXT
+            ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS {ns}_raw_events_time
                 ON {ns}_raw_events(timestamp);
             CREATE INDEX IF NOT EXISTS {ns}_raw_events_session
@@ -988,6 +993,41 @@ class SqliteMemoryBackend:
         self._commit()
 
     @locked_sqlite_operation
+    def claim_capture_keys(
+        self, entries: dict[str, str], policy: str | None = None
+    ) -> dict[str, tuple[str, str | None]]:
+        if not entries:
+            return {}
+        table = f"{self._ns}_raw_capture_keys"
+        placeholders = ",".join("(?, ?, ?)" for _ in entries)
+        inserted = self._conn.execute(
+            f"INSERT INTO {table}(capture_key, raw_id, policy) VALUES {placeholders} "
+            "ON CONFLICT(capture_key) DO NOTHING RETURNING capture_key",
+            [value for key, raw_id in entries.items() for value in (key, raw_id, policy)],
+        ).fetchall()
+        conflicts = list(entries.keys() - {row[0] for row in inserted})
+        existing: dict[str, tuple[str, str | None]] = {}
+        if conflicts:
+            marks = ",".join("?" for _ in conflicts)
+            rows = self._conn.execute(
+                f"SELECT capture_key, raw_id, policy FROM {table} WHERE capture_key IN ({marks})", conflicts
+            )
+            existing = {row[0]: (row[1], row[2]) for row in rows}
+        self._commit()
+        return existing
+
+    def capture_history_pages(self, user: str, session: str) -> Iterator[list[RawEvent]]:
+        with self.transaction():
+            cur = self._conn.execute(
+                f"SELECT * FROM {self._ns}_raw_events WHERE user = ? AND session_id = ? ORDER BY id", (user, session)
+            )
+            try:
+                while rows := cur.fetchmany(200):
+                    yield [self._row_to_raw(row) for row in rows]
+            finally:
+                cur.close()
+
+    @locked_sqlite_operation
     def get_raw(self, event_id: str) -> RawEvent | None:
         ns = self._ns
         row = self._conn.execute(f"SELECT * FROM {ns}_raw_events WHERE id = ?", (event_id,)).fetchone()
@@ -1434,12 +1474,15 @@ class SqliteMemoryBackend:
     @locked_sqlite_operation
     def deprecate_atom(self, atom_id: str, *, deprecated_at: datetime) -> bool:
         ns = self._ns
-        cur = self._conn.execute(
-            f"UPDATE {ns}_atoms SET deprecated_at = ? WHERE id = ?",
-            (deprecated_at.isoformat(), atom_id),
-        )
-        self._commit()
-        return cur.rowcount > 0
+        with self.transaction():
+            cur = self._conn.execute(
+                f"UPDATE {ns}_atoms SET deprecated_at = ? WHERE id = ? AND deprecated_at IS NULL",
+                (deprecated_at.isoformat(), atom_id),
+            )
+            if not cur.rowcount:
+                return False
+            self._conn.execute(f"DELETE FROM {ns}_memory_nodes WHERE level = 'leaf' AND atom_id = ?", (atom_id,))
+            return True
 
     @locked_sqlite_operation
     def find_atom_by_signature(self, sig: str) -> AtomCard | None:
@@ -2266,7 +2309,7 @@ class SqliteMemoryBackend:
             return 0
         ns = self._ns
         placeholders = ",".join("?" * len(actions))
-        params: list[Any] = [before.isoformat(), *actions, limit]
+        params: list[Any] = [as_utc(before).isoformat(), *actions, limit]
         subquery = f"""
             SELECT id FROM {ns}_journal
             WHERE timestamp < ? AND action IN ({placeholders})
@@ -2277,6 +2320,125 @@ class SqliteMemoryBackend:
             row = self._conn.execute(f"SELECT COUNT(*) FROM ({subquery})", params).fetchone()
             return int(row[0]) if row else 0
         cur = self._conn.execute(f"DELETE FROM {ns}_journal WHERE id IN ({subquery})", params)
+        self._commit()
+        return int(cur.rowcount)
+
+    @locked_sqlite_operation
+    def delete_rejected_candidates(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        if limit < 1:
+            return 0
+        ns = self._ns
+        params: list[Any] = [as_utc(before).isoformat(), limit]
+        subquery = f"""
+            SELECT id FROM {ns}_candidates
+            WHERE status = 'rejected'
+              AND decided_at IS NOT NULL
+              AND decided_at <> ''
+              AND decided_at < ?
+            ORDER BY decided_at ASC, id ASC
+            LIMIT ?
+        """
+        if dry_run:
+            row = self._conn.execute(f"SELECT COUNT(*) FROM ({subquery})", params).fetchone()
+            return int(row[0]) if row else 0
+        cur = self._conn.execute(f"DELETE FROM {ns}_candidates WHERE id IN ({subquery})", params)
+        self._commit()
+        return int(cur.rowcount)
+
+    @locked_sqlite_operation
+    def delete_deprecated_atoms(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        if limit < 1:
+            return 0
+        ns = self._ns
+        params: list[Any] = [as_utc(before).isoformat(), limit]
+        subquery = f"""
+            SELECT id FROM {ns}_atoms
+            WHERE deprecated_at IS NOT NULL
+              AND deprecated_at <> ''
+              AND deprecated_at < ?
+            ORDER BY deprecated_at ASC, id ASC
+            LIMIT ?
+        """
+        if dry_run:
+            row = self._conn.execute(f"SELECT COUNT(*) FROM ({subquery})", params).fetchone()
+            return int(row[0]) if row else 0
+        with self.transaction():
+            self._conn.execute(
+                f"DELETE FROM {ns}_memory_nodes WHERE level = 'leaf' AND atom_id IN ({subquery})", params
+            )
+            cur = self._conn.execute(f"DELETE FROM {ns}_atoms WHERE id IN ({subquery})", params)
+            return int(cur.rowcount)
+
+    @locked_sqlite_operation
+    def delete_stale_atom_leaves(self, *, limit: int, dry_run: bool = False) -> int:
+        ns = self._ns
+        victims = f"""
+            SELECT n.id FROM {ns}_memory_nodes n
+            WHERE n.level = 'leaf' AND n.atom_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM {ns}_atoms a WHERE a.id = n.atom_id AND a.deprecated_at IS NULL
+            ) ORDER BY n.id LIMIT ?
+        """
+        params = (max(0, limit),)
+        if dry_run:
+            return int(self._conn.execute(f"SELECT COUNT(*) FROM ({victims})", params).fetchone()[0])
+        cur = self._conn.execute(f"DELETE FROM {ns}_memory_nodes WHERE id IN ({victims})", params)
+        self._commit()
+        return int(cur.rowcount)
+
+    @locked_sqlite_operation
+    def delete_orphan_raw_events(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        if limit < 1:
+            return 0
+        ns = self._ns
+        cutoff_iso = as_utc(before).isoformat()
+        if (
+            self._conn.execute(
+                f"SELECT 1 FROM {ns}_raw_events WHERE timestamp < ? LIMIT 1",
+                (cutoff_iso,),
+            ).fetchone()
+            is None
+        ):
+            return 0
+
+        # The reference snapshot and deletion share one SQL statement across all writers.
+        victims = f"""
+            WITH citations AS (
+                SELECT quote_event_id, raw_event_ids FROM {ns}_atoms
+                UNION ALL SELECT quote_event_id, raw_event_ids FROM {ns}_candidates
+                UNION ALL SELECT quote_event_id, raw_event_ids FROM {ns}_episodes
+            ), referenced(id) AS (
+                SELECT quote_event_id FROM citations WHERE quote_event_id IS NOT NULL
+                UNION SELECT j.value FROM citations, json_each(
+                    CASE WHEN json_valid(raw_event_ids) THEN
+                        CASE WHEN json_type(raw_event_ids) = 'array' THEN raw_event_ids END
+                    END
+                ) j WHERE j.type = 'text'
+            )
+            SELECT id FROM {ns}_raw_events WHERE timestamp < ? AND id NOT IN (SELECT id FROM referenced)
+            ORDER BY timestamp, id LIMIT ?
+        """
+        params = (cutoff_iso, limit)
+        if dry_run:
+            return int(self._conn.execute(f"SELECT COUNT(*) FROM ({victims})", params).fetchone()[0])
+        cur = self._conn.execute(f"DELETE FROM {ns}_raw_events WHERE id IN ({victims})", params)
         self._commit()
         return int(cur.rowcount)
 

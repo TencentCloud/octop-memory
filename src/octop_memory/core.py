@@ -14,7 +14,15 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from octop_memory.domain import codex_review
-from octop_memory.storage.backends import _UNSET, CodexReviewBackend, MemoryBackend, SearchIndexMaintenance, _Unset
+from octop_memory.domain.capture import receipt_key, stored_event_key, verify_capture_revision
+from octop_memory.storage.backends import (
+    _UNSET,
+    CodexReviewBackend,
+    MemoryBackend,
+    RawCaptureBackend,
+    SearchIndexMaintenance,
+    _Unset,
+)
 from octop_memory.storage.driver_errors import DRIVER_ERRORS, VECTOR_ERRORS
 from octop_memory.types import (
     ActiveEntity,
@@ -346,6 +354,48 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         constructing fully-populated ``RawEvent`` objects.
         """
         self._backend.save_raw_batch(events)
+
+    def capture_raw_batch(
+        self, caller: str, session: str, events: list[RawEvent], source_keys: list[str], *, policy: str = ""
+    ) -> tuple[int, list[RawEvent]]:
+        """Persist one MCP batch and return evidence in delivery order, including retries."""
+        backend = self._backend
+        if not isinstance(backend, RawCaptureBackend):
+            raise NotImplementedError("Backend does not support durable capture receipts")
+        if len(events) > 200 or any(e.user != caller or e.session_id != session for e in events):
+            raise ValueError("Capture batch must be scoped to one caller/session and at most 200 events")
+        keyed: dict[str, RawEvent] = {}
+        for key, event in zip(source_keys, events, strict=True):
+            previous = keyed.setdefault(receipt_key(caller, session, key), event)
+            verify_capture_revision(previous, event)
+        marker = receipt_key(caller, session)
+        with backend.transaction():
+            # The marker and backfill commit together. The first operation takes
+            # the writer lock on SQLite before any reads; PostgreSQL contenders
+            # wait on the unique key if another process is still bootstrapping.
+            if not backend.claim_capture_keys({marker: ""}):
+                for page in backend.capture_history_pages(caller, session):
+                    legacy: dict[str, str] = {}
+                    for row in page:
+                        legacy.setdefault(receipt_key(caller, session, stored_event_key(row)), row.id)
+                    backend.claim_capture_keys(legacy)
+
+            existing = backend.claim_capture_keys({key: e.id for key, e in keyed.items()}, policy)
+            fresh = [e for key, e in keyed.items() if key not in existing]
+            # A receipt outlives a pruned raw. A late retry cannot resurrect
+            # deleted content or return an evidence ID that no longer resolves.
+            saved = {e.id: e for e in backend.get_raw_events_by_ids([raw_id for raw_id, _ in existing.values()])}
+            evidence = []
+            for key, event in keyed.items():
+                if key not in existing:
+                    evidence.append(event)
+                    continue
+                raw_id, prior_policy = existing[key]
+                if prior := saved.get(raw_id):
+                    verify_capture_revision(prior, event, compare_content=prior_policy == policy)
+                    evidence.append(prior)
+            backend.save_raw_batch(fresh)
+            return len(fresh), evidence
 
     def get_raw(self, event_id: str) -> RawEvent | None:
         """Fetch a raw event by id, or ``None`` if not found."""
@@ -683,8 +733,10 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     # ------------------------------------------------------------------
 
     def add_atom(self, atom: AtomCard, *, parent_id: str | None = None) -> None:
-        self._backend.save_atom(atom)
-        self._link_atom_to_tree(atom, parent_id=parent_id)
+        with self._backend.transaction():
+            self._backend.save_atom(atom)
+            if atom.deprecated_at is None:
+                self._link_atom_to_tree(atom, parent_id=parent_id)
 
     def get_atom(self, atom_id: str) -> AtomCard | None:
         return self._backend.get_atom(atom_id)
@@ -745,7 +797,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
         Side effects performed atomically with the backend update:
 
-        * ``deprecated_at`` is set on the atom row.
+        * ``deprecated_at`` is set and the atom's tree leaf is removed.
         * The owning entity's ``atom_count`` is decremented by 1.
         * The owning entity page is marked dirty so the next regen
           picks up the loss of evidence.
@@ -762,25 +814,26 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             return False
 
         timestamp = when or datetime.now(UTC)
-        updated = self._backend.deprecate_atom(atom_id, deprecated_at=timestamp)
-        if not updated:
-            return False
+        with self._backend.transaction():
+            updated = self._backend.deprecate_atom(atom_id, deprecated_at=timestamp)
+            if not updated:
+                return False
 
-        self._backend.bump_entity_atom_count(atom.entity_id, delta=-1)
-        self._backend.mark_entity_page_dirty(atom.entity_id, when=timestamp)
-        self._backend.append_journal(
-            JournalEntry(
-                id=str(uuid.uuid4()),
-                timestamp=timestamp,
-                action="deprecate",
-                actor=actor,
-                target_entity_id=atom.entity_id,
-                target_atom_id=atom.id,
-                target_candidate_id=atom.candidate_id,
-                before={"assertion": atom.assertion},
-                note=note or "Atom deprecated without replacement.",
+            self._backend.bump_entity_atom_count(atom.entity_id, delta=-1)
+            self._backend.mark_entity_page_dirty(atom.entity_id, when=timestamp)
+            self._backend.append_journal(
+                JournalEntry(
+                    id=str(uuid.uuid4()),
+                    timestamp=timestamp,
+                    action="deprecate",
+                    actor=actor,
+                    target_entity_id=atom.entity_id,
+                    target_atom_id=atom.id,
+                    target_candidate_id=atom.candidate_id,
+                    before={"assertion": atom.assertion},
+                    note=note or "Atom deprecated without replacement.",
+                )
             )
-        )
         return True
 
     def create_atom(
@@ -1298,6 +1351,48 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         """Delete expired pipeline journal rows. See ADR-028."""
         return self._backend.delete_journal(
             actions=actions,
+            before=before,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    def delete_rejected_candidates(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete expired rejected candidates."""
+        return self._backend.delete_rejected_candidates(
+            before=before,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    def delete_deprecated_atoms(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete expired deprecated atoms."""
+        return self._backend.delete_deprecated_atoms(
+            before=before,
+            limit=limit,
+            dry_run=dry_run,
+        )
+
+    def delete_orphan_raw_events(
+        self,
+        *,
+        before: datetime,
+        limit: int,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete expired unreferenced raw events without hydrating payloads."""
+        return self._backend.delete_orphan_raw_events(
             before=before,
             limit=limit,
             dry_run=dry_run,
