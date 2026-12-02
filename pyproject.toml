@@ -116,6 +116,7 @@ include = [
     "/README_CN.md",
     "/LICENSE",
     "/CHANGELOG.md",
+    "/CHANGELOG_CN.md",
     "/AGENTS.md",
     "/CONTRIBUTING.md",
     "/SECURITY.md",
