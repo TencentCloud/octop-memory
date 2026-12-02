@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import tempfile
 import uuid
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -39,7 +40,7 @@ CASES = (
     ("n01", "small_talk", "en", "Good morning!", None, None, None),
     ("n02", "small_talk", "en", "Thanks, that makes sense.", None, None, None),
     ("n03", "small_talk", "en", "Okay, understood.", None, None, None),
-    ("n04", "small_talk", "zh", "早上好！", None, None, None),
+    ("n04", "small_talk", "zh", "早上好\uff01", None, None, None),
     ("n05", "small_talk", "zh", "谢谢，我明白了。", None, None, None),
     ("n06", "small_talk", "zh", "好的，收到。", None, None, None),
     ("n07", "cross_topic", "en", "What is the budget for Cobalt Kestrel Lab?", None, "a", "b4"),
@@ -147,14 +148,17 @@ def main() -> None:
     from octop_memory import Memory
     from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 
-    with tempfile.TemporaryDirectory() as temp:
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as resources:
         ns = f"negative_{uuid.uuid4().hex[:12]}"
         backend = SqliteMemoryBackend(namespace=ns, db_path=Path(temp) / f"{ns}.sqlite")
-        try:
-            report = evaluate(Memory(namespace=ns, backend=backend))
-        finally:
-            backend.close()
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+        resources.callback(backend.close)
+        memory = Memory(namespace=ns, backend=backend)
+        # Memory has no public close API for its separate SQLite checkpoint connection.
+        checkpointer = memory._checkpointer
+        if checkpointer is not None:
+            resources.callback(checkpointer.conn.close)
+        report = evaluate(memory)
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
