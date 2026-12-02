@@ -64,16 +64,22 @@ def with_deadline[T](
 
     Single-shot per call: this allocates a fresh executor each time,
     which is ~50us overhead — fine for the per-turn recall path.
+
+    The executor is shut down without waiting: leaving a ``with`` block
+    would join the worker and only surface the timeout once the slow call
+    has finished, which defeats the deadline.
     """
     if budget_ms <= 0:
         # Caller has already burned the budget — short-circuit.
         raise TimeoutExceededError(stage=stage, budget_ms=budget_ms)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(fn)
-        try:
-            return future.result(timeout=budget_ms / 1000.0)
-        except concurrent.futures.TimeoutError as exc:
-            raise TimeoutExceededError(stage=stage, budget_ms=budget_ms) from exc
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(fn)
+    try:
+        return future.result(timeout=budget_ms / 1000.0)
+    except concurrent.futures.TimeoutError as exc:
+        raise TimeoutExceededError(stage=stage, budget_ms=budget_ms) from exc
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 @dataclass

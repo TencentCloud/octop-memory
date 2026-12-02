@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -164,6 +165,23 @@ class TestWithDeadline:
         with pytest.raises(TimeoutExceededError) as exc_info:
             with_deadline(slow, stage="slow", budget_ms=10)
         assert exc_info.value.stage == "slow"
+
+    def test_timeout_returns_before_the_worker_finishes(self) -> None:
+        release = threading.Event()
+
+        def blocked() -> int:
+            release.wait(5)
+            return 1
+
+        started = time.perf_counter()
+        try:
+            with pytest.raises(TimeoutExceededError):
+                with_deadline(blocked, stage="blocked", budget_ms=20)
+            # The worker is still blocked here. Waiting for it would take
+            # the full 5s, so a generous bound still catches a blocking exit.
+            assert time.perf_counter() - started < 1.0
+        finally:
+            release.set()
 
     def test_zero_budget_immediate_timeout(self) -> None:
         with pytest.raises(TimeoutExceededError):
