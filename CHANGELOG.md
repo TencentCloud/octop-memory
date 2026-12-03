@@ -1,5 +1,7 @@
 # Changelog
 
+English · [Chinese](CHANGELOG_CN.md)
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
@@ -9,177 +11,179 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
-### 新增
+### Added
 
-- 新增无网络、无凭据的临时 SQLite 决策更新示例，展示显式替换、当前召回、已替代历史及 RawEvent / Journal 溯源（#82）。
-- `run_gc()` 生命周期清理支持 PostgreSQL 后端：通过 `MemoryBackend` 统一提供被拒候选、已停用 Atom 与无引用原始事件的有界清理原语，SQLite 与 PostgreSQL 行为一致并严格按命名空间隔离（#69，by @fancyboi999）。
+- Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
 
-### 修复
-
-- 独立 MCP 的 `memory_candidates` 按 `session_id` 过滤候选，避免返回其他会话的候选（#74，#75，by @HankGuo）。
-- Codex 工具结果按结构化事件类型过滤，兼容仍发送 `role=user` 的旧客户端。默认只含工具结果的批次跳过提取。
-- MCP 在 SQLite 和 PostgreSQL 中按来源键持久去重。长会话重投可返回原证据 ID，旧 raw 及其引用保留。
-- 废弃 Atom 时立即移除其树叶。GC 分批修复旧树叶，并保留同一命名空间中 Episode 引用的原始事件（#70，#71，感谢 @fancyboi999 反馈）。
-- `run_gc()` 的被拒候选与已停用 Atom 清理改为在数据库侧按时间条件过滤并升序限流，修复活跃或新记录数量超过 `max_rows_per_pass` 时旧记录无法被清理的问题（#69，by @fancyboi999）。
-
-## [1.0.7] - 2026-11-26
-
-### 新增
-
-- 安装 `octop-memory[server]` 可运行独立的 HTTP MCP 服务，按记忆空间隔离数据，并为每个终端单独签发、轮换和撤销凭据（#59，by @ArvinQi）。
-- Codex 终端 hook 支持由当前对话模型或配套 Octop 服务复核记忆。启用面板同步后，终端可拉取并确认已发布的提取配置。复核按一条事实附一份原话证据提交，重复事实合并证据，明确变更可更新原记忆。
-- 宿主可用 `extraction.keep_rules` 和 `extraction.skip_rules` 指定提取时应保留或跳过的内容。
-- `memory_search` 和 `MemoryService.recall()` 支持设置词项覆盖率下限 `recall.min_token_coverage`。默认值 `0.0` 表示关闭。启用后，相关结果不足时可少于条数上限，也可以为空（#56，by @ArvinQi）。
-
-### 修复
-
-- 开启召回覆盖率过滤后，未达标的候选不再占用同一项目的返回名额、压掉相似结果或阻止原始记录回退。已识别的项目名和别名可命中项目下的事实，端口号等独立数字也参与覆盖率计算。
-- 同一线程重复查询时，修改返回条数上限会按新上限取结果。
-
-## [1.0.6] - 2026-11-25
-
-### 新增
-
-- 发布包加入 `py.typed`，类型检查器可以直接使用 `Memory`、`MemoryService` 等公开接口的类型注解。
-
-### 修复
-
-- 显式记忆搜索只按文字配文索引和排序，纯图片不再占用结果名额。按路径读取原始记忆时仍返回原始证据。
-- 实体复核的名称前缀改为字面匹配，避免在 `en_US.UTF-8` 等排序规则下漏掉 `Hermes2` 这类边界名称。SQLite 与 PostgreSQL 行为一致。
-- 同名实体按类型和唯一名字或别名判断归属；有歧义的自动提炼候选进入审核。无向量召回合并实体内事实与全库主题结果，正文明确提到目标时可以召回跨实体事实。后台可分批审计历史归属，并保留原始证据。
-
-### 变更
-
-- 旧库的原始搜索索引不再在打开或搜索时隐式重建，改为维护窗口执行 `octop-memory db upgrade-index`。漏迁时显式搜索会提示升级；对话记录、长期记忆召回和按路径读取仍可用。
-- 无向量召回会展开电话、附件大小、日志保留期限等常见字段的近义问法，并核对事实是否给出对应的值。提炼新事实时可在同一次模型调用中附加最多三个近义检索词；进入提示词的仍是原始事实。
-- 集成文档补充 Claude Code、Codex、Cursor、Kiro、DSH 终端客户端的安装说明。
-
-## [1.0.5] - 2026-11-17
-
-### 新增
-
-- 记忆可以接到外部编码工具。Claude Code、Codex、Cursor、Kiro、DSH 用一行命令连上记忆 MCP：对话写入记忆，下次打开还能召回。token 只留在本机。
-
-### 变更
-
-- 新增 `plugins/harness`（包名 `octop-memory-harness`）：为 Claude Code、Codex、Cursor、Kiro、DSH 安装召回与上报 hook。凭据在运行时传入，写进用户目录下权限 `0600` 的 `config.json`。客户端本地解析 transcript 后调用 `memory_capture(events=...)`，服务端不再解析对话记录。DSH 使用原生插件 `dsh-octop-memory`。安装脚本在 `develop` 分支，尚未进入 `main`（#47，by @ArvinQi）。
-- PostgreSQL checkpoint 裁剪需指定已核实归属的线程，实际裁剪前需在所有宿主上暂停该线程的执行、恢复和分叉。定时维护跳过共享 PG checkpoint 表。可预览并按数量、日期和恢复依赖裁剪，支持从 DeltaChannel 恢复最后一条回复后裁剪已结束的任务级子图。持久子图及其父线程保留。裁剪只回收删除后已无引用的候选 blob 版本。
-- SQLite checkpoint 裁剪支持由宿主提供 `messages` 的 DeltaChannel。在仅依赖消息增量的根图保留边界写入完整快照后，裁掉旧父链及写入，并保留窗口内的 checkpoint ID 和恢复状态。
-- Checkpoint 库不再随对话无限变大。长会话每轮都会落一份快照，旧快照会一直占空间。现在可以按线程裁掉已经用完的旧快照，只保留还能恢复和回放的检查点。正在执行的任务，以及还要继续用的子图，不会被裁掉。
-
-### 修复
-
-- PostgreSQL 上，1.0 改名前写入的长期记忆会找回来。当前记忆还是空的会自动迁过来；已经有新数据则不会自动合并。
-
-## [1.0.4] - 2026-11-10
-
-### 修复
-
-- SQLite checkpoint 裁剪保留每个恢复点依赖的快照、写入和原有 ID。离线维护仍可通过调用方提供的名单保护指定快照。
-- `Memory.store()` / `MemoryService.save()` 接受显式 `kind`，保存 Fact、Preference、Decision、Task，修复手动“记住”路径固定写成 Fact 的限制；调用方选择类型，不新增分类模型调用。省略时保留 Fact 默认值，拒绝非法类别与直接晋升 ConflictCandidate；保留原始证据、事务、用户来源与后台审核调度，不重新分类历史内容或增加 schema。
-
-### 变更
-
-- 每轮自动召回只检索 Atom（含可选向量 Atom），没有匹配时返回空，不再回退注入原始对话或页面摘要；主动工具搜索继续保留多源及 raw 策略。OpenClaw hybrid 预取与 Hermes 同步采用该规则，缓存隔离自动注入和多源搜索，不增加模型调用或删除历史记录。
-- 文档与当前实现对齐：README 链接中英文 Wiki，维护者文档统一为英文，集成指南提供中英文两版。
-
-## [1.0.3] - 2026-11-04
-
-### 修复
-
-- 候选提炼按单批事件数（默认 100）与字符预算（默认 20,000）分批调用模型，不再把整个 session 的事件塞进一次请求；此前长会话积压会让 prompt 超出上下文、以「长度截断 / 超时」失败（#25，#29，感谢 @leidake 反馈、@TrueFurina 实现）。
-- 「已提炼」游标写入 `{ns}_meta`（`extracted_ids/v1/<session>`），重启后从 meta 恢复，不再整段重跑（#25，#29，by @TrueFurina）。增量提取路径以 `strict=True` 持久化游标：游标写失败会让整个事务回滚、候选写入一并撤销，事件留在未提炼状态等待重试，而非被默默跳过；仅非严格路径的持久化失败才只告警。
-- 旧手动文档审计记录缺少 `uncertain` 字段时，不再信任其已比较进度：只读状态将活跃事实列为待审，后续按现有批次上限重审一次；新格式的空未决集合保留有效进度，避免重复调用模型（#33，by @TrueFurina，感谢 @adogshz 在 #28 提出同类问题）。
-- EntityPage 再生成写回校验页面修订号，拒绝覆盖模型调用期间的用户编辑、事实 dirty 标记或更新的生成结果；迟到的生成失败不会重新污染已成功的新页。SQLite/PostgreSQL schema 2 自动补充修订列，SQLite 并发首次迁移使用短写事务；原有 summary_version 含义及不带条件的旧页接口调用保持兼容（#24，by @66cmw）。
-- Windows 宿主文件扫描忽略带根或驱动器的 allowlist glob，避免 rooted pattern 抛错；portable source 测试正确隔离 Windows 用户目录（#26，by @fengyue-xve）。
-- **Hermes 适配器不再丢弃 `llm` / `extraction` 配置**：`_bridge_config()` 现在按桥解析器的同一语义把两个配置块转发进 `MemoryRuntimeConfig`，`$HERMES_HOME/octopmemory.json` 里的模型端点与抽取开关能真正抵达运行时；非对象值按缺省处理，坏配置不会挡住启动，`stats` 输出依旧不回显 `api_key`。此前 Hermes 宿主永远落到 `NoopLLMClient`，模型辅助抽取静默不可用（无 candidate/atom，也不报错）（#9，#15，感谢 @AceJY 反馈、@fengyue-xve 修复）。
-- 补齐 `MemoryService.review_new_memory(max_atoms=20)` 公共入口，修复宿主保存后和定时维护静默跳过手动文档审核的问题；保存仍不等待模型。新增真实 octop-harness 中间件与 SQLite/PostgreSQL 的跨包测试，并纳入 CI 和发布检查（TencentCloud/Octop#2358）。
-- 手动文档审计中，无结论（`uncertain`）的比较仍推进游标，但不再被报告为 `complete`：未验证的 atom 按断言哈希记录，后续无待比对项的巡检仍返回 `uncertain`；新文档 revision 重新比对后可恢复 `complete`（#33，by @TrueFurina）。
-- 手动文档审计的未决集合改按当前活跃 atom 计算：已停用、已删除或断言已变的记录不再滞留，`remaining` 与状态读取同样只统计活跃 atom，因此停用一个 atom 后无需修改文档即可清除 `uncertain`，SQLite/PostgreSQL 同组回归（#33，by @TrueFurina）。
-
-### 变更
-
-- **修正 Hermes 安装文档**：`docs/integrations.md` 与 provider README 收敛为一条可用路径——用 `hermes plugins install TencentCloud/octop-memory/plugins/hermes/octopmemory --ref <完整 40 位 SHA>` 从本仓子目录直接安装，无需独立插件仓库；并补充用 `hermes --print-runtime-command` 获取网关实际解释器。同时写明仓库未向 PyPI 发布独立的 `octop-memory-hermes` 插件包（按旧命令执行会 404），`installer.py` 仅为仓库内 E2E 工具（#10，#16，感谢 @AceJY 反馈、@fengyue-xve 修复）。
-
-## [1.0.2] - 2026-10-16
-
-### 新增
-
-- 手动 USER.md／MEMORY.md 与普通记忆核对：手动文档优先，明确冲突将旧 Atom 软停用、替代事实转候选并保留来源审计；重复仅在匹配的会话上下文抑制召回。`MemoryService` / Bridge 共用对账、状态接口；宿主可注册文档读取器在保存/晋升后检查。语义判断须引用原文，不确定、模型失败、过期文档和未完成批次显式报告。SQLite/PostgreSQL 同组验证，不增加 schema。
-
-### 修复
-
-- SQLite 每个 backend 复用一条连接，完整 SQL 操作与显式事务串行执行，避免多 agent 与常驻 worker 的连接数相乘；关闭等待正在进行的操作，独立失败写入回滚后再抛出异常（TencentCloud/Octop#2060）。
-- PostgreSQL 按进程与连接配置共享有界池：业务最多 8 条，checkpoint/维护最多 4 条；操作归还连接、显式事务持有同一连接、最后引用关闭才销毁池。checkpoint 初始化串行复用，失败立即释放租约；修复 69 个活跃 agent 超出服务端连接上限的问题（TencentCloud/Octop#2060）。
-- PostgreSQL 容量、排队超限、空闲回收、断连恢复、初始化失败及引用关闭加入真实服务回归；CI 与 release 测试均启动专用 PostgreSQL，显式配置测试 DSN 不可用时失败而非跳过。
-- 系统运行报错仅按结构化来源标记隔离，不再自动采集、提炼或兜底召回。移除记忆意图、排障价值关键词及短消息意图例外，Agent 自行调用 memory_save；手工保存、人工批准按来源保护。存量预览/应用仅停用全部证据均带错误标记的自动记录，旧版报错文本、缺失或混合来源仅列入审核清单并保持原状态，保留原始证据与审计，SQLite/PostgreSQL 行为一致。
-
-## [1.0.1] - 2026-10-09
-
-### 修复
-
-- 线程 ident 复用时关闭被丢弃的 SQLite 连接，短命线程不再累积 fd 并最终进入不可恢复的 disk I/O error（#5，TencentCloud/Octop#1339，by @vicfei）。
-- PostgreSQL 空闲连接不再长期占用：连接建立时申请 `idle_session_timeout`（PostgreSQL 14+，旧版本自动降级）；本地按同一阈值主动关闭并重拨，不必等下一条语句。checkpointer 连接池 `min_size` 改为 0，空闲超过 `max_idle` 后关闭。常驻 agent 不再永久持有 1–2 个连接（#7，TencentCloud/Octop#1795，by @fengyue-xve）。小时 checkpoint 裁剪在打开连接池之前会拒绝已空闲的 Postgres backend。
-- checkpointer 连接池在取出连接时做存活性探测，丢弃服务器已关闭的连接并重建（#3，TencentCloud/Octop#1172，by @vicfei）。
-- 提炼补全默认带 `max_tokens` 预算（2048）；调用方传入 `None` 视为未设置并回落到该默认值，避免推理模型占满上下文并超过读取超时（#6，TencentCloud/Octop#1360，by @haiyu614）。
-- 提高删除后与空闲维护的 SQLite 增量 vacuum 页数，避免 300 页的小时预算在大批删除后追不上。compact 统计计入 SQLite 主库、WAL 与 shm，Postgres 则报告数据库大小与回收字节。
-
-### 变更
-
-- 发版时同步检查多语言 README 版本。
-
-## [1.0.0] - 2026-09-24
-
-### 新增
-
-- 首个 1.0.0 正式版本发布到 PyPI。
-
-### 变更
-
-- 对齐 Octop：引入 `develop` 集成分支策略；禁止直推 `main`/`develop`；发版后由 `sync-main-to-develop.yml` 同步；新增 `/publish` skill（发版同步 CHANGELOG / README）。
-
-
-
-### Changed
-
-- Rename the project and distribution to `octop-memory`, the Python package to `octop_memory`, and host plugin IDs to `octopmemory`.
-- Rename CLI entry points, environment variables, default paths, and the PostgreSQL shared schema. Existing installations require explicit migration; see [the migration guide](docs/integrations.md#更名与已有安装迁移).
-- Update host adapters, build metadata, examples, documentation, and the README banner. SQLite checkpoint and portable package formats remain unchanged.
-- 最低 Python 版本提升到 3.12，与 Octop 基线对齐；核心、Hermes 包声明、开发环境与 CI 同步调整，Python 3.11 不再受支持。
-
-### Documentation
-
-- README banner 改用仓库相对路径，补充代码目录与记忆数据流；明确 Candidate 可自动处理、EntityPage 按触发再生成、Episode 为独立提炼流程。
-- 清理个人工具配置、重复发布 skill 和私人数据库诊断脚本；合并基础/树示例为公共 API 临时库演示，保留合成 recall eval 并明确指标与覆盖限制。
-- 合并 OpenClaw/Hermes 安装、配置和排错到 `docs/integrations.md`；贡献入口集中到 CONTRIBUTING，AI 规则集中到 AGENTS；保留精简、脱敏的 `docs/agent/` Harness 澄清、决策与交接流程。
+## [1.0.8] - 2026-12-02
 
 ### Added
 
-- 新增宿主协调的 SQLite/WAL 在线 checkpoint 瘦身：一致备份、并发安全的批次去重和显式空间回收结果，不删历史或共享正文。`scripts/memory-slim --online AGENT` 调用运行中的新版 Octop 显示维护提示并协调暂停/恢复，不能用于旧 reader。
-
-- 新增 `db slim FILE` 简单瘦身入口：默认只读预览；`--apply --offline` 自动备份、复用 checkpoint 重复字段并回收文件空间，不删除历史。提供本地源码启动器 `scripts/memory-slim`。
-
-- SQLite checkpoint 默认复用重复的 `skills_metadata` / `workspace_file_contents`（工作区文件内容；底层字段仍为 DeepAgents 的 `memory_contents`）内容版本，兼容读取旧 inline 快照；`OCTOP_MEMORY_CHECKPOINT_DEDUP=0` 可关闭新增引用写入。新增 `db checkpoints` 只读预览、离线批量迁移、保守历史裁剪、压缩及 `--expand` 格式回退。新格式须使用兼容读端，不能直接回退旧二进制；详见 [Checkpoint 维护](CONTRIBUTING.md#checkpoint-维护)。
+- PostgreSQL now supports the same namespace-scoped, batched cleanup as SQLite for rejected candidates, deprecated atoms, and unreferenced raw events (#69, @fancyboi999).
 
 ### Fixed
 
-- SQLite checkpoint 解码器支持为独立只读连接创建专用实例与缓存，供宿主安全回填历史；离线裁剪逐条释放正文，避免内存按重复正文总量增长。补充 SQLite/真实 PostgreSQL 重开后审批恢复且不重复已完成步骤的对照测试。
+- SQLite and PostgreSQL now deduplicate capture retries by source key and return the original evidence ID, even after long sessions. Codex identifies tool results by event type and skips extraction for tool-only batches by default (#73).
+- `memory_candidates` now limits results to the requested `session_id` (#74, #75, @HankGuo).
+- Deprecating an atom removes its tree leaf. Garbage collection repairs stale leaves, preserves raw evidence referenced by episodes in the same namespace, and reaches old records even when newer records exceed the batch limit (#69, #70, #71, #77, thanks to @fancyboi999).
+- `octop-memory serve` now suggests installing `octop-memory[server]` when server dependencies are missing (#87, #91, @sravan793).
 
-- **Episode 时间统一为 UTC**：LLM 返回不带时区的 `occurred_at` 时不再把 naive `datetime` 写入存储；SQLite/PostgreSQL 写入和查询边界统一规范化为 UTC，SQLite 读取历史 naive Episode 时也会兼容转换。Dashboard 对 Episode 的两个排序入口增加 UTC 防御，避免混合 naive/aware 历史数据触发 `TypeError: can't compare offset-naive and offset-aware datetimes` 并让情绪日记页面显示为空。
+### Changed
+
+- Updated the English and Chinese READMEs, issue templates, contributor acknowledgments, and community feedback guidance (#78).
+
+## [1.0.7] - 2026-11-26
+
+### Added
+
+- Install `octop-memory[server]` to run a standalone HTTP MCP service. Data is isolated by memory space, and each terminal can receive, rotate, and revoke its own credentials (#59, by @ArvinQi).
+- The Codex terminal hook can ask the current chat model or a companion Octop service to review memory. When dashboard sync is enabled, terminals can retrieve and acknowledge published extraction settings. Each submitted fact includes a verbatim piece of evidence. Duplicate facts combine their evidence, and explicit changes can update an existing memory.
+- Hosts can use `extraction.keep_rules` and `extraction.skip_rules` to specify what extraction should retain or skip.
+- `memory_search` and `MemoryService.recall()` accept a minimum term coverage via `recall.min_token_coverage`. The default `0.0` disables filtering. When enabled, a query may return fewer results than requested, including none (#56, by @ArvinQi).
+
+### Fixed
+
+- Candidates below the coverage threshold no longer consume a project's result quota, suppress similar results, or block raw fallback. Recognized project names and aliases can match project facts, and standalone numbers such as ports count toward coverage.
+- Repeated queries on the same thread respect changes to the requested result limit.
+
+## [1.0.6] - 2026-11-25
+
+### Added
+
+- Distributions include `py.typed`, making type annotations for `Memory`, `MemoryService`, and other public interfaces available to type checkers.
+
+### Fixed
+
+- Explicit memory search indexes and ranks image captions as text. Image-only entries no longer consume result slots. Reading a raw record by path still returns the original evidence.
+- Entity review matches name prefixes literally across SQLite and PostgreSQL. Boundary names such as `Hermes2` now match under collations such as `en_US.UTF-8`.
+- Entities with the same name are resolved by type and an unambiguous name or alias. Ambiguous extraction candidates enter review. Recall without vectors combines facts from the entity with database-wide topic matches, including facts from other entities that explicitly name the target. Background audits can check historical assignments in batches while preserving raw evidence.
+
+### Changed
+
+- Legacy raw-search indexes must be rebuilt during maintenance with `octop-memory db upgrade-index`. Explicit search prompts for the upgrade when needed. Conversation history, long-term recall, and reads by path remain available.
+- Recall without vectors expands common field queries such as phone numbers, attachment sizes, and log retention periods, then checks that the fact supplies a value. Extraction can add up to three synonymous search terms in the same model call. Prompts still receive the original fact.
+- The integration guide now covers terminal installation for Claude Code, Codex, Cursor, Kiro, and DSH.
+
+## [1.0.5] - 2026-11-17
+
+### Added
+
+- Claude Code, Codex, Cursor, Kiro, and DSH can connect to the memory MCP service with one command. Conversations can be captured and recalled the next time the tool opens. Tokens stay on the local machine.
+
+### Changed
+
+- Added `plugins/harness` (package `octop-memory-harness`) to install recall and capture hooks for Claude Code, Codex, Cursor, Kiro, and DSH. Credentials are supplied at runtime and written to `config.json` under the user's directory with mode `0600`. The client parses transcripts locally and sends `memory_capture(events=...)`. DSH uses its native `dsh-octop-memory` plugin. At the time of release the installer was on `develop` and had yet to reach `main` (#47, by @ArvinQi).
+- PostgreSQL checkpoint pruning requires verified thread ownership. Pause execution, resume, and forks for that thread on every host before pruning. Scheduled maintenance skips shared PostgreSQL checkpoint tables. Offline maintenance can preview and prune by count, date, and recovery dependencies. Completed task subgraphs can be pruned after restoring the final reply from DeltaChannel. Persistent subgraphs and their parents are retained. Only candidate blob versions left unreferenced after deletion are reclaimed.
+- SQLite checkpoint pruning supports host-provided `messages` DeltaChannels. For root graphs that depend only on message deltas, it writes a full snapshot at the retention boundary before removing older parents and writes. Checkpoint IDs and recovery state within the retained window are preserved.
+- Per-thread pruning can reclaim old snapshots that accumulate on every turn of a long conversation. It keeps checkpoints needed for recovery and replay, active tasks, and subgraphs still in use.
+
+### Fixed
+
+- PostgreSQL can recover long-term memories written before the 1.0 rename. Migration is automatic when the current store is empty. Stores with new data are left for explicit reconciliation.
+
+## [1.0.4] - 2026-11-10
+
+### Fixed
+
+- SQLite pruning preserves the snapshots, writes, and original IDs each recovery point depends on. Offline maintenance can also protect snapshots explicitly named by the caller.
+- `Memory.store()` and `MemoryService.save()` accept an explicit `kind` for Fact, Preference, Decision, and Task. The caller selects the kind without an extra classifier call. The default remains Fact. Invalid kinds and direct promotion of ConflictCandidate are rejected. Raw evidence, transactions, user provenance, and background review scheduling are preserved, with no schema additions or historical reclassification.
+
+### Changed
+
+- Per-turn automatic recall searches atoms, including optional vector matches, and returns an empty result if none match. Explicit tool searches retain their multi-source and raw policies. OpenClaw hybrid prefetch and Hermes use the same rule. Separate caches isolate automatic injection from multi-source search without extra model calls or deleting history.
+- The README links to the English and Chinese wikis. Maintainer docs use English, and the integration guide is available in both languages.
+
+## [1.0.3] - 2026-11-04
+
+### Fixed
+
+- Candidate extraction batches model calls by event count (default 100) and character budget (default 20,000). Previously, a long session backlog could exceed the model context in a single request, causing truncation or timeouts (#25, #29, reported by @leidake and implemented by @TrueFurina).
+- The extraction cursor persists to `{ns}_meta` under `extracted_ids/v1/<session>` and is restored after restart (#25, #29, by @TrueFurina). Incremental extraction uses `strict=True`. A failed cursor write rolls back the transaction, including candidate writes, leaving events available for retry. Non-strict persistence failures still log a warning.
+- Legacy manual-document audit records without `uncertain` no longer trust previously recorded comparison progress. Read-only status marks active facts as pending, and a later pass rechecks them once within the existing batch limit. New-format records with an empty unresolved set retain their progress and avoid repeated model calls (#33, by @TrueFurina, with thanks to @adogshz for the related report in #28).
+- EntityPage regeneration checks the page revision before writing. Late results cannot overwrite user edits, a fact's dirty flag, or a newer generation. A late failure cannot mark a successfully refreshed page dirty again. SQLite and PostgreSQL schema 2 add the revision column automatically. Concurrent first-time SQLite migrations use short write transactions. Existing `summary_version` semantics and unconditional page API calls remain compatible (#24, by @66cmw).
+- Windows host-file scanning ignores rooted or drive-prefixed allowlist globs that would raise on matching. Portable-source tests isolate the Windows user directory (#26, by @fengyue-xve).
+- The Hermes adapter forwards `llm` and `extraction` from `$HERMES_HOME/octopmemory.json` through `_bridge_config()` into `MemoryRuntimeConfig` with the bridge parser's semantics. Non-object values use defaults without blocking startup, and `stats` still omits `api_key`. Previously Hermes always used `NoopLLMClient`, silently disabling model-assisted candidate and atom extraction (#9, #15, reported by @AceJY and fixed by @fengyue-xve).
+- Added the public `MemoryService.review_new_memory(max_atoms=20)` entry point. Post-save and scheduled host maintenance can now run manual-document review, while saves still return without waiting for the model. CI and release checks exercise real octop-harness middleware against SQLite and PostgreSQL (TencentCloud/Octop#2358).
+- An `uncertain` comparison advances the manual-document audit cursor while keeping the status unresolved. Unverified atoms are tracked by assertion hash. Later passes with nothing left to compare still report `uncertain` until comparison against a new document revision can restore `complete` (#33, by @TrueFurina).
+- Manual-document audits compute the unresolved set, `remaining`, and read-only status from currently active atoms. Deactivated, deleted, or changed assertions drop out. Deactivating an atom can clear `uncertain` without editing the document. SQLite and PostgreSQL share regression coverage (#33, by @TrueFurina).
+
+### Changed
+
+- The Hermes installation instructions in `docs/integrations.md` and the provider README now use `hermes plugins install TencentCloud/octop-memory/plugins/hermes/octopmemory --ref <full 40-character SHA>` to install directly from this repository, and `hermes --print-runtime-command` to find the gateway interpreter. The standalone `octop-memory-hermes` plugin package is unpublished on PyPI, where the old command returned 404. `installer.py` is an in-repository end-to-end test tool (#10, #16, reported by @AceJY and fixed by @fengyue-xve).
+
+## [1.0.2] - 2026-10-16
+
+### Added
+
+- Manual USER.md and MEMORY.md documents take precedence during reconciliation. A confirmed conflict deactivates the old atom, queues the replacement for review, and preserves the source audit trail. Duplicate recall is suppressed only in matching session contexts. `MemoryService` and Bridge share reconciliation and status APIs. Hosts can register a document reader for post-save and post-promotion checks. Semantic decisions must cite the document. Uncertain results, model failures, stale documents, and unfinished batches are reported explicitly. Both database backends were verified without schema changes.
+
+### Fixed
+
+- Each SQLite backend reuses one connection and serializes complete SQL operations and explicit transactions. This bounds connection growth across agents and long-lived workers. Closing waits for active operations, and independent failed writes roll back before raising (TencentCloud/Octop#2060).
+- PostgreSQL shares bounded pools per process and connection configuration, with at most eight business connections and four for checkpoints and maintenance. Operations return connections. Explicit transactions retain one connection, and the last reference closes the pool. Checkpoint initialization is serialized and reused, with leases released immediately on failure. This fixes 69 active agents exceeding the server connection limit (TencentCloud/Octop#2060).
+- Live PostgreSQL regressions cover capacity, queue limits, idle cleanup, reconnection, initialization failures, and reference closure. CI and release tests start a dedicated PostgreSQL instance. An explicitly configured test DSN that cannot be reached fails the test.
+- Structured source markers isolate runtime errors from automatic capture, extraction, and fallback recall. Removed memory-intent and troubleshooting keywords and the short-message intent exception. Agents can call `memory_save` explicitly. Provenance protects manual saves and approvals. Historical preview/apply deactivates automatic records only when all evidence carries the error marker. Legacy error text and missing or mixed provenance go to review with their status, evidence, and audit trail intact. SQLite and PostgreSQL follow the same rules.
+
+## [1.0.1] - 2026-10-09
+
+### Fixed
+
+- Discarded SQLite connections close when a thread identifier is reused. Short-lived threads no longer accumulate file descriptors until an unrecoverable disk I/O error occurs (#5, TencentCloud/Octop#1339, by @vicfei).
+- PostgreSQL requests `idle_session_timeout` on connection setup where supported (14+) and also closes and redials locally at that threshold without waiting for the next statement. Checkpointer pools use `min_size=0` and release idle connections after `max_idle`. Long-lived agents no longer pin one or two connections indefinitely (#7, TencentCloud/Octop#1795, by @fengyue-xve). Hourly pruning rejects an idle PostgreSQL backend before opening its pool.
+- The checkpointer pool tests connection liveness on checkout and replaces connections closed by the server (#3, TencentCloud/Octop#1172, by @vicfei).
+- Extraction completions default to a `max_tokens` budget of 2048, including when callers pass `None`. This prevents reasoning models from consuming the full context and exceeding the read timeout (#6, TencentCloud/Octop#1360, by @haiyu614).
+- SQLite incremental vacuum reclaims more pages after deletions and during idle maintenance, so a large deletion can catch up beyond the old hourly 300-page budget. Compact statistics include SQLite database, WAL, and shm file sizes. PostgreSQL reports database size and bytes reclaimed.
+
+### Changed
+
+- Release checks now synchronize the version across multilingual READMEs.
+
+## [1.0.0] - 2026-09-24
+
+### Added
+
+- Published the first stable 1.0.0 release to PyPI.
+
+- Added host-coordinated online SQLite/WAL checkpoint slimming with consistent backups, concurrency-safe batched deduplication, and explicit space-reclamation results. History and shared payloads are retained. `scripts/memory-slim --online AGENT` asks a running, updated Octop host to display maintenance status and coordinate pause/resume. Older readers are incompatible.
+
+- Added `db slim FILE` for checkpoint slimming. The default is a read-only preview. `--apply --offline` backs up the file, reuses duplicate checkpoint fields, and reclaims space while retaining history. Local source checkouts can use `scripts/memory-slim`.
+
+- SQLite checkpoints reuse versions of repeated `skills_metadata` and `workspace_file_contents` payloads by default. The underlying DeepAgents field for workspace file content is `memory_contents`. Legacy inline snapshots remain readable. Set `OCTOP_MEMORY_CHECKPOINT_DEDUP=0` to disable new references. `db checkpoints` supports read-only preview, offline batch migration, conservative pruning, compaction, and format rollback with `--expand`. The new format requires a compatible reader before reverting to an older binary. See [Checkpoint maintenance](CONTRIBUTING.md#checkpoint-maintenance).
+
+### Changed
+
+- Aligned with Octop's `develop` integration workflow. Changes to `main` and `develop` go through pull requests. `sync-main-to-develop.yml` synchronizes after release, and the `/publish` skill updates the changelog and READMEs.
+
+- Rename the project and distribution to `octop-memory`, the Python package to `octop_memory`, and host plugin IDs to `octopmemory`.
+- Rename CLI entry points, environment variables, default paths, and the PostgreSQL shared schema. Existing installations require explicit migration; see [the migration guide](docs/integrations.md#renaming-and-migrating-existing-installations).
+- Update host adapters, build metadata, examples, documentation, and the README banner. SQLite checkpoint and portable package formats remain unchanged.
+- Raised the minimum Python version to 3.12 to match Octop. Core and Hermes package declarations, development environments, and CI were updated together. Python 3.11 support ended.
+
+### Documentation
+
+- The README banner uses a repository-relative path. The README maps the code and memory data flow, including automatic candidate processing, trigger-based EntityPage regeneration, and the separate Episode extraction process.
+- Removed personal tool configuration, duplicate release skills, and private database diagnostics. The basic and tree examples were combined into a public API demo using a temporary database. The synthetic recall evaluation documents its metrics and coverage limits.
+- Consolidated OpenClaw and Hermes installation, configuration, and troubleshooting in `docs/integrations.md`. Contribution guidance lives in CONTRIBUTING and agent rules in AGENTS. `docs/agent/` retains a concise, sanitized workflow for Harness clarifications, decisions, and handoffs.
+
+### Fixed
+
+- SQLite checkpoint decoders can use dedicated instances and caches for independent read-only connections during host-side history backfill. Offline pruning releases payloads one record at a time to bound memory use. Regression tests verify that SQLite and live PostgreSQL can resume approvals after reopening without repeating completed steps.
+
+- Episode timestamps use UTC throughout. Timezone-free `occurred_at` values from the LLM are normalized before storage. SQLite and PostgreSQL normalize writes and query bounds, and SQLite converts legacy naive timestamps on read. Both dashboard Episode sort paths handle mixed historical timestamps, avoiding `TypeError: can't compare offset-naive and offset-aware datetimes` and an empty mood diary.
 
 ## [0.9.9] - 2026-09-04
 
-### 修复
+### Fixed
 
-- **PostgreSQL 读事务泄漏**：长驻 dashboard 连接会停在 `idle in transaction` 并持有 `AccessShareLock`，导致另一个实例初始化时在 FTS `DROP INDEX` 上无限等待。`PostgresMemoryBackend._cursor()` 现在在非显式事务、非 schema bootstrap 的情况下，为每次公开操作建立并结束一个短事务，读操作返回后连接恢复 `IDLE`；显式的 `backend.transaction()` 仍然可以跨多个操作保持原子性。
-- **启动 DDL 卡锁**：schema bootstrap 完成 `SET search_path` 后显式提交，不再由 session 设置遗留隐式事务；DDL 设置 `lock_timeout=5s`，遇到异常长锁等待时快速报错；FTS 索引已是目标形态时先查 `pg_indexes` 并完全跳过扩展检查与 DDL。
-- **Dashboard 采纳 `conflict` / `needs_review` 候选不再报错**：`promote_candidate` 只允许 `pending`，所以记忆沉淀「采纳」一条 `conflict` 记录会抛错，重跑 5-check worker 也只会再次把它停在 `conflict`。用户批准后现在强制写入 atom（SQLite 与 Postgres 共用这条路径）；已存在的矛盾 atom 被 supersede，召回只保留一侧。
+- Long-lived PostgreSQL dashboard connections could stay `idle in transaction`, holding an `AccessShareLock` and blocking another instance's FTS `DROP INDEX` indefinitely. Outside explicit transactions and schema bootstrap, `PostgresMemoryBackend._cursor()` opens and completes a short transaction per public operation, returning the connection to `IDLE` after reads. Explicit `backend.transaction()` blocks retain multi-operation atomicity.
+- Schema bootstrap commits after `SET search_path`, releasing the implicit transaction. DDL uses `lock_timeout=5s` to surface long waits. When `pg_indexes` already reports the expected FTS index, bootstrap skips extension checks and DDL.
+- The dashboard now accepts user approval of `conflict` and `needs_review` candidates. Previously `promote_candidate` only accepted `pending`, and rerunning the five-check worker would return a conflict to the same state. SQLite and PostgreSQL now record the approved atom, supersede a contradictory predecessor, and recall the selected fact.
 
-### 变更
+### Changed
 
-- 人工采纳路径达到发布门槛：修复 `PromotionWorker._approve_one()` 的 mypy 控制流类型错误——为分支间共用的 `entity_id` 显式声明 `str | None`，由 return/赋值分支收窄为 `str`，不使用 `cast` / `type: ignore` 掩盖。语义不变：exact duplicate 执行 merge，contradictory atom 被 supersede，candidate/journal 的决策来源记为 `user`。
-- 补回 `chore: exclude node_modules from the published sdist`：hatchling 收集 sdist 时只认仓库根目录的 `.gitignore`，缺少 `node_modules/` 规则会把本地 `plugins/openclaw/octopmemory/node_modules`（约 373MB / 1.7 万文件）打进发布产物。
-- 把此前滞留在 `## [Unreleased]`、实际已随 `0.9.8` 发布的条目归档到下方 `## [0.9.8]`，`## [Unreleased]` 恢复为空。
+- Fixed mypy control-flow typing in `PromotionWorker._approve_one()` by declaring the shared `entity_id` as `str | None` and narrowing it through the branches without `cast` or `type: ignore`. Exact duplicates still merge, contradictory atoms are superseded, and candidate/journal decisions record `user` as the source.
+- Restored `chore: exclude node_modules from the published sdist`. Hatchling reads the root `.gitignore` when collecting the distribution. Without a `node_modules/` rule it included `plugins/openclaw/octopmemory/node_modules` (about 373 MB and 17,000 files).
+- Archived the entries already shipped in `0.9.8` under `## [0.9.8]` and cleared `## [Unreleased]`.
 
 ## [0.9.8] - 2026-09-02
 
@@ -262,7 +266,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 #### Recall Pipeline (M4)
 - **`recall_for_prompt_v2`** — 8-stage pipeline: query parser → router → multi-source gather → rerank (5-factor BM25+importance+confidence+recency+layer\_prior) → diversify → suppress → token budget → cache.
-- **Active-entity LRU stack** — per-thread co-reference resolution ("那个项目") via `ActiveEntity` table and `thread_state` helpers.
+- **Active-entity LRU stack** — per-thread co-reference resolution ("that project") via `ActiveEntity` table and `thread_state` helpers.
 - **Source layers**: `atom` (primary), `page_headline`, `tree` (MemoryNode), `raw` (fallback). Router selects based on query shape; time-bounded queries exclude tree.
 - **`recall_for_prompt`** — simpler M2.9 baseline (atom + raw, no rerank).
 
@@ -309,5 +313,5 @@ New command groups: `raw`, `candidate`, `atom`, `entity`, `journal`, `page`, `re
 - Namespace isolation: multiple agents share one database safely.
 - Backend factory: resolve `"sqlite"` / `"postgres"` / `"qdrant"` strings to implementations.
 
-[Unreleased]: https://github.com/TencentCloud/octop-memory/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/TencentCloud/octop-memory/compare/v1.0.8...HEAD
 [0.2.0]: https://github.com/TencentCloud/octop-memory/compare/v0.1.3...v0.2.0

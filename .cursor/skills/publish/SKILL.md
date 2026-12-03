@@ -21,6 +21,7 @@ disable-model-invocation: true
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `CHANGELOG_FILE` | `CHANGELOG.md` | 相对于仓库根目录的路径，文件不存在则跳过 |
+| `CHANGELOG_CN_FILE` | `CHANGELOG_CN.md` | 中文更新日志，与英文主版保持版本、引用和署名一致 |
 | `VERSION_FILE` | `pyproject.toml` | 包含版本号的文件 |
 | `VERSION_PATTERN` | `^\s*version\s*=\s*"[^"]+"` | 匹配版本行的正则表达式 |
 | `README_GLOB` | `README*.md` | 含版本徽标或硬编码安装版本的 README（含多语言变体，如 `README.md`、`README_CN.md`）；全部同步检查/升级 |
@@ -113,49 +114,49 @@ git checkout -B {RELEASE_BRANCH_PREFIX}{version} {REMOTE}/{INTEGRATION_BRANCH}
 
 3. 按提交前缀分类，生成 Keep a Changelog 格式的条目。
 
-   **CHANGELOG 内容必须用中文书写。** 将每个提交总结为简洁的中文要点 — 不要逐字翻译提交信息。适当合并相关提交。
+   **英文主版写入 `CHANGELOG.md`，中文对应条目写入 `CHANGELOG_CN.md`。** 两版使用相同的版本和日期，保留相同的技术要点、Issue、PR 与贡献署名。GitHub Release 从英文主版提取说明。
 
    **社区致谢约定：** 若条目源自社区或跨团队 PR / Issue / Bad Case Report，在条目末尾附编号与 `@username` 致谢（如 `（#59，by @user）` 或 `（#25，#29，感谢 @reporter 反馈、@author 修复）`），并同步检查 [ACKNOWLEDGMENTS.md](../../../ACKNOWLEDGMENTS.md) 是否已收录对应贡献者与反馈者。
 
    分类规则：
-   - 以 `feat:` 或 `feat(` 开头 → **新增**
-   - 以 `fix:` 或 `fix(` 开头 → **修复**
-   - 以 `refactor:` 或 `perf:` 开头 → **变更**
-   - 包含 `!:` 或提交正文含 `BREAKING CHANGE:` → **变更**，加 `**Breaking:**` 前缀
-   - 以 `docs:` 开头 → **变更**
+   - 以 `feat:` 或 `feat(` 开头 → **Added / 新增**
+   - 以 `fix:` 或 `fix(` 开头 → **Fixed / 修复**
+   - 以 `refactor:` 或 `perf:` 开头 → **Changed / 变更**
+   - 包含 `!:` 或提交正文含 `BREAKING CHANGE:` → **Changed / 变更**，加 `**Breaking:**` 前缀
+   - 以 `docs:` 开头 → **Changed / 变更**
    - 以 `chore:`、`test:`、`ci:` 开头 → 忽略（基础设施噪音）
-   - 其他所有提交 → **变更**
-   - 移除的功能 → **移除**
-   - 安全修复 → **安全**
+   - 其他所有提交 → **Changed / 变更**
+   - 移除的功能 → **Removed / 移除**
+   - 安全修复 → **Security / 安全**
 
-   输出格式：
+   英文主版输出格式如下，中文版使用对应中文小节名：
    ```markdown
    ## [A.B.C] - YYYY-MM-DD
 
-   ### 新增
-   - 中文描述新增功能
+   ### Added
+   - Describe the new feature.
 
-   ### 修复
-   - 中文描述修复内容
+   ### Fixed
+   - Describe the fix.
 
-   ### 变更
-   - 中文描述行为变更
+   ### Changed
+   - Describe the change.
 
-   ### 移除
-   - 中文描述移除内容
+   ### Removed
+   - Describe the removal.
 
-   ### 安全
-   - 中文描述安全修复
+   ### Security
+   - Describe the security fix.
    ```
    省略空的分类。日期使用 ISO 8601 格式（当天日期）。日期行与第一个分类之间、各分类之间保留空行。
 
-4. 向用户展示草稿并请求确认：
+4. 向用户展示两版草稿并请求确认：
    ```
    CHANGELOG 草稿：
 
    {draft}
 
-   添加到 CHANGELOG.md？[y/N/edit]
+   添加到 CHANGELOG.md 和 CHANGELOG_CN.md？[y/N/edit]
    ```
    - `y` → 继续
    - `n` → 中止
@@ -169,13 +170,13 @@ git checkout -B {RELEASE_BRANCH_PREFIX}{version} {REMOTE}/{INTEGRATION_BRANCH}
 
 **4a. 更新 CHANGELOG：**
 
-在 `CHANGELOG_FILE` 中找到 `## [Unreleased]` 标题，在其后插入新版本条目（保持 `[Unreleased]` 为空）：
+分别在 `CHANGELOG_FILE` 与 `CHANGELOG_CN_FILE` 中找到 `## [Unreleased]` 标题，在其后插入新版本条目（保持 `[Unreleased]` 为空）：
 
 ```markdown
 ## [Unreleased]
 
 ## [A.B.C] - YYYY-MM-DD
-### 新增
+### Added
 - ...
 ```
 
@@ -198,7 +199,7 @@ git checkout -B {RELEASE_BRANCH_PREFIX}{version} {REMOTE}/{INTEGRATION_BRANCH}
    对每一个命中文件：
    - 若存在静态 shields 徽标 `version-X.Y.Z-orange`（或同类），升级为 `version-A.B.C-orange`。
    - 若仅使用动态 `shields.io/pypi/v/octop-memory` 徽标，**无需改徽标**（PyPI 发布后自动更新），但仍须检查是否有硬编码安装示例版本（如 `pip install octop-memory==X.Y.Z`）并同步。
-   - 用户可见的发版说明若写在 README，按需补一行指向 `CHANGELOG.md` 对应版本。
+   - 英文 README 指向 `CHANGELOG.md`，中文 README 指向 `CHANGELOG_CN.md`。检查两份日志的互链。
    当前仓库至少包括 `README.md` 与 `README_CN.md`；某文件不存在则跳过该文件。全部未命中则提示并继续（不中止）。
 3. `INIT_VERSION_FILE` — 仅当文件内存在硬编码 `__version__ = "..."` 时升级；若通过 `importlib.metadata` / `_version.py` 读包元数据则跳过。
 

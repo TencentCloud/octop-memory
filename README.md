@@ -63,7 +63,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 
 ## 🚀 Quick start
 
-Current release: **1.0.7**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current release: **1.0.8**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ### Option A: Embed in Python (zero dependencies)
 
@@ -223,7 +223,7 @@ src/octop_memory/
 ├── adapters/             # JSON-RPC bridge, CLI, source-only dashboard
 └── operations/           # Import/export, migration, portable packages
 plugins/                  # External agent adapters (harness, openclaw, hermes)
-examples/                 # Public API example
+examples/                 # Public API examples
 tests/ / evals/           # Behavior tests / synthetic recall evaluation
 docs/agent/               # Project map, ADRs, test matrix, and handoff
 ```
