@@ -1,4 +1,4 @@
-"""Synthetic recall report checks and per-case negative regression guards."""
+"""Synthetic recall report checks and per-case regression guards."""
 
 import json
 import subprocess
@@ -75,3 +75,25 @@ def test_negative_recall_abstains(recall_report, qid):
     if qid in KNOWN_FAILURES and row["hits"] == ["a1"] and not row["off_project"]:
         raise KnownFalseInjection(f"{qid}: unexpected weekly-report recall")
     assert row["hits"] == [], f"{qid}: expected no memory, got {row['hits']!r}"
+
+
+@pytest.mark.parametrize(
+    "qid, expected",
+    [
+        ("p01", "a1"),
+        ("p02", "a2"),
+        ("p03", "a3"),
+        ("p04", "b1"),
+        ("p05", "b2"),
+        ("p06", "b3"),
+    ],
+)
+def test_positive_recall_top5(recall_report, qid, expected):
+    """Each positive query must retrieve its expected atom in the first five hits."""
+    matching = [row for row in recall_report["questions"] if row["qid"] == qid]
+    assert len(matching) == 1
+    row = matching[0]
+    assert row["gold"] == expected
+    assert expected in row["hits"][:5], (
+        f"{qid}: expected {expected!r} in top five, got {row['hits'][:5]!r}"
+    )
