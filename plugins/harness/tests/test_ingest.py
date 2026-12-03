@@ -252,6 +252,14 @@ def test_partial_trailing_line_is_not_consumed(monkeypatch, tmp_path, capsys):
 _RPC_REPLY = {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"accepted": 1}}}
 _RPC_NOTICE = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "working"}}
 _RPC_ERROR = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "Synthetic failure"}}
+_RPC_TOOL_ERROR = {
+    **_RPC_REPLY,
+    "result": {
+        "isError": True,
+        "structuredContent": {"accepted": 99},
+        "content": [{"type": "text", "text": "rejected"}],
+    },
+}
 
 
 def _sse(*messages, newline="\n", space=" "):
@@ -279,6 +287,7 @@ def _rpc_wire_cases():
         pytest.param(_sse({**foreign, "id": True}, _RPC_REPLY), _RPC_REPLY, id="boolean-id"),
         pytest.param(_sse({"jsonrpc": "2.0", "id": 1, "method": "ping"}, _RPC_REPLY), _RPC_REPLY, id="server-request"),
         pytest.param(_sse(_RPC_NOTICE, _RPC_ERROR), _RPC_ERROR, id="rpc-error"),
+        pytest.param(_sse(_RPC_NOTICE, _RPC_TOOL_ERROR), _RPC_TOOL_ERROR, id="tool-error"),
         pytest.param(_sse({**_RPC_ERROR, "id": None}), {**_RPC_ERROR, "id": None}, id="null-id-error"),
         pytest.param("data: heartbeat\n\n" + _sse(_RPC_REPLY), _RPC_REPLY, id="non-json-event"),
         pytest.param("data: " + json.dumps(_RPC_REPLY), _RPC_REPLY, id="legacy-eof"),
@@ -351,14 +360,19 @@ def test_rpc_response_selects_the_correlated_reply(tmp_path, rpc_endpoint, clien
             timeout=15,
         )
         result = json.loads(response.stdout)
-        assert result["ok"] is True
+        succeeded = expected is not None and "error" not in expected and not expected.get("result", {}).get("isError")
+        assert result["ok"] is succeeded
         assert result["status"] == 200
         # Fetch decodes and removes a leading UTF-8 BOM before rpc() sees the text.
         assert result["raw"] == wire.removeprefix("\ufeff")
         if expected is None:
             assert result["detail"] == {}
+            assert result["error"]
         elif "error" in expected:
             assert result["error"] == "Synthetic failure"
+        elif expected["result"].get("isError"):
+            assert result["detail"] == {"accepted": 99}
+            assert result["error"]
         else:
             assert result["detail"] == {"accepted": 1}
     assert len(rpc_endpoint.requests) == 1
@@ -379,3 +393,43 @@ def test_capture_advances_offset_only_for_its_rpc_reply(monkeypatch, tmp_path, c
     assert result["ok"] is matched
     assert code == (0 if matched else 1)
     assert result["offset"] == (path.stat().st_size if matched else 0)
+
+
+@pytest.mark.parametrize("outcome", ["success", "missing-reply", "rpc-error", "tool-error", "invalid-json"])
+def test_javascript_capture_turns_keeps_offset_on_unsuccessful_rpc(tmp_path, rpc_endpoint, outcome):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for the JavaScript hook transport")
+    rpc_endpoint.wire = {
+        "success": _sse(_RPC_NOTICE, _RPC_REPLY),
+        "missing-reply": _sse({**_RPC_REPLY, "id": 2}),
+        "rpc-error": _sse(_RPC_NOTICE, _RPC_ERROR),
+        "tool-error": _sse(_RPC_NOTICE, _RPC_TOOL_ERROR),
+        "invalid-json": "data: {incomplete\n\n",
+    }[outcome]
+    library = tmp_path / "hooks" / "lib" / "octop-memory-client.mjs"
+    library.parent.mkdir(parents=True)
+    shutil.copyfile(LIB / library.name, library)
+    script = """
+        const client = await import(process.argv[1]);
+        client.saveState({synthetic: {path: 'synthetic.jsonl', offset: 17}});
+        const result = await client.captureTurns({
+            config: {endpoint: process.argv[2], token: 'synthetic-token'}, log: () => {}, event: 'Stop',
+            source: 'dsh', sessionId: 'synthetic', sessionPrefix: 'dsh:', transcriptPath: 'synthetic.jsonl',
+            startOffset: 17, turns: [{user: ['Synthetic preference'], assistant: [], endOffset: 100}]
+        });
+        console.log(JSON.stringify({result, state: client.loadState()}));
+    """
+    completed = subprocess.run(
+        [node, "--input-type=module", "-e", script, library.as_uri(), rpc_endpoint.url],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    payload = json.loads(completed.stdout)
+    succeeded = outcome == "success"
+    assert payload["result"]["sent"] == (1 if succeeded else 0)
+    assert payload["result"]["status"] == 200
+    assert payload["result"]["offset"] == (100 if succeeded else 17)
+    assert payload["state"]["synthetic"]["offset"] == (100 if succeeded else 17)

@@ -201,7 +201,7 @@ export function decompressZstdContainer(buffer) {
   return Buffer.concat(parts);
 }
 
-/** Call one memory MCP tool; returns ``{ok, status, detail, raw}`` (never throws). */
+/** Call one memory MCP tool; network errors propagate to the host hook. */
 export async function callTool(config, name, args, signal) {
   return rpc(config, "tools/call", { name, arguments: args }, signal);
 }
@@ -244,7 +244,7 @@ function rpcResponse(text, requestId) {
   throw new Error("SSE stream has no matching JSON-RPC reply");
 }
 
-/** One raw JSON-RPC call; returns ``{ok, status, detail, error, raw}`` (never throws). */
+/** HTTP, RPC and tool failures set ok=false; network errors still propagate. */
 export async function rpc(config, method, params, signal) {
   const requestId = 1;
   const response = await fetch(config.endpoint, {
@@ -255,16 +255,23 @@ export async function rpc(config, method, params, signal) {
   });
   const text = await response.text();
   let parsed = {};
+  let error = "";
   try {
     parsed = rpcResponse(text, requestId);
   } catch {
-    // keep the raw body for diagnostics
+    // Keep raw diagnostics without treating an HTTP 200 as an RPC acknowledgement.
+    error = "Invalid or missing JSON-RPC reply";
   }
+  if (Object.prototype.hasOwnProperty.call(parsed, "error")) {
+    error = parsed.error?.message || "JSON-RPC request failed";
+  }
+  if (parsed?.result?.isError === true) error ||= "MCP tool returned isError=true";
+  if (!Object.prototype.hasOwnProperty.call(parsed, "result")) error ||= "Missing JSON-RPC result";
   return {
-    ok: response.ok,
+    ok: response.ok && !error,
     status: response.status,
     detail: parsed?.result?.structuredContent ?? parsed?.result ?? {},
-    error: parsed?.error?.message ?? "",
+    error,
     raw: text,
   };
 }

@@ -17,7 +17,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Fixed
 
-- Terminal hooks now select the matching JSON-RPC reply from SSE responses after notifications or primers, including multiline events; replies with other request IDs cannot advance transcript capture progress.
+- Terminal hooks now select the matching JSON-RPC reply from SSE responses after notifications or primers, including multiline events. Other request IDs and RPC/tool failures cannot advance either transcript upload path's saved progress.
 
 ## [1.0.8] - 2026-12-02
 
