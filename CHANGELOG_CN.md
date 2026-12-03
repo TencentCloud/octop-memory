@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 新增 [SQLite 决策更新示例](examples/decision_conflict_walkthrough.py)，演示如何替换已有决定、召回当前决定，并通过原始证据和编辑历史追溯变更（#82、#98，感谢 @mig-builds）。
+
 ## [1.0.8] - 2026-12-02
 
 ### 新增

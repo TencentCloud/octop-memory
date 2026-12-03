@@ -58,6 +58,7 @@ credential isolation, draft versus published choices, version acknowledgements a
 | PostgreSQL checkpoint retention | With a dedicated `TEST_POSTGRES_DSN`, run `uv run pytest tests/test_postgres_checkpoint_retention.py -q`. Covers explicit thread scope across agents, a live historical fork, persistent subgraph continuation, opt-in task-scoped subgraph deletion with DeltaChannel messages, native message versions, replay across a cut, lock deferral, and count/age windows. |
 | Migration | `uv run pytest tests/test_migration_export_import.py tests/test_portable_e2e.py tests/test_portable_sources.py -q` |
 | Public API example | `uv run python examples/basic_usage.py` |
+| Explicit decision correction | `uv run python examples/decision_conflict_walkthrough.py` checks active recall, superseded history, original evidence, and the edit journal in temporary SQLite storage. |
 | Recall evaluation | `uv run python -m evals.recall.run` |
 | Example / evaluation static checks | `uv run ruff check examples evals` and `uv run ruff format --check examples evals` |
 
