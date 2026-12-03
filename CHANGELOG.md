@@ -13,6 +13,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Added
 
+- Antigravity can search a memory space and read back the matching Atom through MCP. The terminal installer supports global and project-scoped registration.
+- Python, the CLI, and the standalone MCP server can enable semantic Atom search with OpenAI-compatible embeddings and persistent Chroma. Use `db sync-embeddings` to index existing Atoms stored in SQLite or PostgreSQL.
 - Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
 
 ## [1.0.8] - 2026-12-02
