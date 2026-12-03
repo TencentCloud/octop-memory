@@ -94,6 +94,5 @@ def test_positive_recall_top5(recall_report, qid, expected):
     assert len(matching) == 1
     row = matching[0]
     assert row["gold"] == expected
-    assert expected in row["hits"][:5], (
-        f"{qid}: expected {expected!r} in top five, got {row['hits'][:5]!r}"
-    )
+    hits = row["hits"][:5]
+    assert expected in hits, f"{qid}: expected {expected!r} in top five, got {hits!r}"
