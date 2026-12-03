@@ -44,7 +44,7 @@ from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
 from octop_memory.storage.backends import SearchIndexUpgradeRequired
 from octop_memory.storage.driver_errors import REPORTABLE_ERRORS
-from octop_memory.types import RawEvent
+from octop_memory.types import Candidate, RawEvent
 
 if TYPE_CHECKING:
     from octop_memory.core import Memory
@@ -706,19 +706,20 @@ class MemoryRuntime:
         # left those events marked as extracted: they were skipped forever and a
         # plain retry could not recover them (#25 review, P1).
         next_seen = seen | {e.id for e in new_events}
-        with self._memory.backend.transaction():
+        stored: list[Candidate] = []
+        with self._memory.backend.transaction(write=True):
             if result.candidates:
-                self._memory.add_candidates(result.candidates)
+                stored = self._memory.add_candidates(result.candidates)
             self._persist_seen_ids(session_id, next_seen, strict=True)
         seen.update(next_seen)
-        response["candidates"] = len(result.candidates)
+        response["candidates"] = len(stored)
 
-        if promote and result.candidates:
+        if promote and stored:
             worker = PromotionWorker(
                 self._memory,
                 llm_hook=ModelEscalationHook(self._llm) if self._llm_configured else None,
             )
-            promo = worker.promote(result.candidates)
+            promo = worker.promote(stored)
             response["promotion"] = {
                 "promoted": promo.promoted,
                 "merged": promo.merged,

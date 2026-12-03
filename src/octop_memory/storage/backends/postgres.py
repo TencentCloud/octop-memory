@@ -187,7 +187,7 @@ class PostgresMemoryBackend:
         action()
 
     @contextmanager
-    def transaction(self) -> Generator[None, None, None]:
+    def transaction(self, *, write: bool = False) -> Generator[None, None, None]:
         """Hold one connection and lock for the complete atomic transaction."""
         with self._connection() as conn:
             if self._in_transaction:
@@ -1394,20 +1394,27 @@ class PostgresMemoryBackend:
         raw_event_ids: list[str],
         subject_name: str | None = None,
     ) -> bool:
-        """True when a ``promoted`` candidate with identical assertion + subject_name + raw_event_ids already exists.
+        """True when a candidate (any status but ``extractor_failed``) matches assertion + subject + raw_event_ids.
 
-        Mirrors the SQLite backend: only ``promoted`` rows are considered so
-        still-``pending`` duplicates (test scenarios) are not skipped. The
-        raw_event_ids set is compared in Python to stay order-insensitive.
+        Mirrors the SQLite backend. The raw_event_ids set is compared in
+        Python to stay order-insensitive. Inside a transaction this also takes
+        a transaction-scoped advisory lock on (namespace, subject, assertion),
+        so a concurrent worker waits for the first insert to commit instead of
+        both passing the check (READ COMMITTED would let both insert).
         """
         if not raw_event_ids:
             return False
         target_ids = frozenset(raw_event_ids)
         with self._cursor() as cur:
+            if self._in_transaction:
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"candidate\x1f{self._ns}\x1f{subject_name}\x1f{assertion}",),
+                )
             cur.execute(
                 """SELECT raw_event_ids FROM candidates
                     WHERE namespace = %s AND assertion = %s AND subject_name = %s
-                      AND status = 'promoted'""",
+                      AND status != 'extractor_failed'""",
                 (self._ns, assertion, subject_name),
             )
             rows = cur.fetchall()
