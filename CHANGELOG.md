@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Added
+
+- Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
+
 ### Fixed
 
 - Terminal transcript hooks cap `OCTOP_INGEST_BATCH_SIZE` at the server's 200-event limit so larger configured values no longer stall capture progress.

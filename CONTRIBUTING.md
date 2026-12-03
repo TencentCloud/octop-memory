@@ -35,8 +35,9 @@ Create `feature/*` or `fix/*` branches from `develop`. Reproduce issues with syn
 then add the implementation and relevant behavior tests. `make all` runs format, lint, strict mypy, and pytest;
 format rewrites files. The pre-commit hook runs the same gate.
 
-Supporting directories have distinct roles: `examples/basic_usage.py` is the single basic example, demonstrating
-public APIs, the organization tree, and prompt recall with a temporary database. `evals/recall/` provides synthetic
+The [basic example](examples/basic_usage.py) demonstrates public APIs, the organization tree, and prompt recall.
+The [decision walkthrough](examples/decision_conflict_walkthrough.py) shows how to correct a decision and trace the edit.
+Both examples use a temporary SQLite database. `evals/recall/` provides synthetic
 regression evaluation; see TEST_MATRIX for metric limitations. `scripts/` contains plugin builds, deployments,
 and real-host acceptance checks. Deployment/E2E scripts need dedicated environments and are not ordinary unit tests.
 Keep personal settings in ignored `.claude/`, `.codebuddy/`, and `.cursor/` directories. The tracked

@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 新增 [SQLite 决策更新示例](examples/decision_conflict_walkthrough.py)，演示如何替换已有决定、召回当前决定，并通过原始证据和编辑历史追溯变更（#82、#98，感谢 @mig-builds）。
+
 ### 修复
 
 - 终端对话 hook 将 `OCTOP_INGEST_BATCH_SIZE` 限制在服务端支持的 200 条以内，避免配置过大时上传失败、采集进度停滞。
