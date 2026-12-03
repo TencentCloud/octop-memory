@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "octop-memory-harness"
 version = "0.1.0"
-description = "Client-side installer for octop-memory: hooks + MCP entries for Claude Code, Codex, Cursor, Kiro and the DSH native plugin."
+description = "Client-side installer for octop-memory: hooks + MCP entries for Claude Code, Codex, Cursor, Kiro, the DSH native plugin and Antigravity MCP."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 authors = [{ name = "OctopMemory contributors" }]
-keywords = ["octop-memory", "mcp", "claude-code", "codex", "cursor", "kiro", "dsh", "harness"]
+keywords = ["octop-memory", "mcp", "claude-code", "codex", "cursor", "kiro", "dsh", "antigravity", "harness"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

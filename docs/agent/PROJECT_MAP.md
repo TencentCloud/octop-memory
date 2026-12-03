@@ -91,6 +91,8 @@ Tool search retains its multi-source policies and file sources.
 
 ## Memory configuration
 
+Antigravity uses the terminal installer for explicit MCP tools. Global registration uses Streamable HTTP; project registration starts a private stdio relay. The serving process owns embedding configuration for both transports.
+
 ### Optional embedding configuration
 
 `embedding.enabled` defaults to false. Python accepts the section via `Memory(embedding_config=...)`.

@@ -122,6 +122,8 @@ Hermes needs v0.10.0+ with `MemoryProvider`; installation instructions are not a
 
 ## Terminal clients
 
+Antigravity users can run `octop-memory-harness install --terminals antigravity --url https://<memory-host>/mcp/` with `OCTOP_MEMORY_TOKEN` set. The global entry goes in `~/.gemini/config/mcp_config.json`. With `--project <dir>`, the workspace `.agents/mcp_config.json` launches a local Python stdio relay. It reads the endpoint and token from the user directory and forwards MCP messages over HTTP. Reopen the project, call `memory_search`, then pass a hit’s `path` to `memory_get`. Embedding settings belong to the serving process. Use the same scope on uninstall.
+
 `plugins/harness` installs recall and capture hooks for Claude Code, Codex, Cursor, Kiro, and DSH. The distribution name is `octop-memory-harness`. Each terminal installation calls the memory MCP endpoint with its own space token. It does not open a local memory database and does not embed a credential in the repository.
 
 The one-line installers use the published `main` branch. Use a local checkout to try installer changes before publication.

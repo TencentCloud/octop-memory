@@ -48,7 +48,7 @@
 
 | | 亮点 | 带来的价值 |
 |---|---|---|
-| 🔌 | **多终端共享记忆（HTTP MCP）** | 运行 `octop-memory serve` 为每个客户端签发独立 token，把 **Claude Code、Codex、Cursor、Kiro、DSH** 接入同一份记忆空间。 |
+| 🔌 | **多终端共享记忆（HTTP MCP）** | 运行 `octop-memory serve` 为每个客户端签发独立 token，把 **Claude Code、Codex、Cursor、Kiro、DSH、Antigravity** 接入同一份记忆空间。 |
 | 🪶 | **轻装上手，按需扩展** | 核心零依赖，仅 Python 标准库 + SQLite/FTS5；手工存储与全文召回无需配置任何模型即可跑通。 |
 | 🧠 | **可审计的经验治理** | 模型辅助抽取与 promotion 将原始事件提炼为带证据引用的 `AtomCard`，新旧冲突有序替代并通过 `Journal` 全程留痕。 |
 | 🔍 | **克制、精准的上下文召回** | 自动预取只注入经治理的正式 `AtomCard`（不回退灌入聊天原文），配合排序、去重与 token/时间预算；细节交由主动搜索工具按需下钻。 |
@@ -113,6 +113,8 @@ octop-memory space create my-project --backend sqlite
 octop-memory token create --space my-project --name claude-code --scope read,write
 octop-memory serve --host 127.0.0.1 --port 8790
 ```
+
+Antigravity 的主动搜索和回读配置见[终端安装器](plugins/harness/README.md#antigravity-mcp)。
 
 一行命令安装 **Claude Code / Codex / Cursor / Kiro / DSH** 的自动召回与会话上报 hooks：
 
