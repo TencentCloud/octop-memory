@@ -89,6 +89,47 @@ def _headers(config: dict) -> dict[str, str]:
     return {header: token, **common}
 
 
+def _rpc_response(raw: str, request_id: object) -> dict:
+    """Select the reply, not an earlier SSE primer, notification or other request."""
+    events: list[str] = []
+    data: list[str] = []
+    is_sse = False
+    for line in re.split(r"\r\n|\r|\n", raw.removeprefix("\ufeff")):
+        if not line:
+            if data:
+                events.append("\n".join(data))
+                data = []
+            continue
+        field, _, value = line.partition(":")
+        if field == "data":
+            is_sse = True
+            data.append(value.removeprefix(" "))
+    if data:
+        # Preserve the existing tolerance for a final event without a blank line.
+        events.append("\n".join(data))
+    if not is_sse:
+        return json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
+
+    global_error = None
+    for event in events:
+        try:
+            message = json.loads(event)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(message, dict) or "method" in message or "id" not in message:
+            continue
+        if "result" not in message and "error" not in message:
+            continue
+        reply_id = message["id"]
+        if not isinstance(reply_id, bool) and reply_id == request_id:
+            return message
+        if reply_id is None and "error" in message:
+            global_error = message
+    if global_error is not None:
+        return global_error
+    raise ValueError("SSE stream has no matching JSON-RPC reply")
+
+
 def _post(url: str, headers: dict[str, str], body: dict, timeout: float = 60.0) -> tuple[int, dict]:
     data = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
@@ -102,13 +143,8 @@ def _post(url: str, headers: dict[str, str], body: dict, timeout: float = 60.0) 
     except OSError as exc:
         return 0, {"error": str(exc)}
 
-    payload = raw
-    for line in raw.splitlines():
-        if line.startswith("data: "):
-            payload = line[6:]
-            break
     try:
-        parsed = json.loads(payload[payload.index("{") : payload.rindex("}") + 1])
+        parsed = _rpc_response(raw, body.get("id"))
     except (ValueError, json.JSONDecodeError):
         return status, {"error": raw[:300]}
     return status, parsed

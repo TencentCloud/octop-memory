@@ -206,25 +206,57 @@ export async function callTool(config, name, args, signal) {
   return rpc(config, "tools/call", { name, arguments: args }, signal);
 }
 
+/** Select a response after any SSE primers or intermediate messages. */
+function rpcResponse(text, requestId) {
+  const events = [];
+  let data = [];
+  let isSse = false;
+  for (const line of text.replace(/^\uFEFF/, "").split(/\r\n|\r|\n/)) {
+    if (line === "") {
+      if (data.length) events.push(data.join("\n"));
+      data = [];
+      continue;
+    }
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    if (field === "data") {
+      isSse = true;
+      data.push((colon === -1 ? "" : line.slice(colon + 1)).replace(/^ /, ""));
+    }
+  }
+  if (data.length) events.push(data.join("\n"));
+  if (!isSse) return JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+
+  let globalError = null;
+  for (const event of events) {
+    let message;
+    try {
+      message = JSON.parse(event);
+    } catch {
+      continue;
+    }
+    if (!message || typeof message !== "object" || Array.isArray(message) || "method" in message) continue;
+    if (!("id" in message) || (!("result" in message) && !("error" in message))) continue;
+    if (message.id === requestId) return message;
+    if (message.id === null && "error" in message) globalError = message;
+  }
+  if (globalError !== null) return globalError;
+  throw new Error("SSE stream has no matching JSON-RPC reply");
+}
+
 /** One raw JSON-RPC call; returns ``{ok, status, detail, error, raw}`` (never throws). */
 export async function rpc(config, method, params, signal) {
+  const requestId = 1;
   const response = await fetch(config.endpoint, {
     signal,
     method: "POST",
     headers: authHeaders(config),
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }),
   });
   const text = await response.text();
-  let payload = text;
-  for (const line of text.split("\n")) {
-    if (line.startsWith("data: ")) {
-      payload = line.slice(6);
-      break;
-    }
-  }
   let parsed = {};
   try {
-    parsed = JSON.parse(payload.slice(payload.indexOf("{"), payload.lastIndexOf("}") + 1));
+    parsed = rpcResponse(text, requestId);
   } catch {
     // keep the raw body for diagnostics
   }
