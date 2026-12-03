@@ -1337,15 +1337,18 @@ class TestCandidateParity:
         backend.save_candidate(_make_candidate(id="miss", assertion="buy more coffee"))
         assert {c.id for c in backend.search_candidates("postgres")} == {"hit"}
 
-    def test_find_duplicate_only_matches_promoted(self, backend: Any) -> None:
-        cand = _make_candidate(status="pending")
-        backend.save_candidate(cand)
-        # Identical `pending` content must not count, or a re-extract would
-        # silently drop it.
+    @pytest.mark.parametrize("status", ["pending", "promoted", "rejected", "needs_review", "conflict"])
+    def test_find_duplicate_matches_every_live_status(self, backend: Any, status: str) -> None:
+        cand = _make_candidate(status=status)
+        # A replay or concurrent retry must not reopen the existing review state (#27).
         assert backend.find_duplicate_candidate(cand.assertion, ["raw-1"], cand.subject_name) is False
-
-        backend.update_candidate_status("cand-1", status="promoted")
+        backend.save_candidate(cand)
         assert backend.find_duplicate_candidate(cand.assertion, ["raw-1"], cand.subject_name) is True
+
+    def test_find_duplicate_ignores_extractor_failed_placeholder(self, backend: Any) -> None:
+        cand = _make_candidate(status="extractor_failed")
+        backend.save_candidate(cand)
+        assert backend.find_duplicate_candidate(cand.assertion, ["raw-1"], cand.subject_name) is False
 
     def test_find_duplicate_needs_the_same_raw_event_set(self, backend: Any) -> None:
         cand = _make_candidate(status="promoted", raw_event_ids=["raw-1", "raw-2"])
