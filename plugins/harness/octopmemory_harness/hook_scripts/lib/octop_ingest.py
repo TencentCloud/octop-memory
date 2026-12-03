@@ -90,7 +90,7 @@ def _headers(config: dict) -> dict[str, str]:
 
 
 def _rpc_response(raw: str, request_id: object) -> dict:
-    """Select the reply, not an earlier SSE primer, notification or other request."""
+    """Decode JSON/SSE without acknowledging primers, notifications or other IDs."""
     events: list[str] = []
     data: list[str] = []
     is_sse = False
@@ -108,7 +108,7 @@ def _rpc_response(raw: str, request_id: object) -> dict:
         # Preserve the existing tolerance for a final event without a blank line.
         events.append("\n".join(data))
     if not is_sse:
-        return json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
+        events = [raw[raw.index("{") : raw.rindex("}") + 1]]
 
     global_error = None
     for event in events:
@@ -116,18 +116,19 @@ def _rpc_response(raw: str, request_id: object) -> dict:
             message = json.loads(event)
         except json.JSONDecodeError:
             continue
-        if not isinstance(message, dict) or "method" in message or "id" not in message:
+        if not isinstance(message, dict) or "method" in message:
             continue
-        if "result" not in message and "error" not in message:
+        has_result, has_error = "result" in message, "error" in message
+        if has_result == has_error:
             continue
-        reply_id = message["id"]
-        if not isinstance(reply_id, bool) and reply_id == request_id:
+        reply_id = message.get("id")
+        if "id" in message and not isinstance(reply_id, bool) and reply_id == request_id:
             return message
-        if reply_id is None and "error" in message:
+        if reply_id is None and has_error:
             global_error = message
     if global_error is not None:
         return global_error
-    raise ValueError("SSE stream has no matching JSON-RPC reply")
+    raise ValueError("Response has no matching JSON-RPC reply")
 
 
 def _post(url: str, headers: dict[str, str], body: dict, timeout: float = 60.0) -> tuple[int, dict]:

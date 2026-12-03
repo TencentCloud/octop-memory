@@ -225,7 +225,7 @@ function rpcResponse(text, requestId) {
     }
   }
   if (data.length) events.push(data.join("\n"));
-  if (!isSse) return JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+  if (!isSse) events.push(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
 
   let globalError = null;
   for (const event of events) {
@@ -236,12 +236,14 @@ function rpcResponse(text, requestId) {
       continue;
     }
     if (!message || typeof message !== "object" || Array.isArray(message) || "method" in message) continue;
-    if (!("id" in message) || (!("result" in message) && !("error" in message))) continue;
-    if (message.id === requestId) return message;
-    if (message.id === null && "error" in message) globalError = message;
+    const hasResult = "result" in message;
+    const hasError = "error" in message;
+    if (hasResult === hasError) continue;
+    if ("id" in message && message.id === requestId) return message;
+    if (hasError && (!("id" in message) || message.id === null)) globalError = message;
   }
   if (globalError !== null) return globalError;
-  throw new Error("SSE stream has no matching JSON-RPC reply");
+  throw new Error("Response has no matching JSON-RPC reply");
 }
 
 /** HTTP, RPC and tool failures set ok=false; network errors still propagate. */

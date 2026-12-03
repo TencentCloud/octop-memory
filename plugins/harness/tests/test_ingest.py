@@ -274,7 +274,12 @@ def _rpc_wire_cases():
     multiline = "\n".join(f"data: {line}" for line in json.dumps(_RPC_REPLY, indent=2).splitlines()) + "\n\n"
     return [
         pytest.param(json.dumps(_RPC_REPLY), _RPC_REPLY, id="json"),
-        pytest.param(json.dumps(_ok(1)), _ok(1), id="legacy-json"),
+        pytest.param(json.dumps(_ok(1)), None, id="idless-json-success"),
+        pytest.param(
+            json.dumps({"jsonrpc": "2.0", "error": _RPC_ERROR["error"]}),
+            {"jsonrpc": "2.0", "error": _RPC_ERROR["error"]},
+            id="idless-json-error",
+        ),
         pytest.param(_sse(_RPC_REPLY), _RPC_REPLY, id="single-event"),
         pytest.param(_sse(_RPC_NOTICE, _RPC_REPLY), _RPC_REPLY, id="notice-before-reply"),
         pytest.param("id: prime\ndata:\n\n" + _sse(_RPC_REPLY), _RPC_REPLY, id="empty-primer"),
@@ -292,6 +297,8 @@ def _rpc_wire_cases():
         pytest.param("data: heartbeat\n\n" + _sse(_RPC_REPLY), _RPC_REPLY, id="non-json-event"),
         pytest.param("data: " + json.dumps(_RPC_REPLY), _RPC_REPLY, id="legacy-eof"),
         pytest.param(_sse(foreign), None, id="missing-correlated-reply"),
+        pytest.param(json.dumps(foreign), None, id="foreign-json-reply"),
+        pytest.param(json.dumps({**_RPC_REPLY, "error": None}), None, id="ambiguous-result-and-error"),
     ]
 
 
@@ -379,9 +386,24 @@ def test_rpc_response_selects_the_correlated_reply(tmp_path, rpc_endpoint, clien
     assert rpc_endpoint.requests[0]["id"] == 1
 
 
-@pytest.mark.parametrize("matched", [False, True])
-def test_capture_advances_offset_only_for_its_rpc_reply(monkeypatch, tmp_path, capsys, rpc_endpoint, matched):
-    rpc_endpoint.wire = _sse(_RPC_NOTICE, _RPC_REPLY) if matched else _sse({**_RPC_REPLY, "id": 2})
+@pytest.mark.parametrize(
+    ("wire_format", "reply", "matched"),
+    [
+        ("sse", _RPC_REPLY, True),
+        ("sse", {**_RPC_REPLY, "id": 2}, False),
+        ("json", _RPC_REPLY, True),
+        ("json", {**_RPC_REPLY, "id": 2}, False),
+        ("json", _ok(1), False),
+        ("sse", _ok(1), False),
+    ],
+)
+def test_capture_advances_offset_only_for_its_rpc_reply(
+    monkeypatch, tmp_path, capsys, rpc_endpoint, matched, wire_format, reply
+):
+    if wire_format == "sse":
+        rpc_endpoint.wire = _sse(_RPC_NOTICE, reply) if matched else _sse(reply)
+    else:
+        rpc_endpoint.wire = json.dumps(reply)
     path = _transcript(tmp_path, 1)
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"url": rpc_endpoint.url, "token": "synthetic-token"}), encoding="utf-8")
@@ -395,7 +417,19 @@ def test_capture_advances_offset_only_for_its_rpc_reply(monkeypatch, tmp_path, c
     assert result["offset"] == (path.stat().st_size if matched else 0)
 
 
-@pytest.mark.parametrize("outcome", ["success", "missing-reply", "rpc-error", "tool-error", "invalid-json"])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "success",
+        "missing-reply",
+        "rpc-error",
+        "tool-error",
+        "invalid-json",
+        "json-success",
+        "json-missing-reply",
+        "json-idless",
+    ],
+)
 def test_javascript_capture_turns_keeps_offset_on_unsuccessful_rpc(tmp_path, rpc_endpoint, outcome):
     node = shutil.which("node")
     if node is None:
@@ -406,6 +440,9 @@ def test_javascript_capture_turns_keeps_offset_on_unsuccessful_rpc(tmp_path, rpc
         "rpc-error": _sse(_RPC_NOTICE, _RPC_ERROR),
         "tool-error": _sse(_RPC_NOTICE, _RPC_TOOL_ERROR),
         "invalid-json": "data: {incomplete\n\n",
+        "json-success": json.dumps(_RPC_REPLY),
+        "json-missing-reply": json.dumps({**_RPC_REPLY, "id": 2}),
+        "json-idless": json.dumps(_ok(1)),
     }[outcome]
     library = tmp_path / "hooks" / "lib" / "octop-memory-client.mjs"
     library.parent.mkdir(parents=True)
@@ -428,7 +465,7 @@ def test_javascript_capture_turns_keeps_offset_on_unsuccessful_rpc(tmp_path, rpc
         timeout=15,
     )
     payload = json.loads(completed.stdout)
-    succeeded = outcome == "success"
+    succeeded = outcome in {"success", "json-success"}
     assert payload["result"]["sent"] == (1 if succeeded else 0)
     assert payload["result"]["status"] == 200
     assert payload["result"]["offset"] == (100 if succeeded else 17)
