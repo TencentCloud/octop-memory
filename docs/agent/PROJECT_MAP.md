@@ -66,7 +66,8 @@ The continued Stop sends a completion receipt through `memory_capture`. Overview
 `last_codex_review` from eligible user events, the matching receipt and submitted quote candidates.
 `last_extract_run` continues to describe server extraction.
 `tests/` contains behavior tests, `evals/recall/` synthetic evaluation, and `examples/basic_usage.py` a public-API
-example of temporary-database writes, trees, and prompt recall. `scripts/` contains builds, deployments,
+example of temporary-database writes, trees, and prompt recall. The [decision walkthrough](../../examples/decision_conflict_walkthrough.py)
+traces an explicit `replace_atom()` correction through recall, the original RawEvent, and the edit Journal. `scripts/` contains builds, deployments,
 real-host E2E, and maintenance launchers; deployments are not substitutes for unit tests.
 
 Codex delegated review (`OCTOP_CODEX_EXTRACTION=octop`) captures user evidence through the existing MCP and queues event IDs for the configured Octop review endpoint. The host uses `memory_codex_review_evidence` to verify the credential, space, turn and eligible source before calling its selected model. `memory_propose` validates each assertion's exact quote and uses the same transactional reconciliation as native review. Native review obtains policy and matching target IDs with `memory_codex_related`. Targets come from the same credential in the same space. Matching uses scoped attributes, values and target versions. Repetition appends evidence to the existing candidate and active atom. Explicit changes supersede a confirmed atom or retire an older draft. A conflicting suggestion leaves the old value active until a reviewer decides. Each turn receipt records the resulting IDs, including merges.

@@ -63,7 +63,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 
 ## 🚀 Quick start
 
-Current release: **1.0.7**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current release: **1.0.8**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ### Option A: Embed in Python (zero dependencies)
 
@@ -94,6 +94,12 @@ print(result.rendered)
 ```
 
 This creates a local SQLite database. Use terms present in the stored text for a minimal FTS example. `Memory.search()` searches archived conversation messages and is a separate API from fact recall.
+
+For a complete decision-update example, run `uv run python examples/decision_conflict_walkthrough.py`
+from a development checkout. The [walkthrough](examples/decision_conflict_walkthrough.py) explicitly replaces
+a PostgreSQL decision with SQLite for v1, shows active recall and superseded history, and traces the original
+`RawEvent` and the replacement's `Journal` entry. It uses synthetic data and a temporary SQLite database,
+with no LLM, network calls, or credentials. This is explicit user correction, not automatic conflict detection.
 
 <a id="connect-coding-tools-mcp"></a>
 
@@ -217,7 +223,7 @@ src/octop_memory/
 ├── adapters/             # JSON-RPC bridge, CLI, source-only dashboard
 └── operations/           # Import/export, migration, portable packages
 plugins/                  # External agent adapters (harness, openclaw, hermes)
-examples/                 # Public API example
+examples/                 # Public API examples
 tests/ / evals/           # Behavior tests / synthetic recall evaluation
 docs/agent/               # Project map, ADRs, test matrix, and handoff
 ```
