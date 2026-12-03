@@ -89,11 +89,10 @@ def _headers(config: dict) -> dict[str, str]:
     return {header: token, **common}
 
 
-def _rpc_response(raw: str, request_id: object) -> dict:
-    """Decode JSON/SSE without acknowledging primers, notifications or other IDs."""
+def _sse_messages(raw: str) -> list[str]:
+    """Collect only SSE data fields; comments and metadata are not replies."""
     events: list[str] = []
     data: list[str] = []
-    is_sse = False
     for line in re.split(r"\r\n|\r|\n", raw.removeprefix("\ufeff")):
         if not line:
             if data:
@@ -102,13 +101,21 @@ def _rpc_response(raw: str, request_id: object) -> dict:
             continue
         field, _, value = line.partition(":")
         if field == "data":
-            is_sse = True
             data.append(value.removeprefix(" "))
     if data:
         # Preserve the existing tolerance for a final event without a blank line.
         events.append("\n".join(data))
-    if not is_sse:
-        events = [raw[raw.index("{") : raw.rindex("}") + 1]]
+    return events
+
+
+def _rpc_response(raw: str, request_id: object, media_type: str) -> dict:
+    """Decode the declared response format before matching an acknowledgement."""
+    if media_type == "application/json":
+        events = [raw.removeprefix("\ufeff")]
+    elif media_type == "text/event-stream":
+        events = _sse_messages(raw)
+    else:
+        raise ValueError("Unsupported JSON-RPC response content type")
 
     global_error = None
     for event in events:
@@ -122,7 +129,12 @@ def _rpc_response(raw: str, request_id: object) -> dict:
         if has_result == has_error:
             continue
         reply_id = message.get("id")
-        if "id" in message and not isinstance(reply_id, bool) and reply_id == request_id:
+        if (
+            message.get("jsonrpc") == "2.0"
+            and "id" in message
+            and not isinstance(reply_id, bool)
+            and reply_id == request_id
+        ):
             return message
         if reply_id is None and has_error:
             global_error = message
@@ -138,14 +150,17 @@ def _post(url: str, headers: dict[str, str], body: dict, timeout: float = 60.0) 
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - user-configured endpoint
             raw = response.read().decode("utf-8", "replace")
             status = response.status
+            response_headers = response.headers
     except urllib.error.HTTPError as exc:  # still a valid JSON-RPC error body
         raw = exc.read().decode("utf-8", "replace")
         status = exc.code
+        response_headers = exc.headers
     except OSError as exc:
         return 0, {"error": str(exc)}
 
     try:
-        parsed = _rpc_response(raw, body.get("id"))
+        media_type = (response_headers or {}).get("Content-Type", "").split(";", 1)[0].strip().lower()
+        parsed = _rpc_response(raw, body.get("id"), media_type)
     except (ValueError, json.JSONDecodeError):
         return status, {"error": raw[:300]}
     return status, parsed

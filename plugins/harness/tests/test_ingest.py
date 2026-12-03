@@ -268,37 +268,68 @@ def _sse(*messages, newline="\n", space=" "):
     )
 
 
+def _rpc_case(wire, expected, *, id, content_type="text/event-stream"):
+    return pytest.param(wire, expected, content_type, id=id)
+
+
 def _rpc_wire_cases():
     foreign = {**_RPC_REPLY, "id": 2}
     foreign["result"] = {"structuredContent": {"accepted": 99}}
     multiline = "\n".join(f"data: {line}" for line in json.dumps(_RPC_REPLY, indent=2).splitlines()) + "\n\n"
     return [
-        pytest.param(json.dumps(_RPC_REPLY), _RPC_REPLY, id="json"),
-        pytest.param(json.dumps(_ok(1)), None, id="idless-json-success"),
-        pytest.param(
+        _rpc_case(json.dumps(_RPC_REPLY), _RPC_REPLY, id="json", content_type="application/json"),
+        _rpc_case(
+            json.dumps({"id": 1, "result": _RPC_REPLY["result"]}),
+            None,
+            id="json-without-rpc-version",
+            content_type="application/json",
+        ),
+        _rpc_case(_sse({"id": 1, "result": _RPC_REPLY["result"]}), None, id="event-without-rpc-version"),
+        _rpc_case(json.dumps(_RPC_REPLY), None, id="sse-json-without-data"),
+        _rpc_case(json.dumps(_RPC_REPLY), None, id="unsupported-content-type", content_type="text/plain"),
+        _rpc_case(json.dumps(_RPC_REPLY), None, id="missing-content-type", content_type=None),
+        _rpc_case(
+            _sse(_RPC_REPLY), _RPC_REPLY, id="sse-content-parameters", content_type="Text/Event-Stream; charset=utf-8"
+        ),
+        _rpc_case(
+            " \n\t" + json.dumps(_RPC_REPLY) + "\r\n", _RPC_REPLY, id="json-whitespace", content_type="application/json"
+        ),
+        _rpc_case("\ufeff" + json.dumps(_RPC_REPLY), _RPC_REPLY, id="json-bom", content_type="application/json"),
+        _rpc_case(": " + json.dumps(_RPC_REPLY) + "\n\n", None, id="comment-only"),
+        _rpc_case(
+            "noise " + json.dumps(_RPC_REPLY) + " trailing", None, id="wrapped-json", content_type="application/json"
+        ),
+        _rpc_case(json.dumps(_ok(1)), None, id="idless-json-success", content_type="application/json"),
+        _rpc_case(
             json.dumps({"jsonrpc": "2.0", "error": _RPC_ERROR["error"]}),
             {"jsonrpc": "2.0", "error": _RPC_ERROR["error"]},
             id="idless-json-error",
+            content_type="application/json",
         ),
-        pytest.param(_sse(_RPC_REPLY), _RPC_REPLY, id="single-event"),
-        pytest.param(_sse(_RPC_NOTICE, _RPC_REPLY), _RPC_REPLY, id="notice-before-reply"),
-        pytest.param("id: prime\ndata:\n\n" + _sse(_RPC_REPLY), _RPC_REPLY, id="empty-primer"),
-        pytest.param(_sse(_RPC_NOTICE, _RPC_REPLY, space=""), _RPC_REPLY, id="no-field-space"),
-        pytest.param(multiline, _RPC_REPLY, id="multiline-data"),
-        pytest.param(_sse(_RPC_NOTICE, _RPC_REPLY, newline="\r\n"), _RPC_REPLY, id="crlf"),
-        pytest.param("\ufeff: heartbeat\r\r" + _sse(_RPC_NOTICE, _RPC_REPLY, newline="\r"), _RPC_REPLY, id="bom-cr"),
-        pytest.param(_sse(foreign, _RPC_REPLY), _RPC_REPLY, id="foreign-id"),
-        pytest.param(_sse({**foreign, "id": "1"}, _RPC_REPLY), _RPC_REPLY, id="string-id"),
-        pytest.param(_sse({**foreign, "id": True}, _RPC_REPLY), _RPC_REPLY, id="boolean-id"),
-        pytest.param(_sse({"jsonrpc": "2.0", "id": 1, "method": "ping"}, _RPC_REPLY), _RPC_REPLY, id="server-request"),
-        pytest.param(_sse(_RPC_NOTICE, _RPC_ERROR), _RPC_ERROR, id="rpc-error"),
-        pytest.param(_sse(_RPC_NOTICE, _RPC_TOOL_ERROR), _RPC_TOOL_ERROR, id="tool-error"),
-        pytest.param(_sse({**_RPC_ERROR, "id": None}), {**_RPC_ERROR, "id": None}, id="null-id-error"),
-        pytest.param("data: heartbeat\n\n" + _sse(_RPC_REPLY), _RPC_REPLY, id="non-json-event"),
-        pytest.param("data: " + json.dumps(_RPC_REPLY), _RPC_REPLY, id="legacy-eof"),
-        pytest.param(_sse(foreign), None, id="missing-correlated-reply"),
-        pytest.param(json.dumps(foreign), None, id="foreign-json-reply"),
-        pytest.param(json.dumps({**_RPC_REPLY, "error": None}), None, id="ambiguous-result-and-error"),
+        _rpc_case(_sse(_RPC_REPLY), _RPC_REPLY, id="single-event"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_REPLY), _RPC_REPLY, id="notice-before-reply"),
+        _rpc_case("id: prime\ndata:\n\n" + _sse(_RPC_REPLY), _RPC_REPLY, id="empty-primer"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_REPLY, space=""), _RPC_REPLY, id="no-field-space"),
+        _rpc_case(multiline, _RPC_REPLY, id="multiline-data"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_REPLY, newline="\r\n"), _RPC_REPLY, id="crlf"),
+        _rpc_case("\ufeff: heartbeat\r\r" + _sse(_RPC_NOTICE, _RPC_REPLY, newline="\r"), _RPC_REPLY, id="bom-cr"),
+        _rpc_case(_sse(foreign, _RPC_REPLY), _RPC_REPLY, id="foreign-id"),
+        _rpc_case(_sse({**foreign, "id": "1"}, _RPC_REPLY), _RPC_REPLY, id="string-id"),
+        _rpc_case(_sse({**foreign, "id": True}, _RPC_REPLY), _RPC_REPLY, id="boolean-id"),
+        _rpc_case(_sse({"jsonrpc": "2.0", "id": 1, "method": "ping"}, _RPC_REPLY), _RPC_REPLY, id="server-request"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_ERROR), _RPC_ERROR, id="rpc-error"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_TOOL_ERROR), _RPC_TOOL_ERROR, id="tool-error"),
+        _rpc_case(_sse({**_RPC_ERROR, "id": None}), {**_RPC_ERROR, "id": None}, id="null-id-error"),
+        _rpc_case("data: heartbeat\n\n" + _sse(_RPC_REPLY), _RPC_REPLY, id="non-json-event"),
+        _rpc_case("data: " + json.dumps(_RPC_REPLY), _RPC_REPLY, id="legacy-eof"),
+        _rpc_case(_sse(foreign), None, id="missing-correlated-reply"),
+        _rpc_case(json.dumps(foreign), None, id="foreign-json-reply", content_type="application/json"),
+        _rpc_case(
+            json.dumps({**_RPC_REPLY, "error": None}),
+            None,
+            id="ambiguous-result-and-error",
+            content_type="application/json",
+        ),
     ]
 
 
@@ -306,14 +337,15 @@ def _rpc_wire_cases():
 def rpc_endpoint(monkeypatch):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
-    state = SimpleNamespace(wire="", requests=[])
+    state = SimpleNamespace(wire="", requests=[], content_type="text/event-stream")
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             state.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             response = state.wire.encode("utf-8")
             self.send_response(200)
-            self.send_header("Content-Type", "application/json" if state.wire.startswith("{") else "text/event-stream")
+            if state.content_type is not None:
+                self.send_header("Content-Type", state.content_type)
             self.send_header("Content-Length", str(len(response)))
             self.end_headers()
             self.wfile.write(response)
@@ -333,9 +365,10 @@ def rpc_endpoint(monkeypatch):
 
 
 @pytest.mark.parametrize("client", ["python", "javascript"])
-@pytest.mark.parametrize(("wire", "expected"), _rpc_wire_cases())
-def test_rpc_response_selects_the_correlated_reply(tmp_path, rpc_endpoint, client, wire, expected):
+@pytest.mark.parametrize(("wire", "expected", "content_type"), _rpc_wire_cases())
+def test_rpc_response_selects_the_correlated_reply(tmp_path, rpc_endpoint, client, wire, expected, content_type):
     rpc_endpoint.wire = wire
+    rpc_endpoint.content_type = content_type
     if client == "python":
         status, parsed = octop_ingest._post(
             rpc_endpoint.url,
@@ -395,15 +428,23 @@ def test_rpc_response_selects_the_correlated_reply(tmp_path, rpc_endpoint, clien
         ("json", {**_RPC_REPLY, "id": 2}, False),
         ("json", _ok(1), False),
         ("sse", _ok(1), False),
+        ("comment", _RPC_REPLY, False),
+        ("garbage", _RPC_REPLY, False),
+        ("sse-json", _RPC_REPLY, False),
     ],
 )
 def test_capture_advances_offset_only_for_its_rpc_reply(
     monkeypatch, tmp_path, capsys, rpc_endpoint, matched, wire_format, reply
 ):
+    rpc_endpoint.content_type = "application/json" if wire_format in {"json", "garbage"} else "text/event-stream"
     if wire_format == "sse":
         rpc_endpoint.wire = _sse(_RPC_NOTICE, reply) if matched else _sse(reply)
-    else:
+    elif wire_format in {"json", "sse-json"}:
         rpc_endpoint.wire = json.dumps(reply)
+    elif wire_format == "comment":
+        rpc_endpoint.wire = ": " + json.dumps(reply) + "\n\n"
+    else:
+        rpc_endpoint.wire = "noise " + json.dumps(reply) + " trailing"
     path = _transcript(tmp_path, 1)
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"url": rpc_endpoint.url, "token": "synthetic-token"}), encoding="utf-8")
@@ -428,6 +469,10 @@ def test_capture_advances_offset_only_for_its_rpc_reply(
         "json-success",
         "json-missing-reply",
         "json-idless",
+        "comment-only",
+        "wrapped-json",
+        "unframed-sse",
+        "non-rpc-event",
     ],
 )
 def test_javascript_capture_turns_keeps_offset_on_unsuccessful_rpc(tmp_path, rpc_endpoint, outcome):
@@ -443,7 +488,14 @@ def test_javascript_capture_turns_keeps_offset_on_unsuccessful_rpc(tmp_path, rpc
         "json-success": json.dumps(_RPC_REPLY),
         "json-missing-reply": json.dumps({**_RPC_REPLY, "id": 2}),
         "json-idless": json.dumps(_ok(1)),
+        "comment-only": ": " + json.dumps(_RPC_REPLY) + "\n\n",
+        "wrapped-json": "noise " + json.dumps(_RPC_REPLY) + " trailing",
+        "unframed-sse": json.dumps(_RPC_REPLY),
+        "non-rpc-event": _sse({"id": 1, "result": _RPC_REPLY["result"]}),
     }[outcome]
+    rpc_endpoint.content_type = (
+        "application/json" if outcome.startswith("json-") or outcome == "wrapped-json" else "text/event-stream"
+    )
     library = tmp_path / "hooks" / "lib" / "octop-memory-client.mjs"
     library.parent.mkdir(parents=True)
     shutil.copyfile(LIB / library.name, library)

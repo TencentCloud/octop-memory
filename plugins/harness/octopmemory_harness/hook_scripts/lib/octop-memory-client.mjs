@@ -206,12 +206,11 @@ export async function callTool(config, name, args, signal) {
   return rpc(config, "tools/call", { name, arguments: args }, signal);
 }
 
-/** Select a response after any SSE primers or intermediate messages. */
-function rpcResponse(text, requestId) {
+/** Collect only event data, not comments or event metadata. */
+function sseMessages(text) {
   const events = [];
   let data = [];
-  let isSse = false;
-  for (const line of text.replace(/^\uFEFF/, "").split(/\r\n|\r|\n/)) {
+  for (const line of text.split(/\r\n|\r|\n/)) {
     if (line === "") {
       if (data.length) events.push(data.join("\n"));
       data = [];
@@ -220,12 +219,19 @@ function rpcResponse(text, requestId) {
     const colon = line.indexOf(":");
     const field = colon === -1 ? line : line.slice(0, colon);
     if (field === "data") {
-      isSse = true;
       data.push((colon === -1 ? "" : line.slice(colon + 1)).replace(/^ /, ""));
     }
   }
   if (data.length) events.push(data.join("\n"));
-  if (!isSse) events.push(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+  return events;
+}
+
+/** Match acknowledgements only after decoding the declared response format. */
+function rpcResponse(text, requestId, mediaType) {
+  let events;
+  if (mediaType === "application/json") events = [text];
+  else if (mediaType === "text/event-stream") events = sseMessages(text);
+  else throw new Error("Unsupported JSON-RPC response content type");
 
   let globalError = null;
   for (const event of events) {
@@ -239,7 +245,7 @@ function rpcResponse(text, requestId) {
     const hasResult = "result" in message;
     const hasError = "error" in message;
     if (hasResult === hasError) continue;
-    if ("id" in message && message.id === requestId) return message;
+    if (message.jsonrpc === "2.0" && "id" in message && message.id === requestId) return message;
     if (hasError && (!("id" in message) || message.id === null)) globalError = message;
   }
   if (globalError !== null) return globalError;
@@ -255,11 +261,13 @@ export async function rpc(config, method, params, signal) {
     headers: authHeaders(config),
     body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }),
   });
+  // Fetch decodes UTF-8 and consumes its optional leading BOM.
   const text = await response.text();
+  const mediaType = (response.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
   let parsed = {};
   let error = "";
   try {
-    parsed = rpcResponse(text, requestId);
+    parsed = rpcResponse(text, requestId, mediaType);
   } catch {
     // Keep raw diagnostics without treating an HTTP 200 as an RPC acknowledgement.
     error = "Invalid or missing JSON-RPC reply";
