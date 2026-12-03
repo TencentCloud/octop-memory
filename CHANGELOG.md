@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- Terminal transcript hooks cap `OCTOP_INGEST_BATCH_SIZE` at the server's 200-event limit so larger configured values no longer stall capture progress.
+
 ## [1.0.8] - 2026-12-02
 
 ### Added
