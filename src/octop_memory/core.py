@@ -451,17 +451,24 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         """Persist a candidate. Strict insert; duplicate id raises."""
         self._backend.save_candidate(candidate)
 
-    def add_candidates(self, candidates: list[Candidate]) -> None:
+    def add_candidates(self, candidates: list[Candidate]) -> list[Candidate]:
         """Persist many candidates (one transaction per row in current backends).
 
-        Skips duplicate candidates whose ``assertion`` and ``raw_event_ids``
-        are identical, preventing duplicate atoms from being generated when
-        old raw events get rescanned after a process restart.
+        Skips candidates whose ``assertion``, ``subject_name`` and
+        ``raw_event_ids`` match an existing one in any status, so a replay or a
+        concurrent retry neither duplicates candidates nor reopens a decided
+        review. The check and insert share one transaction so they are atomic.
+
+        Returns the candidates actually stored; callers must promote only these.
         """
-        for c in candidates:
-            if self._backend.find_duplicate_candidate(c.assertion, c.raw_event_ids, c.subject_name):
-                continue
-            self._backend.save_candidate(c)
+        stored: list[Candidate] = []
+        with self._backend.transaction(write=True):
+            for c in candidates:
+                if self._backend.find_duplicate_candidate(c.assertion, c.raw_event_ids, c.subject_name):
+                    continue
+                self._backend.save_candidate(c)
+                stored.append(c)
+        return stored
 
     def get_candidate(self, candidate_id: str) -> Candidate | None:
         return self._backend.get_candidate(candidate_id)
