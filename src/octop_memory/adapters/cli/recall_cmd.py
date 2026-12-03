@@ -10,7 +10,9 @@ running it through the host LLM. Useful for:
 
 Output modes:
 - text (default): rendered markdown block + per-snippet metadata.
-- ``--json``: machine-readable for piping into downstream tools.
+- ``--json``: machine-readable for piping into downstream tools. Works
+  either as the global flag (``octop-memory --json recall ...``) or on
+  the command itself (``octop-memory recall ... --json``).
 """
 
 from __future__ import annotations
@@ -63,6 +65,13 @@ def _parse_weights(spec: str | None) -> tuple[float, float, float, float, float]
     help="Token budget for the recall block (D45-A static char proxy).",
 )
 @click.option("--budget-ms", default=200, show_default=True, type=int, help="Total recall hard timeout.")
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Output as JSON (same as the global --json flag).",
+)
 @click.pass_context
 def recall_cmd(
     ctx: click.Context,
@@ -73,6 +82,7 @@ def recall_cmd(
     per_entity_cap: int,
     budget_tokens: int,
     budget_ms: int,
+    as_json: bool,
 ) -> None:
     """Run the M4 recall pipeline for QUERY."""
     memory = get_memory(ctx)
@@ -88,7 +98,8 @@ def recall_cmd(
         total_budget_ms=budget_ms,
     )
 
-    if ctx.obj.get("output_json"):
+    as_json = bool(as_json or ctx.obj.get("output_json"))
+    if as_json:
         payload: dict[str, Any] = {
             "query": query,
             "thread_id": thread_id,

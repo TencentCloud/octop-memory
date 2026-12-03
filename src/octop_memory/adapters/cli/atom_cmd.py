@@ -56,6 +56,13 @@ def atom_group() -> None:
     help="Show atoms that have been superseded.",
 )
 @click.option("--limit", default=50, show_default=True, type=int)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Output as JSON (same as the global --json flag).",
+)
 @click.pass_context
 def list_cmd(
     ctx: click.Context,
@@ -63,6 +70,7 @@ def list_cmd(
     importance: str | None,
     include_deprecated: bool,
     limit: int,
+    as_json: bool,
 ) -> None:
     """List atoms (most recently created first via list_atoms ordering)."""
     memory = get_memory(ctx)
@@ -73,7 +81,8 @@ def list_cmd(
         limit=limit,
     )
 
-    if ctx.obj.get("output_json"):
+    as_json = bool(as_json or ctx.obj.get("output_json"))
+    if as_json:
         click.echo(json.dumps([_atom_to_dict(a) for a in atoms], ensure_ascii=False, indent=2))
         return
 
