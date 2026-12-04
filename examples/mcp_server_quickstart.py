@@ -1,35 +1,44 @@
 """Save, search and read a memory through a running ``octop-memory serve``.
 
-The script calls the standalone HTTP MCP server described in SERVER.md: it checks
-``/healthz``, saves a synthetic fact with ``memory_save``, finds it with
-``memory_search`` and reads the first AtomCard hit with ``memory_get``.
-Each fact carries a unique run marker; the script searches for that marker and
-exits 1 if no AtomCard is found or the content read back lacks it.
+Steps:
 
-Installed package::
+1. ``GET /healthz`` to confirm the server is up.
+2. ``memory_save`` a synthetic fact tagged with a unique run marker.
+3. ``memory_search`` that marker and list the matching paths.
+4. ``memory_get`` the first ``atom/...`` hit and print its content.
+
+Each run saves one more synthetic fact, with a new marker, into the token's space.
+It exits 1 when no AtomCard is found or the content read back lacks the marker.
+
+Usage with an installed package::
 
     pip install "octop-memory[server]"
     octop-memory space create my-project --backend sqlite
     octop-memory token create --space my-project --name claude-code --scope read,write
-    octop-memory serve --host 127.0.0.1 --port 8790
+    octop-memory serve
 
-    # In another terminal, using the token printed once by `token create`:
+    # In another terminal, download this script
+    curl -O https://raw.githubusercontent.com/TencentCloud/octop-memory/main/examples/mcp_server_quickstart.py
+
+    # (Optional) Set OCTOP_MEMORY_URL when the server is not at http://127.0.0.1:8790, e.g. `serve` on port 8799:
+    # export OCTOP_MEMORY_URL=http://127.0.0.1:8799
+
+    # Run it with the token printed once by `token create`
     OCTOP_MEMORY_TOKEN=omcp_... python mcp_server_quickstart.py
 
-Development checkout::
+Usage from a development checkout::
 
     uv sync --extra server
     uv run octop-memory space create my-project --backend sqlite
     uv run octop-memory token create --space my-project --name claude-code --scope read,write
-    uv run octop-memory serve --host 127.0.0.1 --port 8790
+    uv run octop-memory serve
 
-    # Set OCTOP_MEMORY_URL when the server is not at http://127.0.0.1:8790.
-    export OCTOP_MEMORY_URL=http://<host>:<port>
+    # In another terminal
+    # (Optional) Set OCTOP_MEMORY_URL when the server is not at http://127.0.0.1:8790, e.g. `serve` on port 8799:
+    # export OCTOP_MEMORY_URL=http://127.0.0.1:8799
 
-    # In another terminal, using the token printed once by `token create`:
+    # Run it with the token printed once by `token create`
     OCTOP_MEMORY_TOKEN=omcp_... uv run python examples/mcp_server_quickstart.py
-
-Each run saves one more synthetic fact, with a new marker, into the token's space.
 """
 
 import asyncio
