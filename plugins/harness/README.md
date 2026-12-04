@@ -101,6 +101,8 @@ DSH 原生插件 `dsh-octop-memory` 在 `package.json` 声明 `dsh.engines.dsh` 
 
 服务端按签发的 token 记录用量。要禁用某个接入端，撤销它的 token，同一空间的其他终端可以继续使用。
 
+未安装连接配置时，hooks 的召回与会话上报都可使用 `OCTOP_MEMORY_MCP_URL`、`OCTOP_MEMORY_MCP_TOKEN` 和可选的 `OCTOP_TOKEN_HEADER`（默认 `Authorization`）。包含 token 的 `config.json` 始终整组优先，不会把文件中的端点与环境中的凭据混用。
+
 ## 验证
 
 ```bash

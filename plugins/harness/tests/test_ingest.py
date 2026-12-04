@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
+import threading
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 LIB = PLUGIN_ROOT / "octopmemory_harness" / "hook_scripts" / "lib"
@@ -99,6 +106,121 @@ def test_events_are_batched_with_stable_session_and_eof(monkeypatch, tmp_path, c
     # Absolute-position keys: unique across batches.
     keys = [event["payload"]["src_key"] for call in calls for event in call["events"]]
     assert len(keys) == len(set(keys)) == 401
+
+
+@pytest.fixture
+def capture_server():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+            events = body["params"]["arguments"]["events"]
+            response = json.dumps(_ok(len(events))).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, *_args):
+            return
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/mcp/", requests
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+@pytest.mark.parametrize("case", ["missing", "empty", "partial", "invalid", "installed", "token_without_url"])
+@pytest.mark.parametrize("token_header", ["Authorization", "X-Memory-Token"])
+def test_node_capture_keeps_file_or_environment_connection_together(tmp_path, capture_server, case, token_header):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for the terminal hook transport")
+
+    endpoint, requests = capture_server
+    hook_dir = tmp_path / "hooks"
+    lib_dir = hook_dir / "lib"
+    lib_dir.mkdir(parents=True)
+    for name in ("octop-memory-client.mjs", "octop_ingest.py", "transcript.py"):
+        shutil.copyfile(LIB / name, lib_dir / name)
+    config_path = hook_dir / "config.json"
+    file_configs = {
+        "empty": {},
+        "partial": {"url": "http://127.0.0.1:1/wrong/"},
+        "installed": {"url": endpoint, "token": "installed-token", "tokenHeader": "X-Installed-Token"},
+        "token_without_url": {"token": "installed-token"},
+    }
+    if case in file_configs:
+        config_path.write_text(json.dumps(file_configs[case]), encoding="utf-8")
+    elif case == "invalid":
+        config_path.write_text("{", encoding="utf-8")
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "Synthetic user prefers Python for backend services"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "OCTOP_MEMORY_MCP_URL": "http://127.0.0.1:1/wrong/" if case == "installed" else endpoint,
+        "OCTOP_MEMORY_MCP_TOKEN": "environment-token",
+        "OCTOP_TOKEN_HEADER": token_header,
+        "OCTOP_PYTHON": sys.executable,
+        "NO_PROXY": "127.0.0.1",
+    }
+    script = """
+        import fs from 'node:fs';
+        const client = await import(process.argv[1]);
+        const transcriptPath = process.argv[2];
+        const config = client.loadConfig();
+        const result = await client.capture({
+            config, log: () => {}, event: 'Stop', source: 'codex', sessionId: 'synthetic-session',
+            transcriptPath, buffer: fs.readFileSync(transcriptPath), sessionPrefix: 'codex:'
+        });
+        console.log(JSON.stringify({configured: client.isConfigured(config), result, state: client.loadState()}));
+    """
+    completed = subprocess.run(
+        [node, "--input-type=module", "-e", script, (lib_dir / "octop-memory-client.mjs").as_uri(), str(transcript)],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    if case == "token_without_url":
+        assert payload["configured"] is False
+        assert payload["result"]["detail"]["ok"] is False
+        assert requests == []
+        assert payload["state"] == {}
+        return
+
+    assert payload["configured"] is True
+    assert payload["result"]["detail"].get("ok") is True, payload["result"]
+    assert payload["result"]["detail"]["imported"] == 1
+    assert payload["state"]["synthetic-session"]["offset"] == transcript.stat().st_size
+    [(path, headers, body)] = requests
+    expected_header = "X-Installed-Token" if case == "installed" else token_header
+    expected_token = "installed-token" if case == "installed" else "environment-token"
+    if expected_header == "Authorization":
+        expected_token = f"Bearer {expected_token}"
+    assert path == "/mcp/"
+    assert headers[expected_header.lower()] == expected_token
+    assert body["params"]["name"] == "memory_capture"
+    assert len(body["params"]["arguments"]["events"]) == 1
 
 
 def test_codex_parser_classifies_native_tool_outputs():
