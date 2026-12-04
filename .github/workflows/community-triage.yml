@@ -4,7 +4,7 @@ on:
   issues:
     types: [opened]
   pull_request_target:
-    types: [opened]
+    types: [opened, closed]
   issue_comment:
     types: [created]
 
@@ -115,7 +115,7 @@ jobs:
             });
 
   welcome-pr:
-    name: Welcome new PR & check target branch
+    name: Welcome new PR, check target branch & thank merged PRs
     if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     steps:
@@ -123,11 +123,32 @@ jobs:
         with:
           script: |
             const pr = context.payload.pull_request;
+            const action = context.payload.action;
             const author = pr.user?.login || '';
             if (pr.user?.type === 'Bot' || author.endsWith('[bot]')) return;
 
             const assoc = pr.author_association || 'NONE';
             const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc);
+            const hasChinese = /[\u4e00-\u9fff]/.test(`${pr.title || ''} ${pr.body || ''}`);
+
+            if (action === 'closed') {
+              if (!pr.merged || isMaintainer) return;
+              const enThanks =
+                `🎉 Thank you @${author} for your contribution — this PR is now merged!\n\n` +
+                `We credit community contributors in \`CHANGELOG.md\`, GitHub Release notes, and [ACKNOWLEDGMENTS.md](https://github.com/TencentCloud/octop-memory/blob/main/ACKNOWLEDGMENTS.md). Hope to see you around in [Discussions](https://github.com/TencentCloud/octop-memory/discussions)!`;
+              const zhThanks =
+                `🎉 感谢 @${author} 的贡献，本 PR 已合入！\n\n` +
+                `社区贡献者将收录至 \`CHANGELOG.md\`、GitHub Release 说明与 [ACKNOWLEDGMENTS.md](https://github.com/TencentCloud/octop-memory/blob/main/ACKNOWLEDGMENTS.md) 致谢名单，欢迎继续在 [Discussions](https://github.com/TencentCloud/octop-memory/discussions) 交流！`;
+              const body = hasChinese ? `${zhThanks}\n\n---\n\n${enThanks}` : `${enThanks}\n\n---\n\n${zhThanks}`;
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body,
+              });
+              return;
+            }
+
             const baseBranch = pr.base?.ref || '';
             const headBranch = pr.head?.ref || '';
             const isReleaseOrHotfix = /^(release\/|hotfix\/)/.test(headBranch);
@@ -145,21 +166,23 @@ jobs:
 
             if (!isFirstPr && !wrongBase) return;
 
-            const lines = [];
+            const blocks = [];
             if (isFirstPr) {
-              lines.push(
-                `Hi @${author} 👋 Thanks for opening your first pull request to **Octop Memory**!`,
-                '',
-                '- Maintainers will review your PR and approve CI runs for first-time contributors.',
-                '- You do **not** need to update internal `docs/agent/*` files or the GitHub Wiki yourself — maintainers will help sync those during review.',
-                '- Quick checklist: run `make all` locally and include synthetic behavior tests where applicable ([CONTRIBUTING.md](https://github.com/TencentCloud/octop-memory/blob/develop/CONTRIBUTING.md#quick-path-for-external-contributors)).',
-                ''
-              );
+              const enWelcome =
+                `Hi @${author} 👋 Thanks for opening your first pull request to **Octop Memory**!\n\n` +
+                `- Maintainers will review your PR and approve CI runs for first-time contributors.\n` +
+                `- You do **not** need to update internal \`docs/agent/*\` files or the GitHub Wiki yourself — maintainers will help sync those during review.\n` +
+                `- Quick checklist: run \`make all\` locally and include synthetic behavior tests where applicable ([CONTRIBUTING.md](https://github.com/TencentCloud/octop-memory/blob/develop/CONTRIBUTING.md#quick-path-for-external-contributors)).`;
+              const zhWelcome =
+                `你好 @${author} 👋 欢迎提交你在 **Octop Memory** 的第一个 PR！\n\n` +
+                `- 维护者会尽快评审并为你批准首次外部 PR 的 CI 运行。\n` +
+                `- 首次外部 PR **无需**手动维护内部 \`docs/agent/*\` 或双语 Wiki，维护者会在评审时协助同步。\n` +
+                `- 快速检查：本地运行 \`make all\`，涉及行为改动时附带合成数据单测（详见 [CONTRIBUTING.md](https://github.com/TencentCloud/octop-memory/blob/develop/CONTRIBUTING.md#quick-path-for-external-contributors)）。`;
+              blocks.push(hasChinese ? `${zhWelcome}\n\n---\n\n${enWelcome}` : `${enWelcome}\n\n---\n\n${zhWelcome}`);
             }
             if (wrongBase) {
-              lines.push(
-                '> **Branch tip / 分支提示:** Feature and fix PRs target the **`develop`** branch (`main` is reserved for `release/*` and `hotfix/*` merges). You can switch the base branch using the **Edit** button at the top right of this PR.',
-                ''
+              blocks.push(
+                '> **Branch tip / 分支提示:** Feature, fix, and docs PRs target the **`develop`** branch (`main` is reserved for `release/*` and `hotfix/*` merges). You can switch the base branch using the **Edit** button at the top right of this PR. / 日常功能、修复与文档 PR 请指向 **`develop`** 分支（`main` 仅用于发版与热修），点击右上角 **Edit** 即可修改目标分支。'
               );
             }
 
@@ -167,7 +190,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: pr.number,
-              body: lines.join('\n').trim(),
+              body: blocks.join('\n\n').trim(),
             });
 
   clear-needs-triage:

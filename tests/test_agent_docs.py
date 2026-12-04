@@ -20,6 +20,8 @@ PUBLIC_FILES = [
     *sorted((ROOT / "docs" / "agent").glob("*.md")),
     *sorted((ROOT / ".github" / "ISSUE_TEMPLATE").glob("*.yml")),
     ROOT / ".github" / "pull_request_template.md",
+    ROOT / "plugins" / "harness" / "README.md",
+    ROOT / "plugins" / "harness" / "README_CN.md",
     ROOT / "plugins" / "openclaw" / "octopmemory" / "README.md",
     ROOT / "plugins" / "hermes" / "octopmemory" / "README.md",
     ROOT / "plugins" / "hermes" / "octopmemory" / "after-install.md",
@@ -65,8 +67,9 @@ def test_maintainer_docs_have_no_chinese_prose(path: Path) -> None:
     [
         (ROOT / "README.md", ROOT / "README_CN.md"),
         (ROOT / "docs" / "integrations.md", ROOT / "docs" / "integrations_CN.md"),
+        (ROOT / "plugins" / "harness" / "README.md", ROOT / "plugins" / "harness" / "README_CN.md"),
     ],
-    ids=["readme", "integrations"],
+    ids=["readme", "integrations", "harness_plugin_readme"],
 )
 def test_user_docs_link_to_their_translation(english: Path, chinese: Path) -> None:
     for source, target in ((english, chinese), (chinese, english)):
