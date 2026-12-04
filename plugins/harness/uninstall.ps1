@@ -11,6 +11,12 @@ $argsList = @('uninstall', '--terminals', $Terminals, '--project', $Project)
 if (Get-Command uvx -ErrorAction SilentlyContinue) { & uvx --from $Spec octop-memory-harness @argsList; exit $LASTEXITCODE }
 if (Get-Command pipx -ErrorAction SilentlyContinue) { & pipx run --spec $Spec octop-memory-harness @argsList; exit $LASTEXITCODE }
 $venv = Join-Path $env:TEMP 'octop-memory-harness-venv'
+if (Get-Command python -ErrorAction SilentlyContinue) {
+  $installKey = python -c "import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:20])" $Spec
+  if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path "$venv-$installKey" 'Scripts\octop-memory-harness.exe'))) {
+    $venv = "$venv-$installKey"
+  }
+}
 $exe = Join-Path $venv 'Scripts\octop-memory-harness.exe'
 if (-not (Test-Path $exe)) { throw '先运行 install.ps1' }
 & $exe @argsList

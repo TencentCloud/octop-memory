@@ -6,7 +6,7 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-The current code baseline is **1.0.7**, as declared in `pyproject.toml`. The following work is merged and no longer
+The current code baseline is **1.0.8**, as declared in `pyproject.toml`. The following work is merged and no longer
 awaiting review or release. Inclusion in the baseline does not mean the current environment has revalidated
 PostgreSQL, real hosts, or release artifacts.
 
@@ -23,6 +23,25 @@ are part of the current implementation. See [PROJECT_MAP](PROJECT_MAP.md), ADR-0
 baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
+
+### Antigravity installer and semantic readback
+
+The embedding branch includes develop `506b2af`. In a temporary project, Antigravity CLI 1.5.22 used the installed stdio registration and a read-only space token to call `memory_search` and then `memory_get` on the returned Atom path. Real BGE-M3 with persistent Chroma found the Chinese meeting-time paraphrase; the same query had zero lexical hits. Server-side requests and the returned text confirmed both calls. Global discovery and native HTTP readback were checked separately. The CLI rejects plugin discovery references outside the workspace, so project registration uses a private stdio relay. See the [integration guide](../integrations.md) and [test matrix](TEST_MATRIX.md) for setup and validation.
+
+Local checks passed on macOS: 29 harness plugin tests, 8 managed-embedding cases across SQLite and PostgreSQL, and `make all` (1800 passed, 11 skipped). Native Windows and the graphical IDE await validation.
+
+### Optional semantic Atom recall (om-112)
+
+⚠️ Recall/write path change. Local development adds config-driven OpenAI-compatible embeddings, a
+space/model-scoped persistent Chroma projection, verified semantic candidates and resumable reconciliation.
+Both built-in SQL backends defer writes to the projection until commit. A six-fact Chinese smoke test with
+BGE-M3 exercised Python recall and authenticated MCP search/get on SQLite and dedicated PostgreSQL.
+Both reached 4/4 paraphrases in the top five with zero false hits in three no-answer cases.
+These synthetic measurements do not establish deployment-scale quality or latency. Database-native
+sqlite-vec KNN and pgvector HNSW returned the same nearest three among 1,000 vectors. The local full gate passed
+the projection and concurrency cases with 11 existing host/platform skips. These cases ran on both backends. Cold HTTP searches could use up the automatic 200 ms deadline. Explicit
+search now has a configurable model allowance. Both backends passed three consecutive real HTTP restart trials. See the [test matrix](TEST_MATRIX.md)
+and [setup](../integrations.md#atom-embeddings).
 
 ### Durable MCP raw capture
 

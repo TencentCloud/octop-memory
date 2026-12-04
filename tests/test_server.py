@@ -610,8 +610,8 @@ def test_registry_opens_postgres_with_space_namespace(monkeypatch):
     captured = {}
 
     class FakeMemory:
-        def __init__(self, namespace, backend, backend_config):
-            captured.update(namespace=namespace, backend=backend, config=backend_config)
+        def __init__(self, namespace, backend, backend_config, *, embedding_config):
+            captured.update(namespace=namespace, backend=backend, config=backend_config, embedding=embedding_config)
 
     monkeypatch.setattr("octop_memory.server.registry.Memory", FakeMemory)
     store = ControlStore(":memory:")
@@ -622,6 +622,7 @@ def test_registry_opens_postgres_with_space_namespace(monkeypatch):
         "namespace": "team",
         "backend": "postgres",
         "config": {"dsn": "postgresql://h/db"},
+        "embedding": None,
     }
     store.close()
 

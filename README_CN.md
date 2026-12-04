@@ -48,7 +48,7 @@
 
 | | 亮点 | 带来的价值 |
 |---|---|---|
-| 🔌 | **多终端共享记忆（HTTP MCP）** | 运行 `octop-memory serve` 为每个客户端签发独立 token，把 **Claude Code、Codex、Cursor、Kiro、DSH** 接入同一份记忆空间。 |
+| 🔌 | **多终端共享记忆（HTTP MCP）** | 运行 `octop-memory serve` 为每个客户端签发独立 token，把 **Claude Code、Codex、Cursor、Kiro、DSH、Antigravity** 接入同一份记忆空间。 |
 | 🪶 | **轻装上手，按需扩展** | 核心零依赖，仅 Python 标准库 + SQLite/FTS5；手工存储与全文召回无需配置任何模型即可跑通。 |
 | 🧠 | **可审计的经验治理** | 模型辅助抽取与 promotion 将原始事件提炼为带证据引用的 `AtomCard`，新旧冲突有序替代并通过 `Journal` 全程留痕。 |
 | 🔍 | **克制、精准的上下文召回** | 自动预取只注入经治理的正式 `AtomCard`（不回退灌入聊天原文），配合排序、去重与 token/时间预算；细节交由主动搜索工具按需下钻。 |
@@ -114,6 +114,8 @@ octop-memory token create --space my-project --name claude-code --scope read,wri
 octop-memory serve --host 127.0.0.1 --port 8790
 ```
 
+Antigravity 的主动搜索和回读配置见[终端安装器](plugins/harness/README.md#antigravity-mcp)。
+
 一行命令安装 **Claude Code / Codex / Cursor / Kiro / DSH** 的自动召回与会话上报 hooks：
 
 ```bash
@@ -160,7 +162,7 @@ curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plug
   )
   ```
   实际凭据从部署配置注入。SQLite 使用 namespace 表名前缀；PostgreSQL 在共享 `octop_memory` schema 中使用 namespace-first key/index 隔离。同一进程、相同连接配置的 PostgreSQL 实例共享业务池（最多 8 条连接）及 checkpoint/维护池（最多 4 条），不随 agent 数量增加。每池最多等待 30 秒、最多排队 64 个请求；池满超时或队列已满会明确报错。空闲池可收缩到 0，关闭一个实例不影响其它实例。多进程、不同连接配置及宿主自身数据库连接需另计容量。
-- **可选向量检索（实验性接口）：** 代码已有向量检索接口和 Chroma/Qdrant 适配实现，但当前测试使用 fake/mock，尚缺真实 Chroma/Qdrant 集成验证。向量检索默认不启用，暂不作为已完整支持的安装选项。使用时需初始化索引并将 `vector_index` 与 `embedding_provider` 注入 `Memory`；仅安装依赖不会启用。关系存储 `backend` 仍是 `sqlite` 或 `postgres`。
+- **可选 Atom 语义召回。** SQLite 和 PostgreSQL 都可启用 Atom 语义召回。安装 `chroma` 可选依赖并配置兼容 OpenAI 的 embedding 端点后，Python、CLI 和内置 MCP 服务会使用持久化的 Chroma 索引，命中结果回主库核实。默认关闭。见[配置与历史数据补建](docs/integrations_CN.md#atom-向量检索)。Python 也可手动注入索引和 provider。Qdrant 适配器已有模拟测试。
 
 </details>
 

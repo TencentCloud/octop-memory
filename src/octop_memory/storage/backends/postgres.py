@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import threading
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -138,6 +138,7 @@ class PostgresMemoryBackend:
         self._dsn = dsn
         self._connect_kwargs = dict(kwargs)
         self._conn: Any = None  # only held while an operation/transaction owns it
+        self._after_commit: list[Callable[[], None]] = []
         self._in_transaction = False
         self._closed = False
         self._conn_lock = threading.RLock()
@@ -177,6 +178,14 @@ class PostgresMemoryBackend:
                 finally:
                     self._conn = None
 
+    def after_commit(self, action: Callable[[], None]) -> None:
+        """Run projection work outside the lock and only after an outer transaction commits."""
+        with self._conn_lock:
+            if self._in_transaction:
+                self._after_commit.append(action)
+                return
+        action()
+
     @contextmanager
     def transaction(self) -> Generator[None, None, None]:
         """Hold one connection and lock for the complete atomic transaction."""
@@ -190,6 +199,9 @@ class PostgresMemoryBackend:
                     yield
                 finally:
                     self._in_transaction = False
+                    actions, self._after_commit = self._after_commit, []
+        for action in actions:
+            action()
 
     @contextmanager
     def _cursor(self) -> Generator[Any, None, None]:
@@ -1636,6 +1648,14 @@ class PostgresMemoryBackend:
             )
             row = cur.fetchone()
         return self._row_to_atom(row) if row else None
+
+    def embedding_store_id(self, proposed: str) -> str:
+        key = self._meta_key("embedding.store_id")
+        with self._cursor() as cur:
+            cur.execute("INSERT INTO meta(key,value) VALUES (%s,%s) ON CONFLICT DO NOTHING", (key, proposed))
+            cur.execute("SELECT value FROM meta WHERE key=%s", (key,))
+            info = cur.connection.info
+            return json.dumps([self._ns, info.host, info.port, info.dbname, str(cur.fetchone()["value"])])
 
     def list_atoms(
         self,
