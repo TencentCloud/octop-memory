@@ -15,6 +15,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 - Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
 
+### Fixed
+
+- Terminal hooks now decode the declared JSON/SSE format and correlate JSON-RPC replies, including notifications, primers and multiline events. Comments, malformed bodies, missing/other request IDs and RPC/tool failures cannot advance either upload path's saved progress.
+
 ## [1.0.8] - 2026-12-02
 
 ### Added
