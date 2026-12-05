@@ -82,12 +82,14 @@ class ChromaVectorIndex:
     def ensure_collection(self, vector_size: int) -> None:
         """Initialize or fetch the collection (idempotent).
 
-        ChromaDB's get_or_create_collection is itself idempotent; repeated
-        calls neither error out nor clear existing data.
+        Repeated calls with the same size neither error out nor clear existing data.
+
+        Raises:
+            ValueError: the collection already stores vectors of another size.
         """
         # embedding_function=None tells ChromaDB that we manage vectors ourselves and
         # don't want its built-in embedding
-        self._collection = self._client.get_or_create_collection(
+        collection = self._client.get_or_create_collection(
             name=self._collection_name,
             metadata={
                 "hnsw:space": "cosine",  # cosine similarity, suitable for text embeddings
@@ -95,6 +97,17 @@ class ChromaVectorIndex:
             },
             embedding_function=None,
         )
+        # ChromaDB fixes the dimension on the first insert. Without this check a new
+        # embedding size would make every later upsert and query fail. Read a stored
+        # vector, not the metadata: chromadb 0.4 overwrites metadata on this call.
+        sample = collection.get(limit=1, include=["embeddings"])["embeddings"]
+        stored_size = len(sample[0]) if sample is not None and len(sample) else None
+        if stored_size is not None and stored_size != vector_size:
+            raise ValueError(
+                f"Chroma collection {self._collection_name!r} holds {stored_size}-dimension vectors, "
+                f"not {vector_size}. Use a new collection name when the embedding model changes."
+            )
+        self._collection = collection
 
     def upsert(
         self,
@@ -109,11 +122,11 @@ class ChromaVectorIndex:
         # ChromaDB metadata only supports str/int/float/bool; filter out unsupported types
         safe_meta = {k: v for k, v in payload.items() if isinstance(v, str | int | float | bool)}
 
-        self._collection.upsert(
-            ids=[atom_id],
-            embeddings=[embedding],
-            metadatas=[safe_meta],
-        )
+        # ChromaDB rejects an empty metadata dict, so leave it out when nothing is left.
+        record: dict[str, Any] = {"ids": [atom_id], "embeddings": [embedding]}
+        if safe_meta:
+            record["metadatas"] = [safe_meta]
+        self._collection.upsert(**record)
 
     def search(
         self,
@@ -122,9 +135,16 @@ class ChromaVectorIndex:
         limit: int = 10,
         where: dict[str, object] | None = None,
     ) -> list[str]:
-        """Semantic similarity search; returns a list of atom_ids (descending by similarity)."""
+        """Semantic similarity search; returns a list of atom_ids (descending by similarity).
+
+        ``where`` takes ChromaDB filter syntax. Several top-level keys must all
+        match, as in the Qdrant adapter. Errors propagate; recall degrades at
+        its own boundary.
+        """
         if self._collection is None:
             raise RuntimeError("Call ensure_collection() first to initialize the collection")
+        if limit <= 0:
+            return []
 
         kwargs: dict[str, Any] = {
             "query_embeddings": [embedding],
@@ -132,17 +152,10 @@ class ChromaVectorIndex:
             "include": [],  # only ids are needed, not documents/embeddings/distances
         }
         if where:
-            kwargs["where"] = where
+            kwargs["where"] = _chroma_where(where)
 
-        try:
-            result = self._collection.query(**kwargs)
-        except VECTOR_ERRORS:
-            # ChromaDB raises when the collection is empty; degrade to an empty list.
-            logger.warning("chroma query failed for %s", self._collection_name, exc_info=True)
-            return []
-
-        ids = result.get("ids", [[]])[0]
-        return list(ids)
+        result = self._collection.query(**kwargs)
+        return list(result["ids"][0])
 
     def delete(self, atom_id: str) -> None:
         """Delete a single vector record."""
@@ -163,6 +176,19 @@ class ChromaVectorIndex:
 
     def __repr__(self) -> str:
         return f"ChromaVectorIndex(collection={self._collection_name!r})"
+
+
+def _chroma_where(where: dict[str, object]) -> dict[str, object]:
+    """Join several top-level filters with ``$and``.
+
+    ChromaDB accepts one top-level key per filter and rejects
+    ``{"entity_id": "a", "importance": "high"}``. Each key/value pair is a
+    valid filter on its own, including operators such as ``{"$or": [...]}``.
+    ``$and`` needs at least two of them, so single-key filters pass through.
+    """
+    if len(where) < 2:
+        return where
+    return {"$and": [{key: value} for key, value in where.items()]}
 
 
 __all__ = ["ChromaVectorIndex"]

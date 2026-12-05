@@ -14,6 +14,17 @@ Community PRs and adopted issue reports are credited inline per release and coll
 ### Added
 
 - Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
+- Added an opt-in test suite, `tests/test_vector_chroma_real.py`, that runs the Chroma adapter and atom-only recall against a real local ChromaDB. Set `TEST_CHROMA_REAL=1` to run it. It uses a temporary directory and a stub embedding, so it downloads no model and needs no network (#88, @seung-waedet).
+
+### Fixed
+
+- `ChromaVectorIndex.search()` now requires every key of a multi-key `where` to match, like the Qdrant adapter. Before, ChromaDB rejected the filter and the adapter returned an empty list. A `limit` below 1 now returns an empty list (#88, @seung-waedet).
+- `ChromaVectorIndex.upsert()` accepts a payload with no usable metadata. `ensure_collection()` now raises when the collection already holds vectors of another size, instead of letting every later write and query fail (#88, @seung-waedet).
+- Vector recall skips deprecated atoms. Only `replace_atom()` removes a retired atom's vector, so deprecated, deleted and superseded atoms could be injected into prompts (#88, @seung-waedet).
+
+### Changed
+
+- `ChromaVectorIndex.search()` no longer swallows query errors, so direct callers now get the exception. Recall still falls back on `VECTOR_ERRORS` (#88, @seung-waedet).
 
 ## [1.0.8] - 2026-12-02
 

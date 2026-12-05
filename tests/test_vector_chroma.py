@@ -217,6 +217,47 @@ def test_gather_candidates_vector_source_deduplicates_with_fts(tmp_path: Path) -
     assert len(source_ids) == len(set(source_ids))
 
 
+def test_gather_candidates_vector_source_skips_deprecated_atoms(tmp_path: Path) -> None:
+    """The index can still return a deprecated atom; recall must not inject it."""
+    idx = FakeVectorIndex()
+    ep = FakeEmbeddingProvider()
+    idx.ensure_collection(ep.vector_size)
+
+    mem = Memory(
+        "test-ns", backend_config={"db_path": str(tmp_path / "memory.sqlite")}, vector_index=idx, embedding_provider=ep
+    )
+    mem.store("项目 E 已经取消", topic="项目E")
+    mem.store("项目 F 按计划推进", topic="项目F")
+    retired = next(atom for atom in mem.list_atoms() if atom.assertion == "项目 E 已经取消")
+    assert mem.deprecate_atom(retired.id)
+    idx.upsert(retired.id, ep.embed(retired.assertion), {})  # holds whether or not deprecation kept it
+
+    parsed = ParsedQuery(text="项目进展", raw_tokens=("项目", "进展"))
+    candidates = gather_candidates(mem, parsed, sources=("vector",), per_source_limit=5)
+
+    assert [c.text for c in candidates] == ["项目 F 按计划推进"]
+
+
+def test_gather_candidates_keeps_other_sources_when_vector_search_raises(tmp_path: Path) -> None:
+    """Adapters let search errors propagate; recall drops only the vector source."""
+    broken_idx = MagicMock(spec=VectorIndex)
+    broken_idx.search.side_effect = ValueError("bad filter")
+
+    mem = Memory(
+        "test-ns",
+        backend_config={"db_path": str(tmp_path / "memory.sqlite")},
+        vector_index=broken_idx,
+        embedding_provider=FakeEmbeddingProvider(),
+    )
+    mem.store("项目 G 完成了验收", topic="项目G")
+
+    parsed = ParsedQuery(text="项目G", raw_tokens=("项目G",))
+    candidates = gather_candidates(mem, parsed, sources=("atom", "vector"), per_source_limit=5)
+
+    broken_idx.search.assert_called_once()
+    assert [c.text for c in candidates] == ["项目 G 完成了验收"]
+
+
 def test_gather_candidates_no_vector_index_vector_source_returns_empty(tmp_path: Path) -> None:
     """Without a vector_index, the vector source should silently return empty, no error."""
     mem = Memory("test-ns", backend_config={"db_path": str(tmp_path / "memory.sqlite")})  # No vector_index.

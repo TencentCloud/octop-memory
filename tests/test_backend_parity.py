@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -2265,15 +2266,30 @@ class TestEntityIdentityAndRecall:
         assert memory.find_entity_by_alias("信使") is None
 
 
-@pytest.fixture
-def deterministic_recall(monkeypatch: pytest.MonkeyPatch) -> None:
-    # These are storage/lexical assertions. Exercise the real database reads
-    # even if a scheduled worker or database takes longer than an interactive turn.
-    from octop_memory.pipeline.recall import multi_source
-    from octop_memory.pipeline.recall.timeout import Stopwatch
+@pytest.mark.usefixtures("deterministic_recall")
+class TestVectorRecallSkipsDeprecated:
+    def test_deprecated_atoms_returned_by_the_index_are_not_recalled(self, backend: Any) -> None:
+        from octop_memory.pipeline.recall.multi_source import gather_candidates
+        from octop_memory.pipeline.recall.parser import ParsedQuery
+        from octop_memory.storage.vector import EmbeddingProvider, VectorIndex
 
-    monkeypatch.setattr(Stopwatch, "elapsed_ms", property(lambda _: 0))
-    monkeypatch.setattr(multi_source, "with_deadline", lambda search, **_: search())
+        index = MagicMock(spec=VectorIndex)
+        embedder = MagicMock(spec=EmbeddingProvider)
+        embedder.embed.return_value = [1.0, 0.0]
+        memory = Memory(namespace=backend._ns, backend=backend, vector_index=index, embedding_provider=embedder)
+        live = memory.store("Atlas launch is on Friday.", topic="Atlas")
+        retired = memory.store("Atlas launch moved to Monday.", topic="Atlas")
+        removed = memory.store("Atlas launch moved to Sunday.", topic="Atlas")
+        assert live.atom_id and retired.atom_id and removed.atom_id
+
+        assert memory.deprecate_atom(retired.atom_id)
+        assert memory.delete(removed.id)
+
+        # Deprecation and delete() leave the vectors, so the index still returns them.
+        index.search.return_value = [retired.atom_id, removed.atom_id, live.atom_id]
+        parsed = ParsedQuery(text="launch day", raw_tokens=("launch", "day"))
+        candidates = gather_candidates(memory, parsed, sources=("vector",), per_source_limit=5)
+        assert [c.source_id for c in candidates] == [live.atom_id]
 
 
 @pytest.mark.usefixtures("deterministic_recall")

@@ -98,8 +98,19 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   paraphrase. Independent durable-value checks and workload-specific negative-query evaluation remain follow-up work.
 - Hermes captures raw without automatic extraction; its prefetch stays empty until canonical atoms exist through save or promotion.
 - Machine load affects recall wall-clock budgets. Distinguish scheduling jitter from actual retrieval regressions when investigating timeouts.
-- Chroma/Qdrant adapters currently have fake/mock coverage, not real vector-backend acceptance.
-  Installing an extra does not initialize/inject an index or enable vector recall.
+- The Chroma adapter has an opt-in suite against a real local ChromaDB (`TEST_CHROMA_REAL=1`, see [TEST_MATRIX](TEST_MATRIX.md));
+  CI does not run it. The Qdrant adapter has no tests, and its `search()` still returns `[]` on client errors
+  where Chroma raises; recall degrades the same way for both. Installing an extra does not initialize/inject
+  an index or enable vector recall.
+- The vector source has no similarity cutoff. It returns the nearest atoms up to the per-source limit, even
+  unrelated ones, so a small namespace can inject every atom.
+- Only `replace_atom()` removes a retired atom's vector. Deprecation, `delete()`, promotion supersede, consolidation
+  and `merge_entity()` leave it, and GC later deletes the row but not the vector. Recall skips these ids, but they
+  still use per-source slots, so enough retired near-duplicates can push a live atom out. A safe fix needs a
+  post-commit hook: these paths often run inside a caller's transaction, and a vector removed before a rollback
+  would leave a live atom without one.
+- On chromadb 1.5.9 the first vector query in a process took about 47 ms against the 50 ms per-source budget.
+  A cold first recall can drop vector hits without an error.
 - Synthetic recall evaluation is not a production quality gate; see its labels, time sensitivity, and sample limitations in
   [TEST_MATRIX](TEST_MATRIX.md#validation-boundaries).
 - Driver, I/O, and payload errors degrade according to each entry point's exception tuples; other exceptions propagate.
