@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- Manual-document model comparisons keep the original fact active until a reviewer approves its replacement. Rejecting a suggestion preserves the fact; approval checks the exact target and atomically updates recall exclusions. Existing retired facts are not automatically restored (#110).
+
 ### Added
 
 - Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).

@@ -184,7 +184,58 @@ class PromotionWorker:
                 record = json.loads(self._memory.get_meta(MANUAL_DOCUMENTS_META_KEY) or "{}")
                 if record.get("revision") != candidate.payload["manual_revision"]:
                     raise ValueError("The manual document changed; review the current version before approving")
-                return self._approve_one(candidate, selected_id=entity_id)
+                if "previous_assertion" not in candidate.payload:
+                    # Candidates from older releases already retired the original.
+                    return self._approve_one(candidate, selected_id=entity_id)
+                current = self._memory.get_candidate(candidate.id)
+                target = self._memory.get_atom(candidate.payload.get("demoted_atom_id", ""))
+                if (
+                    current is None
+                    or current.status not in {"conflict", "needs_review"}
+                    or current.assertion != candidate.assertion
+                    or current.payload != candidate.payload
+                    or target is None
+                    or target.deprecated_at is not None
+                    or target.entity_id != candidate.target_entity_id
+                    or target.assertion != candidate.payload["previous_assertion"]
+                ):
+                    raise ValueError("The referenced memory has since changed; review it again")
+                if entity_id is not None and entity_id != target.entity_id:
+                    raise ValueError("The replacement must retain the reviewed memory's entity")
+                duplicate = check_duplicate(candidate, entity_id=target.entity_id, atom_lookup=self._memory)
+                if (
+                    duplicate is not None
+                    and duplicate.matched_atom_id is not None
+                    and duplicate.matched_atom_id != target.id
+                ):
+                    decision = self._apply_merge(candidate, duplicate, actor="user")
+                    if not self._memory.supersede_atom(
+                        target.id, new_atom_id=duplicate.matched_atom_id, deprecated_at=self._clock.now(UTC)
+                    ):
+                        raise ValueError("The referenced memory has since changed; review it again")
+                    self._memory.bump_entity_atom_count(target.entity_id, delta=-1)
+                    self._memory.mark_entity_page_dirty(target.entity_id)
+                else:
+                    decision = self.replace_from_evidence(candidate, target, actor="user")
+                # Suppress the superseded evidence only after the reviewer accepts it.
+                from octop_memory.domain.retention import MANUAL_DOCUMENTS_RECALL_KEY
+
+                raw_ids = set(record.get("demoted_raw_ids", [])) | set(target.raw_event_ids) | {target.quote_event_id}
+                record["demoted_raw_ids"] = sorted(raw_ids)
+                record["demoted_entity_ids"] = sorted(set(record.get("demoted_entity_ids", [])) | {target.entity_id})
+                self._memory.set_meta(MANUAL_DOCUMENTS_META_KEY, json.dumps(record, ensure_ascii=False, sort_keys=True))
+                self._memory.set_meta(
+                    MANUAL_DOCUMENTS_RECALL_KEY,
+                    json.dumps(
+                        {
+                            key: record[key]
+                            for key in ("revision", "duplicates", "demoted_raw_ids", "demoted_entity_ids")
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                )
+                return decision
         return self._approve_one(candidate, selected_id=entity_id)
 
     # ------------------------------------------------------------------

@@ -99,8 +99,9 @@ def reconcile_manual_documents(
     """Audit authoritative documents without rewriting them or importing full files as atoms.
 
     Exact duplicates remain stored and are suppressed only for a matching prompt
-    snapshot. Proven conflicts atomically retire the old atom and create a human
-    review candidate for the document's replacement fact, preserving old evidence.
+    snapshot. Model-reported conflicts create a human review candidate while
+    keeping the old atom active. Approval replaces that exact fact atomically;
+    rejecting the suggestion leaves the old fact and its evidence untouched.
     At most ``max_atoms`` unseen atoms are compared per call, capped at 100.
     A model failure defers that batch; after three failures the atoms are marked
     uncertain and skipped, never retired. Model output must cite exact document evidence.
@@ -272,11 +273,11 @@ def reconcile_manual_documents(
                         "manual_revision": revision,
                         "manual_quote": quote,
                         "demoted_atom_id": atom.id,
+                        "previous_assertion": atom.assertion,
                         "previous_raw_event_ids": atom.raw_event_ids,
                     },
                 )
                 memory.add_candidate(candidate)
-                memory.deprecate_atom(atom.id, actor="rule", note=candidate.promotion_reason)
                 memory.append_journal(
                     JournalEntry(
                         id=str(uuid.uuid4()),
@@ -291,9 +292,6 @@ def reconcile_manual_documents(
                         note=candidate.promotion_reason,
                     )
                 )
-                blocked_raw.update(atom.raw_event_ids)
-                blocked_raw.add(atom.quote_event_id)
-                blocked_entities.add(atom.entity_id)
                 candidate_ids.append(cand_id)
         candidate_ids = [
             candidate_id

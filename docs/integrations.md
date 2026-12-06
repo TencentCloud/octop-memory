@@ -48,6 +48,8 @@ Manual USER.md/MEMORY.md governance is optional wiring: pass `manual_documents_p
 register an immediately returning enqueue callback with `set_manual_review_scheduler()`, and let a worker call synchronous
 `review_new_memory(max_atoms=20)`. Never wait for review inside the scheduler callback.
 Explicit reconciliation uses `reconcile_manual_documents()`; `manual_context` is the actual chat snapshot, a distinct input.
+Model-reported conflicts do not retire facts before review. Approval atomically replaces the exact reviewed fact; rejection keeps it active. Previously retired facts are not automatically restored by this change.
+
 The public background-review entry point is available from 1.0.3; see
 [manual document governance](agent/PROJECT_MAP.md#manual-document-governance) for statuses/version checks.
 
