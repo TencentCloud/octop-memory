@@ -61,7 +61,9 @@ def _store_parent_with_messages(memory: Memory, thread_id: str, *, tool_calls: b
     memory.put(config, cp, {"source": "loop", "step": 1}, {})
 
 
-def _insert_raw_checkpoint(memory: Memory, thread_id: str, checkpoint_id: str, checkpoint_ns: str = "") -> None:
+def _insert_raw_checkpoint(
+    memory: Memory, thread_id: str, checkpoint_id: str, checkpoint_ns: str = "", *, with_write: bool = True
+) -> None:
     """Insert a bare checkpoints/writes row directly, bypassing serialization.
 
     Used to control``checkpoint_id`` precisely for age-based (``keep_days``)
@@ -81,11 +83,12 @@ def _insert_raw_checkpoint(memory: Memory, thread_id: str, checkpoint_id: str, c
         "VALUES (?, ?, ?, NULL, ?, ?, '{}')",
         (thread_id, checkpoint_ns, checkpoint_id, kind, payload),
     )
-    conn.execute(
-        "INSERT INTO writes (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value) "
-        "VALUES (?, ?, ?, 'task-1', 0, 'chan', 'json', X'00')",
-        (thread_id, checkpoint_ns, checkpoint_id),
-    )
+    if with_write:
+        conn.execute(
+            "INSERT INTO writes (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value) "
+            "VALUES (?, ?, ?, 'task-1', 0, 'chan', 'json', X'00')",
+            (thread_id, checkpoint_ns, checkpoint_id),
+        )
     conn.commit()
 
 
@@ -355,7 +358,11 @@ class TestDropSubgraphStreams:
         # Older than the real parent put() id so the subgraph-ahead guard
         # does not treat this as an in-flight tool stream.
         _insert_raw_checkpoint(
-            memory, "done-1", "00000000-0000-6000-8000-000000000001", "tools:00000000-0000-4000-8000-000000000003"
+            memory,
+            "done-1",
+            "00000000-0000-6000-8000-000000000001",
+            "tools:00000000-0000-4000-8000-000000000003",
+            with_write=False,
         )
 
         stats = prune_checkpoints(memory, keep_last=1, thread_id="done-1", drop_subgraph_streams=True)
@@ -363,6 +370,52 @@ class TestDropSubgraphStreams:
         assert _checkpoint_ids(memory, "done-1", "tools:00000000-0000-4000-8000-000000000003") == []
         assert stats.streams_dropped == 1
         assert memory.get_thread_state("done-1") is not None
+
+    def test_nested_task_namespace_drops_only_when_every_segment_is_a_task(self, memory: Memory) -> None:
+        nested = "outer:00000000-0000-4000-8000-00000000000a|inner:00000000-0000-4000-8000-00000000000b"
+        _store_parent_with_messages(memory, "nested-ok", tool_calls=False)
+        _insert_raw_checkpoint(
+            memory,
+            "nested-ok",
+            "00000000-0000-6000-8000-000000000001",
+            nested,
+            with_write=False,
+        )
+        stats = prune_checkpoints(memory, keep_last=1, thread_id="nested-ok", drop_subgraph_streams=True)
+        assert stats.streams_dropped == 1
+        assert _checkpoint_ids(memory, "nested-ok", nested) == []
+        assert len(_checkpoint_ids(memory, "nested-ok", "")) == 1
+
+        mixed = "outer:00000000-0000-4000-8000-00000000000c|notes"
+        _store_parent_with_messages(memory, "nested-mixed", tool_calls=False)
+        _insert_raw_checkpoint(
+            memory,
+            "nested-mixed",
+            "00000000-0000-6000-8000-000000000001",
+            mixed,
+            with_write=False,
+        )
+        roots = _checkpoint_ids(memory, "nested-mixed", "")
+        stats = prune_checkpoints(memory, keep_last=1, thread_id="nested-mixed", drop_subgraph_streams=True)
+        assert stats.streams_dropped == 0
+        assert stats.skip_reasons["protected_subgraph"] == 1
+        assert _checkpoint_ids(memory, "nested-mixed", mixed)
+        assert _checkpoint_ids(memory, "nested-mixed", "") == roots
+
+    def test_skips_when_subgraph_head_write_is_not_stable(self, memory: Memory) -> None:
+        _store_parent_with_messages(memory, "live-write", tool_calls=False)
+        _insert_raw_checkpoint(
+            memory,
+            "live-write",
+            "00000000-0000-6000-8000-000000000001",
+            "tools:00000000-0000-4000-8000-000000000009",
+        )
+
+        stats = prune_checkpoints(memory, keep_last=1, thread_id="live-write", drop_subgraph_streams=True)
+
+        assert stats.streams_dropped == 0
+        assert stats.skip_reasons["subgraph_unstable"] == 1
+        assert _checkpoint_ids(memory, "live-write", "tools:00000000-0000-4000-8000-000000000009")
 
     def test_skips_drop_when_subgraph_is_newer_than_parent(self, memory: Memory) -> None:
         _store_parent_with_messages(memory, "live-1", tool_calls=False)
@@ -613,3 +666,143 @@ class TestRetentionDependencies:
         assert _parent_messages(memory, "thr-vac") == expected
         assert vac.auto_vacuum_enabled is True
         assert vac.pages_reclaimed > 0
+
+
+def test_other_delta_channel_keeps_its_ancestors(memory: Memory) -> None:
+    """A channel without a supplied reducer is not dropped or truncated."""
+    from typing import Annotated, TypedDict
+
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.graph import END, START, StateGraph
+
+    delta = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+    reducer = pytest.importorskip("langgraph.graph.message")._messages_delta_reducer
+    messages = delta(reducer, list, snapshot_frequency=1)
+    audit = delta(lambda seed, writes: [*seed, *writes], list, snapshot_frequency=100)
+    schema = TypedDict(  # noqa: UP013
+        "State",
+        {"messages": Annotated[list, messages], "audit": Annotated[list, audit]},
+    )
+
+    def reply(state):
+        text = state["messages"][-1].content
+        return {"messages": [AIMessage(content=f"done {text}", id=f"a-{text}")], "audit": [text]}
+
+    app = (
+        StateGraph(schema)
+        .add_node("reply", reply)
+        .add_edge(START, "reply")
+        .add_edge("reply", END)
+        .compile(checkpointer=memory)
+    )
+    config = {"configurable": {"thread_id": "extra"}}
+    for index in range(4):
+        app.invoke({"messages": [HumanMessage(content=f"turn {index}", id=f"u{index}")]}, config)
+    before = app.get_state(config).values
+    before_count = len(list(memory.list(config)))
+    stats = prune_checkpoints(memory, keep_last=1, thread_id="extra", messages_channel=messages)
+    after = app.get_state(config).values
+    remaining = list(memory.list(config))
+    assert after == before
+    assert len(after["audit"]) == 4
+    assert len(remaining) > 1
+    assert stats.checkpoints_deleted == before_count - len(remaining)
+
+
+def test_read_checkpoint_messages_unwraps_snapshot_and_rejects_bad_values(memory: Memory) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.base import empty_checkpoint
+    from langgraph.checkpoint.serde.types import _DeltaSnapshot
+
+    from octop_memory.application.checkpoint_maintenance import read_checkpoint_messages
+    from octop_memory.storage.backends.checkpoint_retention import CheckpointMessageError
+
+    snapshot = empty_checkpoint()
+    snapshot["channel_values"] = {
+        "messages": _DeltaSnapshot([HumanMessage(content="hi", id="u1"), AIMessage(content="ok", id="a1")])
+    }
+    snapshot["channel_versions"] = {"messages": 1}
+    memory.put({"configurable": {"thread_id": "thr", "checkpoint_ns": ""}}, snapshot, {}, {"messages": 1})
+    broken = empty_checkpoint()
+    broken["channel_values"] = {"messages": {"not": "a list"}}
+    broken["channel_versions"] = {"messages": 2}
+    memory.put({"configurable": {"thread_id": "bad", "checkpoint_ns": ""}}, broken, {}, {"messages": 2})
+    saver = memory._checkpointer
+    assert [message.id for message in read_checkpoint_messages(saver, "thr")] == ["u1", "a1"]
+    assert read_checkpoint_messages(saver, "missing") == []
+    with pytest.raises(CheckpointMessageError):
+        read_checkpoint_messages(saver, "bad")
+    with pytest.raises(CheckpointMessageError):
+        read_checkpoint_messages(saver, "")
+
+
+def test_active_sqlite_reader_keeps_ancestors(memory: Memory) -> None:
+    for step in range(3):
+        _store_checkpoint(memory, "busy", step)
+    before = _checkpoint_ids(memory, "busy", "")
+    assert len(before) >= 2
+    with memory.checkpoint_activity("busy"):
+        stats = prune_checkpoints(memory, keep_last=1, thread_id="busy")
+    assert stats.checkpoints_deleted == 0
+    assert stats.skip_reasons["busy"] == 1
+    assert _checkpoint_ids(memory, "busy", "") == before
+
+
+def test_missing_delta_parent_is_not_an_empty_transcript(memory: Memory) -> None:
+    from typing import Annotated, TypedDict
+
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.graph import END, START, StateGraph
+
+    from octop_memory.application.checkpoint_maintenance import read_checkpoint_messages
+    from octop_memory.storage.backends.checkpoint_retention import CheckpointMessageError
+
+    delta = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+    reducer = pytest.importorskip("langgraph.graph.message")._messages_delta_reducer
+    snapshot_type = pytest.importorskip("langgraph.checkpoint.serde.types")._DeltaSnapshot
+    channel = delta(reducer, list, snapshot_frequency=200)
+    schema = TypedDict("State", {"messages": Annotated[list, channel]})  # noqa: UP013
+    app = (
+        StateGraph(schema)
+        .add_node("reply", lambda state: {"messages": [AIMessage(content="done")]})
+        .add_edge(START, "reply")
+        .add_edge("reply", END)
+        .compile(checkpointer=memory)
+    )
+    config = {"configurable": {"thread_id": "broken"}}
+    for index in range(3):
+        app.invoke({"messages": [HumanMessage(content=f"turn {index}", id=f"u{index}")]}, config)
+    assert read_checkpoint_messages(memory._checkpointer, "missing", messages_channel=channel) == []
+    head = memory.get_tuple(config)
+    assert head is not None
+    assert "messages" not in head.checkpoint["channel_values"]
+    memory._checkpointer.conn.execute(
+        "DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id != ?",
+        ("broken", head.checkpoint["id"]),
+    )
+    memory._checkpointer.conn.commit()
+    with pytest.raises(CheckpointMessageError, match="parent is missing"):
+        read_checkpoint_messages(memory._checkpointer, "broken", messages_channel=channel)
+
+    full = delta(reducer, list, snapshot_frequency=1)
+    full_schema = TypedDict("Full", {"messages": Annotated[list, full]})  # noqa: UP013
+    full_app = (
+        StateGraph(full_schema)
+        .add_node("reply", lambda state: {"messages": [AIMessage(content="kept", id="a-full")]})
+        .add_edge(START, "reply")
+        .add_edge("reply", END)
+        .compile(checkpointer=memory)
+    )
+    full_config = {"configurable": {"thread_id": "full"}}
+    full_app.invoke({"messages": [HumanMessage(content="hello", id="u-full")]}, full_config)
+    full_head = memory.get_tuple(full_config)
+    assert isinstance(full_head.checkpoint["channel_values"]["messages"], snapshot_type)
+    memory._checkpointer.conn.execute(
+        "DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id != ?",
+        ("full", full_head.checkpoint["id"]),
+    )
+    memory._checkpointer.conn.commit()
+    assert [message.id for message in read_checkpoint_messages(memory._checkpointer, "full")] == [
+        "u-full",
+        "a-full",
+    ]

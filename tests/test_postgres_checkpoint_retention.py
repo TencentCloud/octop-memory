@@ -592,3 +592,39 @@ def test_pg_backup_restore_and_reclamation_follow_saver_search_path(postgres_dsn
                     owner._checkpointer_pool.close()
                 owner.backend.close()
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(name))
+
+
+def test_postgres_missing_parent_is_not_an_empty_transcript(store, postgres_dsn):
+    from typing import Annotated, TypedDict
+
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.graph import END, START, StateGraph
+
+    from octop_memory.application.checkpoint_maintenance import read_checkpoint_messages
+    from octop_memory.storage.backends.checkpoint_retention import CheckpointMessageError
+
+    memory, thread = store
+    delta = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+    reducer = pytest.importorskip("langgraph.graph.message")._messages_delta_reducer
+    channel = delta(reducer, list, snapshot_frequency=200)
+    schema = TypedDict("State", {"messages": Annotated[list, channel]})  # noqa: UP013
+    app = (
+        StateGraph(schema)
+        .add_node("reply", lambda _state: {"messages": [AIMessage(content="done")]})
+        .add_edge(START, "reply")
+        .add_edge("reply", END)
+        .compile(checkpointer=memory)
+    )
+    config = _config(thread)
+    for index in range(3):
+        app.invoke({"messages": [HumanMessage(content=f"turn {index}")]}, config, durability="sync")
+    head = memory.get_tuple(config)
+    assert "messages" not in head.checkpoint["channel_values"]
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(postgres_dsn, autocommit=True) as connection:
+        connection.execute(
+            "DELETE FROM checkpoints WHERE thread_id = %s AND checkpoint_id <> %s",
+            (thread, head.checkpoint["id"]),
+        )
+    with pytest.raises(CheckpointMessageError, match="parent is missing"):
+        read_checkpoint_messages(memory._checkpointer, thread, messages_channel=channel)

@@ -64,12 +64,26 @@ def activity_stores(request, tmp_path):
         memory.backend.close()
 
 
-def test_sqlite_guards_are_noops(tmp_path):
-    memory = Memory("guard", backend_config={"db_path": str(tmp_path / "memory.sqlite")})
+def test_sqlite_activity_excludes_maintenance_for_the_same_file(tmp_path):
+    path = tmp_path / "memory.sqlite"
+    memory = Memory("guard", backend_config={"db_path": str(path)})
+    other = Memory("other", backend_config={"db_path": str(path)})
     try:
-        with memory.checkpoint_activity("thread"), memory.checkpoint_maintenance("thread") as acquired:
-            assert acquired
+        with memory.checkpoint_activity("thread"):
+            with memory.checkpoint_maintenance("thread") as acquired:
+                assert acquired is False
+            with other.checkpoint_maintenance("thread") as acquired:
+                assert acquired is False
+            with other.checkpoint_maintenance("unrelated") as acquired:
+                assert acquired is True
+        with memory.checkpoint_maintenance("thread") as outer:
+            assert outer is True
+            with memory.checkpoint_maintenance("thread") as nested:
+                assert nested is True
+            with other.checkpoint_maintenance("thread") as blocked:
+                assert blocked is False
     finally:
+        other.backend.close()
         memory.backend.close()
 
 

@@ -93,8 +93,8 @@ def backup_checkpoint_tables(backend: PostgresMemoryBackend, output: BinaryIO, *
         output.write(b"COMMIT;\n")
 
 
-def _config(thread: str, cid: str | None = None) -> RunnableConfig:
-    cfg = {"thread_id": thread, "checkpoint_ns": ""}
+def _config(thread: str, cid: str | None = None, *, checkpoint_ns: str = "") -> RunnableConfig:
+    cfg = {"thread_id": thread, "checkpoint_ns": checkpoint_ns}
     if cid is not None:
         cfg["checkpoint_id"] = cid
     return {"configurable": cfg}
@@ -138,6 +138,32 @@ def _has_pending(cur: _Cursor, thread: str, latest: CheckpointTuple) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def _subgraph_head_unstable(cur: _Cursor, reader: PostgresSaver, thread: str, root_id: str) -> bool:
+    """True when a child head is newer than the root or still has unconsumed writes."""
+    cur.execute(
+        "SELECT checkpoint_ns, max(checkpoint_id) FROM checkpoints "
+        "WHERE thread_id = %s AND checkpoint_ns <> '' GROUP BY checkpoint_ns",
+        (thread,),
+    )
+    heads = cur.fetchall()
+    for namespace, checkpoint_id in heads:
+        if checkpoint_id > root_id:
+            return True
+        current = reader.get_tuple(_config(thread, checkpoint_id, checkpoint_ns=namespace))
+        if current is None or checkpoint_has_pending_work(current.checkpoint):
+            return True
+        if (
+            cur.execute(
+                "SELECT 1 FROM checkpoint_writes WHERE thread_id = %s AND checkpoint_ns = %s "
+                "AND checkpoint_id = %s LIMIT 1",
+                (thread, namespace, checkpoint_id),
+            ).fetchone()
+            is not None
+        ):
+            return True
+    return False
 
 
 def _plan(cur: _Cursor, thread: str, candidates: list[str], *, snapshot_messages: bool) -> CheckpointPrunePlan:
@@ -295,15 +321,18 @@ def _prune_thread(
     skip_pending: bool,
     dry_run: bool,
     messages_channel: DeltaChannel[list[Any]] | None,
-) -> tuple[int, int, int, int, bool] | None:
+) -> tuple[int, int, int, int, bool, str] | None:
     cur.execute("SELECT DISTINCT checkpoint_ns FROM checkpoints WHERE thread_id = %s", (thread,))
     namespaces = [ns for (ns,) in cur]
     if not namespaces:
         return None
     subgraphs = [ns for ns in namespaces if ns]
-    skipped = (len(namespaces), 0, 0, 0, True)
+
+    def skipped(reason: str) -> tuple[int, int, int, int, bool, str]:
+        return (len(namespaces), 0, 0, 0, True, reason)
+
     if subgraphs and (not drop_subgraph_streams or not all(is_task_namespace(ns) for ns in subgraphs)):
-        return skipped
+        return skipped("protected_subgraph")
     cur.execute(
         "SELECT checkpoint_id FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = '' ORDER BY checkpoint_id DESC",
         (thread,),
@@ -314,22 +343,17 @@ def _prune_thread(
         latest = reader.get_tuple(_config(thread)) if (skip_pending and candidates) or subgraphs else None
         pending = latest is not None and _has_pending(cur, thread, latest)
         if skip_pending and candidates and pending:
-            return skipped
+            return skipped("pending")
         if subgraphs:
             if latest is None or pending:
-                return skipped
+                return skipped("pending" if pending else "incomplete")
+            if _subgraph_head_unstable(cur, reader, thread, latest.checkpoint["id"]):
+                return skipped("subgraph_unstable")
             messages = unwrap_messages_snapshot(latest.checkpoint["channel_values"].get("messages"))
             if not isinstance(messages, list) and messages_channel is not None:
                 messages = _replay_messages(reader, thread, latest.checkpoint["id"], messages_channel).value
-            if (
-                not messages_end_with_final_reply(messages)
-                or cur.execute(
-                    "SELECT 1 FROM checkpoints WHERE thread_id = %s AND checkpoint_ns <> '' "
-                    "AND checkpoint_id > %s LIMIT 1",
-                    (thread, latest.checkpoint["id"]),
-                ).fetchone()
-            ):
-                return skipped
+            if not messages_end_with_final_reply(messages):
+                return skipped("incomplete")
         plan = _plan(cur, thread, candidates, snapshot_messages=messages_channel is not None)
         snapshots = []
         if messages_channel is not None and plan.message_snapshot_ids:
@@ -340,10 +364,10 @@ def _prune_thread(
                 # independently restorable ancestors of this thread.
                 plan = _plan(cur, thread, candidates, snapshot_messages=False)
         if subgraphs and len(roots) - len(plan.victims) != 1:
-            return skipped
+            return skipped("retained_history")
     except REPORTABLE_ERRORS:
         _LOG.warning("prune_checkpoints: cannot verify ancestry for thread=%s", thread, exc_info=True)
-        return skipped
+        return skipped("ancestry_error")
 
     checkpoints = len(plan.victims)
     if dry_run:
@@ -373,12 +397,12 @@ def _prune_thread(
             cur.execute("DELETE FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = %s", (thread, ns))
             checkpoints += cur.rowcount
             cur.execute("DELETE FROM checkpoint_blobs WHERE thread_id = %s AND checkpoint_ns = %s", (thread, ns))
-    return len(namespaces), len(subgraphs), checkpoints, writes, False
+    return len(namespaces), len(subgraphs), checkpoints, writes, False, ""
 
 
 def prune_postgres(
     backend: PostgresMemoryBackend, *, thread_id: str, dry_run: bool, **options: Any
-) -> tuple[int, int, int, int, bool] | None:
+) -> tuple[int, int, int, int, bool, str] | None:
     with _connection(backend, thread_id=thread_id) as conn, conn.cursor(row_factory=tuple_row) as cur:
         tables = cur.execute(
             "SELECT to_regclass('checkpoints'), to_regclass('checkpoint_writes'), to_regclass('checkpoint_blobs')"
@@ -408,4 +432,4 @@ def prune_postgres(
                 return _prune_thread(cur, reader, thread_id, dry_run=dry_run, **options)
         except LockNotAvailable:
             _LOG.debug("prune_checkpoints: concurrent PostgreSQL writer for thread=%s", thread_id)
-            return (0, 0, 0, 0, True)
+            return (0, 0, 0, 0, True, "lock_busy")

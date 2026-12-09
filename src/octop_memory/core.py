@@ -1765,16 +1765,33 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     def checkpoint_activity(self, thread_id: str) -> Iterator[None]:
         """Protect a complete graph read/execute/update operation from PG pruning.
 
-        Every host accessing a PostgreSQL checkpoint thread must hold this guard
-        from before its first read until its final write, including resume and
-        historical forks. It is cooperative and cannot protect older hosts that
-        bypass the guard. SQLite remains governed by its existing host pause gate.
-        Async hosts must enter/exit off the event loop and finish exiting on
-        cancellation. Neither the saver pool nor a Python lock is held across yield.
+        Every host accessing a checkpoint thread must hold this guard from
+        before its first read until its final write, including resume and
+        historical forks. PostgreSQL uses an advisory lock. SQLite uses an
+        in-process gate plus a sidecar file lock shared by every instance of
+        the same file and by other processes running this module. Older hosts
+        and raw saver calls do not take the lease; automatic pruning is not
+        safe while those writers run. Async hosts must enter/exit off the
+        event loop and finish exiting on cancellation. Neither the saver pool
+        nor the SQLite connection is held across yield.
         """
         backend = self._postgres_backend()
         if backend is None:
-            yield
+            from octop_memory.storage.backends.sqlite_checkpoint_coordination import (
+                acquire_shared,
+                release_lease,
+                sqlite_db_key,
+            )
+
+            db_key = sqlite_db_key(self)
+            if db_key is None:
+                yield
+                return
+            lease = acquire_shared(db_key, thread_id, id(self))
+            try:
+                yield
+            finally:
+                release_lease(lease)
             return
         self._ensure_checkpointer()
         from octop_memory.storage.backends.postgres_checkpoint_coordination import checkpoint_activity
@@ -1787,15 +1804,41 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         """Guard an async graph and its saver tasks, including cancellation.
 
         Child tasks inherit a scope token. Exit stops new I/O, drains accepted
-        saver workers, then releases the PG guard. A late child cannot fall back
-        to unguarded storage after its owner ends. SQLite drains I/O without an
-        extra database lock; its host pause gate remains necessary.
-        Keep async generator pulls and close in the same execution context.
+        saver workers, then releases the PostgreSQL or SQLite guard. A late
+        child cannot fall back to unguarded storage after its owner ends.
+        SQLite's guard is the same shared lease as :meth:`checkpoint_activity`;
+        it does not hold the database connection across the turn. Writers that
+        skip the lease are not covered. Keep async generator pulls and close
+        in the same execution context.
         """
         backend = self._postgres_backend()
         context = None
+        sqlite_lease = None
         if backend is None:
+            from octop_memory.storage.backends.sqlite_checkpoint_coordination import (
+                acquire_shared,
+                sqlite_db_key,
+            )
+
             scope = ActivityScope((id(self), thread_id))
+            db_key = sqlite_db_key(self)
+            if db_key is not None:
+                held: list[Any] = []
+
+                def _acquire() -> Any:
+                    lease = acquire_shared(db_key, thread_id, id(self))
+                    held.append(lease)
+                    return lease
+
+                try:
+                    sqlite_lease = await _run_checkpoint_io(_acquire)
+                except asyncio.CancelledError:
+                    if held:
+                        from octop_memory.storage.backends.sqlite_checkpoint_coordination import release_lease
+
+                        await _run_checkpoint_io(release_lease, held[0])
+                    raise
+                scope.session = sqlite_lease
         else:
             await _run_checkpoint_io(self._ensure_checkpointer)
             from octop_memory.storage.backends.postgres_checkpoint_coordination import checkpoint_activity
@@ -1816,6 +1859,14 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                         await _run_checkpoint_io(context.__exit__, None, None, None)
                     except asyncio.CancelledError:
                         cancelled = True
+                elif sqlite_lease is not None:
+                    from octop_memory.storage.backends.sqlite_checkpoint_coordination import release_lease
+
+                    try:
+                        await _run_checkpoint_io(release_lease, sqlite_lease)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                    scope.active = False
                 else:
                     scope.active = False
                 if cancelled:
@@ -1835,10 +1886,12 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         """Try to reserve a caller-verified thread for backup and retention.
 
         PostgreSQL yields False when another activity/maintenance guard exists.
-        When True, keep this scope open across preview, backup and pruning; the
-        caller may pass ``offline=True`` only if all hosts use activity guards.
-        Ownership is the host's responsibility. SQLite yields True and still
-        requires the host's existing pause coordination.
+        SQLite does the same when this process, another instance of the same
+        file, or another cooperating process holds the thread's activity lease.
+        When True, keep this scope open across preview, backup and pruning.
+        ``offline=True`` does not create the pause. Callers that cannot take
+        the lease must not run automatic maintenance. Non-cooperating writers
+        are not detected.
 
         Backup and pruning reuse the exclusive connection, so connection loss
         aborts maintenance instead of silently continuing without its lock.
@@ -1847,7 +1900,24 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         """
         backend = self._postgres_backend()
         if backend is None:
-            yield True
+            from octop_memory.storage.backends.sqlite_checkpoint_coordination import (
+                release_lease,
+                sqlite_db_key,
+                try_acquire_exclusive,
+            )
+
+            db_key = sqlite_db_key(self)
+            if db_key is None:
+                yield False
+                return
+            lease, _created = try_acquire_exclusive(db_key, thread_id, id(self))
+            if lease is None:
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                release_lease(lease)
             return
         self._ensure_checkpointer()
         from octop_memory.storage.backends.postgres_checkpoint_coordination import checkpoint_maintenance

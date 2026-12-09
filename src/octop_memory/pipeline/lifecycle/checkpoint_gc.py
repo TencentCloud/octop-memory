@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +53,7 @@ class CheckpointGcStats:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     dry_run: bool = False
+    skip_reasons: dict[str, int] = field(default_factory=dict)
 
 
 def prune_checkpoints(
@@ -85,13 +86,22 @@ def prune_checkpoints(
 
     Hosts can pass their graph's ``messages_channel`` to snapshot messages at
     a retained boundary whose only replay dependency is that channel. The
-    channel must use the same reducer as the stored thread.
+    channel must use the same reducer as the stored thread. Another
+    incremental channel or an unknown format keeps the ancestors it needs;
+    those fields are not dropped or truncated.
+
+    ``keep_last`` and ``keep_days`` stay independent library limits: a
+    checkpoint is kept when it matches either one. Hosts that want a single
+    completed recovery point pass ``keep_last=1`` and no ``keep_days``.
 
     PostgreSQL checkpoint tables are shared. Supply a thread_id whose
     ownership the caller has verified. Calls without a thread_id skip
-    PostgreSQL. To apply, pass offline=True after stopping execution,
-    resumption and forks of that thread across every host. Keep the thread
-    paused until pruning returns. An offline declaration does not pause it.
+    PostgreSQL. ``offline=True`` only records that the caller has paused
+    execution, resumption and forks on every host; it does not create that
+    pause. Live hosts must hold ``Memory.checkpoint_maintenance`` for the
+    same thread around preview, backup and pruning, and every writer must
+    hold ``checkpoint_activity`` for the whole read/execute/write. A process
+    that cannot take those guards must not run automatic maintenance.
     """
     if keep_last is None and keep_days is None:
         raise ValueError("prune_checkpoints requires keep_last and/or keep_days")
@@ -125,13 +135,14 @@ def prune_checkpoints(
 
             result = prune_postgres(backend, thread_id=thread_id, **options)
             if result is not None:
-                streams, dropped, checkpoints, writes, skipped = result
+                streams, dropped, checkpoints, writes, skipped, reason = result
                 stats.threads_scanned = 1
                 stats.streams_scanned = streams
                 stats.streams_dropped = dropped
                 stats.checkpoints_deleted = checkpoints
                 stats.writes_deleted = writes
-                stats.parent_prunes_skipped = int(skipped)
+                if skipped:
+                    _note_skip(stats, reason or "skipped")
     else:
         _prune_sqlite(memory, stats, thread_id=thread_id, force_drop=force_drop, **options)
 
@@ -164,6 +175,50 @@ def _prune_sqlite(
     dry_run: bool,
     messages_channel: DeltaChannel[list[Any]] | None,
 ) -> None:
+    conn = _get_checkpointer_conn(memory)
+    saver = memory._checkpointer
+
+    with saver.cursor(transaction=False):
+        threads = dict.fromkeys(tid for tid, _ in _thread_ns_pairs(conn, thread_id=thread_id))
+    stats.threads_scanned = len(threads)
+    for tid in threads:
+        # Take the thread lease before the saver lock. A graph that already
+        # holds the shared lease is skipped instead of waiting, including when
+        # it is still replaying ancestors of a checkpoint it has already read.
+        with memory.checkpoint_maintenance(tid) as acquired:
+            if not acquired:
+                _note_skip(stats, "busy")
+                continue
+            _prune_sqlite_thread(
+                stats,
+                saver,
+                conn,
+                tid,
+                keep_last=keep_last,
+                cutoff_id=cutoff_id,
+                drop_subgraph_streams=drop_subgraph_streams,
+                force_drop=force_drop,
+                skip_pending=skip_pending,
+                dry_run=dry_run,
+                messages_channel=messages_channel,
+            )
+
+
+def _prune_sqlite_thread(
+    stats: CheckpointGcStats,
+    saver: Any,
+    conn: sqlite3.Connection,
+    tid: str,
+    *,
+    keep_last: int | None,
+    cutoff_id: str | None,
+    drop_subgraph_streams: bool,
+    force_drop: bool,
+    skip_pending: bool,
+    dry_run: bool,
+    messages_channel: DeltaChannel[list[Any]] | None,
+) -> None:
+    """Plan and delete one thread while its maintenance lease is already held."""
     from octop_memory.storage.backends.sqlite_checkpoint import CompactSqliteSaver
     from octop_memory.storage.backends.sqlite_checkpoint_maintenance import (
         delete_checkpoint_candidates,
@@ -172,59 +227,48 @@ def _prune_sqlite(
         write_checkpoint_message_snapshots,
     )
 
-    conn = _get_checkpointer_conn(memory)
-    saver = memory._checkpointer
-
-    with saver.cursor(transaction=False):
-        threads = dict.fromkeys(tid for tid, _ in _thread_ns_pairs(conn, thread_id=thread_id))
-    stats.threads_scanned = len(threads)
-    for tid in threads:
-        # Use the saver lock and a write transaction for the complete plan
-        # and mutation. Another saver cannot extend a chain mid-prune.
-        with saver.cursor(transaction=not dry_run) as cur:
-            streams = _thread_ns_pairs(conn, thread_id=tid)
-            stats.streams_scanned += len(streams)
-            subgraphs = [ns for _, ns in streams if ns]
-            if subgraphs and (not drop_subgraph_streams or not all(is_task_namespace(ns) for ns in subgraphs)):
-                stats.parent_prunes_skipped += 1
-                continue
-            candidates = _victim_checkpoint_ids(conn, tid, "", keep_last=keep_last, cutoff_id=cutoff_id)
-            try:
-                if skip_pending and candidates:
-                    latest = _latest_root_checkpoint(conn, saver.serde, tid)
-                    if latest is not None and _has_pending_work(conn, tid, *latest):
-                        stats.parent_prunes_skipped += 1
-                        continue
-                can_snapshot = messages_channel is not None and isinstance(saver, CompactSqliteSaver)
-                plan = plan_checkpoint_pruning(cur, saver.serde, tid, candidates, snapshot_messages=can_snapshot)
-                if (
-                    subgraphs
-                    and not force_drop
-                    and not _safe_to_drop_subgraphs(
-                        conn, saver, tid, deleted_parents=len(plan.victims), messages_channel=messages_channel
-                    )
-                ):
-                    stats.parent_prunes_skipped += 1
-                    continue
-                snapshots = (
-                    prepare_checkpoint_message_snapshots(cur, saver, tid, plan.message_snapshot_ids, messages_channel)
-                    if plan.message_snapshot_ids and messages_channel is not None
-                    else []
+    with saver.cursor(transaction=not dry_run) as cur:
+        streams = _thread_ns_pairs(conn, thread_id=tid)
+        stats.streams_scanned += len(streams)
+        subgraphs = [ns for _, ns in streams if ns]
+        if subgraphs and (not drop_subgraph_streams or not all(is_task_namespace(ns) for ns in subgraphs)):
+            _note_skip(stats, "protected_subgraph")
+            return
+        candidates = _victim_checkpoint_ids(conn, tid, "", keep_last=keep_last, cutoff_id=cutoff_id)
+        try:
+            if skip_pending and candidates:
+                latest = _latest_root_checkpoint(conn, saver.serde, tid)
+                if latest is not None and _has_pending_work(conn, tid, *latest):
+                    _note_skip(stats, "pending")
+                    return
+            can_snapshot = messages_channel is not None and isinstance(saver, CompactSqliteSaver)
+            plan = plan_checkpoint_pruning(cur, saver.serde, tid, candidates, snapshot_messages=can_snapshot)
+            if subgraphs and not force_drop:
+                reason = _subgraph_drop_block(
+                    conn, saver, tid, deleted_parents=len(plan.victims), messages_channel=messages_channel
                 )
-            except REPORTABLE_ERRORS:
-                stats.parent_prunes_skipped += 1
-                _LOG.warning("prune_checkpoints: cannot verify ancestry for thread=%s", tid, exc_info=True)
-                continue
+                if reason is not None:
+                    _note_skip(stats, reason)
+                    return
+            snapshots = (
+                prepare_checkpoint_message_snapshots(cur, saver, tid, plan.message_snapshot_ids, messages_channel)
+                if plan.message_snapshot_ids and messages_channel is not None
+                else []
+            )
+        except REPORTABLE_ERRORS:
+            _note_skip(stats, "ancestry_error")
+            _LOG.warning("prune_checkpoints: cannot verify ancestry for thread=%s", tid, exc_info=True)
+            return
 
-            if snapshots and not dry_run:
-                write_checkpoint_message_snapshots(cur, tid, snapshots)
-            stats.writes_deleted += delete_checkpoint_candidates(cur, tid, plan.victims, plan.detach, dry_run=dry_run)
-            stats.checkpoints_deleted += len(plan.victims)
-            for ns in subgraphs:
-                checkpoints, writes = _delete_stream(conn, tid, ns, dry_run=dry_run)
-                stats.checkpoints_deleted += checkpoints
-                stats.writes_deleted += writes
-                stats.streams_dropped += int(bool(checkpoints or writes))
+        if snapshots and not dry_run:
+            write_checkpoint_message_snapshots(cur, tid, snapshots)
+        stats.writes_deleted += delete_checkpoint_candidates(cur, tid, plan.victims, plan.detach, dry_run=dry_run)
+        stats.checkpoints_deleted += len(plan.victims)
+        for ns in subgraphs:
+            checkpoints, writes = _delete_stream(conn, tid, ns, dry_run=dry_run)
+            stats.checkpoints_deleted += checkpoints
+            stats.writes_deleted += writes
+            stats.streams_dropped += int(bool(checkpoints or writes))
 
 
 # ---------------------------------------------------------------------------
@@ -263,17 +307,22 @@ def _delete_stream(
     return checkpoints, writes
 
 
-def _safe_to_drop_subgraphs(
+def _note_skip(stats: CheckpointGcStats, reason: str) -> None:
+    stats.parent_prunes_skipped += 1
+    stats.skip_reasons[reason] = stats.skip_reasons.get(reason, 0) + 1
+
+
+def _subgraph_drop_block(
     conn: sqlite3.Connection,
     saver: Any,
     thread_id: str,
     *,
     deleted_parents: int,
     messages_channel: DeltaChannel[list[Any]] | None,
-) -> bool:
-    """Require a single surviving final parent with no work to resume."""
-    if _subgraph_newer_than_parent(conn, thread_id):
-        return False
+) -> str | None:
+    """Return why task subgraphs must stay, or None when the root can stand alone."""
+    if _subgraph_unstable(conn, saver.serde, thread_id):
+        return "subgraph_unstable"
     if (
         conn.execute(
             "SELECT COUNT(*) FROM checkpoints WHERE thread_id = ? AND checkpoint_ns = ''", (thread_id,)
@@ -281,17 +330,19 @@ def _safe_to_drop_subgraphs(
         - deleted_parents
         != 1
     ):
-        return False
+        return "retained_history"
     latest = _latest_root_checkpoint(conn, saver.serde, thread_id)
     if latest is None or _has_pending_work(conn, thread_id, *latest):
-        return False
+        return "pending"
     cid, checkpoint = latest
     messages = unwrap_messages_snapshot(checkpoint["channel_values"].get("messages"))
-    if messages is None and messages_channel is not None:
+    if not isinstance(messages, list) and messages_channel is not None:
         from octop_memory.storage.backends.sqlite_checkpoint_maintenance import replay_checkpoint_messages
 
-        messages = replay_checkpoint_messages(saver, thread_id, cid, messages_channel)
-    return messages_end_with_final_reply(messages)
+        messages = unwrap_messages_snapshot(replay_checkpoint_messages(saver, thread_id, cid, messages_channel))
+    if not messages_end_with_final_reply(messages):
+        return "incomplete"
+    return None
 
 
 def _latest_root_checkpoint(conn: sqlite3.Connection, serde: Any, thread_id: str) -> tuple[str, dict[str, Any]] | None:
@@ -306,15 +357,44 @@ def _latest_root_checkpoint(conn: sqlite3.Connection, serde: Any, thread_id: str
     return cid, serde.loads_typed((kind, payload))
 
 
-def _has_pending_work(conn: sqlite3.Connection, thread_id: str, checkpoint_id: str, checkpoint: dict[str, Any]) -> bool:
+def _has_pending_work(
+    conn: sqlite3.Connection,
+    thread_id: str,
+    checkpoint_id: str,
+    checkpoint: dict[str, Any],
+    *,
+    checkpoint_ns: str = "",
+) -> bool:
     if checkpoint_has_pending_work(checkpoint):
         return True
     return bool(
         conn.execute(
-            "SELECT 1 FROM writes WHERE thread_id = ? AND checkpoint_ns = '' AND checkpoint_id = ? LIMIT 1",
-            (thread_id, checkpoint_id),
+            "SELECT 1 FROM writes WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ? LIMIT 1",
+            (thread_id, checkpoint_ns, checkpoint_id),
         ).fetchone()
     )
+
+
+def _subgraph_unstable(conn: sqlite3.Connection, serde: Any, thread_id: str) -> bool:
+    """True when a child stream is newer than the root or its head is not durable."""
+    if _subgraph_newer_than_parent(conn, thread_id):
+        return True
+    rows = conn.execute(
+        "SELECT checkpoint_ns, MAX(checkpoint_id) FROM checkpoints "
+        "WHERE thread_id = ? AND checkpoint_ns != '' GROUP BY checkpoint_ns",
+        (thread_id,),
+    ).fetchall()
+    for namespace, checkpoint_id in rows:
+        row = conn.execute(
+            "SELECT type, checkpoint FROM checkpoints WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?",
+            (thread_id, namespace, checkpoint_id),
+        ).fetchone()
+        if row is None:
+            return True
+        checkpoint = serde.loads_typed(row)
+        if _has_pending_work(conn, thread_id, checkpoint_id, checkpoint, checkpoint_ns=namespace):
+            return True
+    return False
 
 
 def _subgraph_newer_than_parent(conn: sqlite3.Connection, thread_id: str) -> bool:

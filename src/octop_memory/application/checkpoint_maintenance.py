@@ -14,9 +14,21 @@ if TYPE_CHECKING:
 __all__ = [
     "backup_postgres_checkpoints",
     "maintain_checkpoints",
+    "read_checkpoint_messages",
     "run_checkpoint_retention",
     "slim_live_checkpoints",
 ]
+
+
+def read_checkpoint_messages(saver: Any, thread_id: str, *, messages_channel: Any = None) -> list[Any]:
+    """Read one thread's newest root messages without copying saver codecs.
+
+    Empty history is a list. A decode or replay failure raises
+    ``CheckpointMessageError`` and must not be stored as a successful projection.
+    """
+    from octop_memory.storage.backends.checkpoint_retention import read_latest_root_messages
+
+    return read_latest_root_messages(saver, thread_id, messages_channel=messages_channel)
 
 
 def run_checkpoint_retention(memory: Memory, *, keep_last: int) -> CheckpointGcStats | None:

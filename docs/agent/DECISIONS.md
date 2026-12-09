@@ -361,10 +361,13 @@ Activity admission waits at most 30 seconds; maintenance returns busy immediatel
 allowing asynchronous callers to enter and exit on different workers. The async host must finish release even
 when cancellation arrives. Memory async saver methods settle even queued workers before propagating cancellation,
 `Memory.acheckpoint_activity` binds a backend-neutral inherited scope token on the async owner. It stops new I/O,
-drains only accepted saver workers, then releases the PG session; SQLite uses the same drain without a database
-lock. Late inherited child tasks fail closed after scope exit, including workers whose coroutine did not start
+drains only accepted saver workers, then releases the PG session. SQLite uses the same drain, then releases an
+in-process shared lease and its process-level file-lock reference. Late inherited child tasks fail closed after scope exit, including workers whose coroutine did not start
 before the graph owner ended. Stream pulls and close must share that execution context. Offload the complete synchronous maintenance
-action together, keeping preview/backup/apply inside the owning context. SQLite retains its existing host pause requirement.
+action together, keeping preview/backup/apply inside the owning context. SQLite maintenance tries the exclusive
+lease without waiting and skips a busy thread. Same-owner reentry does not upgrade a shared lease. A different
+Memory instance of the same file cannot take that exclusive lease. Processes and raw saver calls that never
+enter the lease are not covered.
 
 Cost: one active coordination connection per process/configuration plus a short-lived maintenance connection.
 Advisory locks are cooperative; old hosts, direct saver calls and external scripts still require an offline window.

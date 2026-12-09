@@ -411,12 +411,15 @@ participating saver I/O takes a short shared transaction guard before validating
 stale graph reads/writes after connection loss. Async saver workers settle before cancellation reaches the host.
 Preview, thread-scoped backup and pruning reuse the exclusive maintenance connection in its owning context,
 so connection failure aborts maintenance. Thread-scoped backup statements time out after 30 seconds. SQLite
-adds no database lock and retains the existing host pause requirement. The backend-neutral
+coordinates the same activity and maintenance methods with `sqlite_checkpoint_coordination.py`: an in-process
+gate, then a reference-counted sidecar file lock, then the saver connection. Maintenance never waits and never
+upgrades a shared lease. Non-cooperating writers are outside this protocol. The backend-neutral
 `storage/checkpoint_activity.py` token tracks accepted asynchronous saver workers on both backends. Scope exit
 stops admission, drains its accepted workers and marks the token ended; inherited late child tasks fail closed.
 Async generator pulls and close must share the owning execution context.
 Opt-in subgraph removal preserves threads with stable or unrecognized namespaces and checks the reconstructed
-root reply when the caller supplies a messages DeltaChannel.
+root reply when the caller supplies a messages DeltaChannel. SQLite can snapshot that messages channel even when
+completed task subgraphs will be removed. Other incremental channels keep their replay ancestors.
 
 Each SQLite backend has one connection and a reentrant lock across complete SQL/results, transactions, maintenance, and close.
 Failed standalone writes roll back; close waits for operations and never reopens. Different backends have independent locks;

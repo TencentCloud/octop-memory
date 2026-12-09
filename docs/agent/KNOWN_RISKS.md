@@ -51,8 +51,16 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   coordinate with whole-operation activity and maintenance guards only after every writer is upgraded. Old hosts,
   raw saver access, and external scripts bypass advisory guards; they still need an offline window. Guards add one
   active coordination session per process/configuration plus a short-lived session for maintenance. Threads with
-  persistent or unrecognized subgraph streams are preserved. Ordinary VACUUM makes deleted space reusable.
+  persistent or unrecognized subgraph streams are preserved. A channel other than the supplied messages reducer keeps the ancestors required to restore it; retention does not drop that field to force a single checkpoint. Ordinary VACUUM makes deleted space reusable.
   Field deduplication and expansion apply to SQLite files.
+- SQLite checkpoint activity and maintenance share an in-process gate and a reference-counted sidecar file lock.
+  The lease starts at the first restore read and ends after accepted saver I/O. Maintenance skips a busy thread
+  instead of waiting. Same-owner reentry does not upgrade a shared lease. Another Memory instance of the same
+  file, and another process using this module, see the exclusion. `:memory:` databases have no file lock and are
+  coordinated only inside one process. Older Memory releases, raw saver calls, and any writer that does not enter
+  the lease are invisible; do not enable automatic pruning while those writers exist. A broken delta parent chain
+  raises `CheckpointMessageError` rather than returning an empty transcript. `CHECKPOINT_RETENTION_CAPABILITY` is 2
+  and is not in a released package yet. Hosts must refuse subgraph deletion when the constant is absent.
 - PostgreSQL graph writers must upgrade together before writing new checkpoint versions to a shared thread.
   Upgraded readers accept legacy integer versions, but older graph runtimes can fail when comparing mixed integer
   and string versions in a checkpoint. Existing blobs already overwritten by version collisions cannot be recovered

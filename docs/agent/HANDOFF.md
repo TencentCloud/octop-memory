@@ -24,6 +24,7 @@ baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
 
+<<<<<<< HEAD
 ### Antigravity installer and semantic readback
 
 The embedding branch includes develop `506b2af`. In a temporary project, Antigravity CLI 1.5.22 used the installed stdio registration and a read-only space token to call `memory_search` and then `memory_get` on the returned Atom path. Real BGE-M3 with persistent Chroma found the Chinese meeting-time paraphrase; the same query had zero lexical hits. Server-side requests and the returned text confirmed both calls. Global discovery and native HTTP readback were checked separately. The CLI rejects plugin discovery references outside the workspace, so project registration uses a private stdio relay. See the [integration guide](../integrations.md) and [test matrix](TEST_MATRIX.md) for setup and validation.
@@ -152,6 +153,13 @@ Each version, corpus and backend received 512 timed public recall calls with war
 
 The library gate passed with the dedicated PG instance (1,646 passed, 12 skipped). All 14 focused entity and lexical field parity cases ran, including every PG variant. The three Harness integration suites passed all 96 cases. The separate ten-project same-field SQLite control retained 10/10 first hits.
 
+### Completed-thread checkpoint retention
+
+- **Status:** Rebased onto `origin/develop` (`0a1cb2f`) on `feat/completed-thread-keep-one`.
+- **Behavior:** A host `completed_latest` policy passes `keep_last=1` without `keep_days`. The library `keep_last` / `keep_days` union is unchanged. Task subgraphs can be removed only when every namespace segment is task-scoped, the newest root is a finished reply, and no child head is newer or still has pending writes. Persistent or unknown namespaces skip the thread. A non-message delta channel or unknown format keeps the ancestors required to restore it; those fields are not dropped. SQLite snapshots message boundaries even when task subgraphs exist.
+- **Read path:** `read_checkpoint_messages` returns a concrete list, unwraps `_DeltaSnapshot`, or replays with the caller-supplied messages channel. Decode failure raises `CheckpointMessageError`.
+- **⚠️ Recall/write path change:** none for memory recall, extraction, or promotion. Checkpoint maintenance and history reconstruction are the affected paths.
+
 ### Coordinated PostgreSQL maintenance
 
 - **Status:** Local implementation for the user's requested PG scheduled retention and Octop maintenance buttons;
@@ -160,7 +168,9 @@ The library gate passed with the dedicated PG instance (1,646 passed, 12 skipped
   Octop owns verified thread enumeration, scheduling, user authorization and the maintenance UI.
 - **⚠️ Recall/write path change:** New `Memory.checkpoint_activity` / `acheckpoint_activity` / `checkpoint_maintenance` context managers
   coordinate PostgreSQL advisory guards spanning reads through final writes. Async scope tokens on both backends
-  drain accepted saver I/O and reject late inherited writes. SQLite adds no database lock.
+  drain accepted saver I/O and reject late inherited writes. SQLite uses an in-process shared/exclusive gate plus a
+  reference-counted sidecar file lock for other processes that call the same API. Writers that skip the lease,
+  including older Memory releases and raw saver calls, are not detected; automatic pruning is not safe for them.
   Memory recall, extraction and promotion remain unchanged. `backup_postgres_checkpoints(..., thread_id=...)`
   excludes other threads from every saver table.
 - **Acceptance:** Independent PG sessions must exclude maintenance during execution; nested and multiworker guards
