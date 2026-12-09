@@ -2,20 +2,36 @@
 
 from __future__ import annotations
 
+import threading
+import time
 import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from octop_memory.core import Memory
-from octop_memory.pipeline.recall import RecallSnippet, recall_multi_source
+from octop_memory.pipeline.recall import (
+    RecallSnippet,
+    multi_source,
+    recall_for_prompt,
+    recall_multi_source,
+)
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
-from octop_memory.types import AtomCard, Entity, RawEvent
+from octop_memory.types import AtomCard, Entity, MemoryNode, RawEvent
 
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.perf_counter() + timeout
+    while not condition() and time.perf_counter() < deadline:
+        time.sleep(0.01)
+    assert condition()
 
 
 @pytest.fixture
@@ -229,3 +245,122 @@ class TestLayerField:
             text="hi",
         )
         assert s.layer == "raw"
+
+
+# ---------------------------------------------------------------------------
+# A slow source leaves bounded work behind and recovers afterwards
+# ---------------------------------------------------------------------------
+
+
+class _BlockingProvider:
+    """Blocks inside ``embed`` while ``blocked`` is set, and records every call."""
+
+    vector_size = 4
+
+    def __init__(self) -> None:
+        self.blocked = threading.Event()
+        self.release = threading.Event()
+        self.embeds: list[str] = []
+
+    def embed(self, text: str) -> list[float]:
+        self.embeds.append(text)
+        if self.blocked.is_set():
+            self.release.wait(5)
+        return [1.0, 0.0, 0.0, 0.0]
+
+
+class _RecordingIndex:
+    """Answers every query with one fixed atom and counts the searches."""
+
+    hit = ""
+
+    def __init__(self) -> None:
+        self.searches: list[list[float]] = []
+
+    def ensure_collection(self, vector_size: int) -> None:
+        pass
+
+    def upsert(self, atom_id: str, embedding: list[float], payload: dict[str, object]) -> None:
+        pass
+
+    def delete(self, atom_id: str) -> None:
+        pass
+
+    def search(
+        self,
+        embedding: list[float],
+        *,
+        limit: int = 10,
+        where: dict[str, object] | None = None,
+    ) -> list[str]:
+        self.searches.append(embedding)
+        return [self.hit]
+
+
+def _memory_with_vector_source(
+    tmp_path: Path,
+) -> tuple[Memory, MemoryNode, MemoryNode, _BlockingProvider, _RecordingIndex]:
+    """A memory whose vector source returns a second atom that the keyword search misses."""
+    backend = SqliteMemoryBackend(namespace="rec", db_path=tmp_path / "rec.sqlite")
+    provider = _BlockingProvider()
+    index = _RecordingIndex()
+    memory = Memory(namespace="rec", backend=backend, vector_index=index, embedding_provider=provider)
+    lexical = memory.store("PostgreSQL 默认端口是 5432", topic="db")
+    semantic = memory.store("团队每周五下午做代码评审", topic="team")
+    index.hit = semantic.atom_id or ""
+    assert len(provider.embeds) == 2  # indexing the two atoms
+    return memory, lexical, semantic, provider, index
+
+
+def _release_vector_source(provider: _BlockingProvider) -> None:
+    provider.release.set()
+    provider.blocked.clear()
+
+
+def test_repeated_vector_timeouts_are_bounded_and_recover(tmp_path: Path) -> None:
+    memory, lexical, semantic, provider, index = _memory_with_vector_source(tmp_path)
+    provider.blocked.set()
+    try:
+        for _ in range(4):
+            # atom_only recall consults the atom source and, because a vector
+            # index is configured, the vector source.
+            result = recall_for_prompt(memory, "PostgreSQL")
+            # The healthy source still gets to run while the vector source is stuck.
+            assert lexical.atom_id in {snippet.source_id for snippet in result.snippets}
+        # Only the first call reached the provider. The other three were refused
+        # because its worker was still running.
+        assert len(provider.embeds) == 3
+        assert index.searches == []
+    finally:
+        _release_vector_source(provider)
+
+    # The one abandoned worker queries the index once, then the source is
+    # available again.
+    _wait_until(lambda: multi_source._STAGE_SLOTS.running(("vector", id(memory))) == 0)
+    assert len(index.searches) == 1
+    result = recall_for_prompt(memory, "PostgreSQL")
+    assert len(provider.embeds) == 4
+    assert {lexical.atom_id, semantic.atom_id} <= {snippet.source_id for snippet in result.snippets}
+
+
+def test_concurrent_vector_timeouts_leave_one_worker_running(tmp_path: Path) -> None:
+    memory, lexical, _semantic, provider, index = _memory_with_vector_source(tmp_path)
+    provider.blocked.set()
+    try:
+        with ThreadPoolExecutor(max_workers=4) as callers:
+            recalls = [callers.submit(recall_for_prompt, memory, "PostgreSQL") for _ in range(4)]
+            results = [recall.result(timeout=10) for recall in recalls]
+        # Every caller still gets the healthy source. Only the first one reached
+        # the provider; the others waited for its slot and were refused once it
+        # had timed out.
+        for result in results:
+            assert lexical.atom_id in {snippet.source_id for snippet in result.snippets}
+        assert len(provider.embeds) == 3
+        assert index.searches == []
+        assert multi_source._STAGE_SLOTS.running(("vector", id(memory))) == 1
+    finally:
+        _release_vector_source(provider)
+
+    _wait_until(lambda: multi_source._STAGE_SLOTS.running(("vector", id(memory))) == 0)
+    assert len(index.searches) == 1
+    assert len(recall_for_prompt(memory, "PostgreSQL").snippets) == 2

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from octop_memory.pipeline.recall.cache import RecallCache
 from octop_memory.pipeline.recall.parser import parse_query
 from octop_memory.pipeline.recall.router import route
 from octop_memory.pipeline.recall.timeout import (
+    OutstandingWork,
     Stopwatch,
     TimeoutExceededError,
     with_deadline,
@@ -22,6 +25,13 @@ from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 from octop_memory.types import Alias, Entity
 
 _NOW = datetime(2026, 6, 3, 12, 0, tzinfo=UTC)
+
+
+def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.perf_counter() + timeout
+    while not condition() and time.perf_counter() < deadline:
+        time.sleep(0.01)
+    assert condition()
 
 
 @pytest.fixture
@@ -182,6 +192,115 @@ class TestWithDeadline:
             assert time.perf_counter() - started < 1.0
         finally:
             release.set()
+
+    def test_repeated_timeouts_leave_one_worker_running(self) -> None:
+        outstanding = OutstandingWork()
+        release = threading.Event()
+        started: list[int] = []
+
+        def blocked() -> int:
+            started.append(1)
+            release.wait(5)
+            return 1
+
+        def call() -> TimeoutExceededError:
+            with pytest.raises(TimeoutExceededError) as exc_info:
+                with_deadline(blocked, stage="vector", budget_ms=20, outstanding=outstanding, key="vector:1")
+            return exc_info.value
+
+        try:
+            assert not call().previous_still_running
+            for _ in range(3):
+                assert call().previous_still_running
+            assert len(started) == 1
+            assert outstanding.running("vector:1") == 1
+            # Only the slow stage is held back; another key still runs.
+            assert with_deadline(lambda: 42, stage="atom", budget_ms=200, outstanding=outstanding, key="atom:1") == 42
+        finally:
+            release.set()
+        # Once the abandoned worker finishes, the stage runs again.
+        _wait_until(lambda: outstanding.running("vector:1") == 0)
+        assert with_deadline(lambda: 7, stage="vector", budget_ms=200, outstanding=outstanding, key="vector:1") == 7
+
+    def test_concurrent_timeouts_start_one_worker(self) -> None:
+        outstanding = OutstandingWork()
+        release = threading.Event()
+        gate = threading.Barrier(4)
+        started: list[int] = []
+        errors: list[TimeoutExceededError] = []
+
+        def blocked() -> int:
+            started.append(1)
+            release.wait(5)
+            return 1
+
+        def call() -> None:
+            gate.wait()
+            with pytest.raises(TimeoutExceededError) as exc_info:
+                with_deadline(blocked, stage="vector", budget_ms=20, outstanding=outstanding, key="vector:1")
+            errors.append(exc_info.value)
+
+        try:
+            with ThreadPoolExecutor(max_workers=4) as callers:
+                for future in [callers.submit(call) for _ in range(4)]:
+                    future.result(timeout=5)
+            # One caller started the worker and timed out on it. The other three
+            # waited for the slot and gave up when their budgets ran out.
+            assert len(started) == 1
+            assert sorted(error.previous_still_running for error in errors) == [False, True, True, True]
+            assert outstanding.running("vector:1") == 1
+        finally:
+            release.set()
+        _wait_until(lambda: outstanding.running("vector:1") == 0)
+        assert with_deadline(lambda: 7, stage="vector", budget_ms=200, outstanding=outstanding, key="vector:1") == 7
+
+    def test_callers_wait_for_a_healthy_worker(self) -> None:
+        outstanding = OutstandingWork()
+        gate = threading.Barrier(2)
+        started: list[int] = []
+
+        def work() -> int:
+            started.append(1)
+            time.sleep(0.05)
+            return 7
+
+        def call() -> int:
+            gate.wait()
+            return with_deadline(work, stage="atom", budget_ms=500, outstanding=outstanding, key="atom:1")
+
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            futures = [callers.submit(call) for _ in range(2)]
+            assert [future.result(timeout=5) for future in futures] == [7, 7]
+        # The second caller waited for the first one's worker, then ran its own.
+        assert len(started) == 2
+        assert outstanding.running("atom:1") == 0
+
+    def test_a_longer_budget_waits_for_an_abandoned_worker(self) -> None:
+        outstanding = OutstandingWork()
+        started: list[int] = []
+
+        def work() -> int:
+            started.append(1)
+            time.sleep(0.15)
+            return 7
+
+        # The first caller gives up early and leaves its worker running.
+        with pytest.raises(TimeoutExceededError):
+            with_deadline(work, stage="vector", budget_ms=20, outstanding=outstanding, key="vector:1")
+        assert outstanding.running("vector:1") == 1
+        # A caller that can afford to wait gets the slot once that worker is
+        # done, and then runs its own work.
+        started_at = time.perf_counter()
+        result = with_deadline(work, stage="vector", budget_ms=1000, outstanding=outstanding, key="vector:1")
+        assert result == 7
+        assert time.perf_counter() - started_at >= 0.25
+        assert len(started) == 2
+        assert outstanding.running("vector:1") == 0
+
+    def test_completed_work_frees_its_slot(self) -> None:
+        outstanding = OutstandingWork()
+        assert with_deadline(lambda: 1, stage="atom", budget_ms=200, outstanding=outstanding, key="atom:1") == 1
+        assert outstanding.running("atom:1") == 0
 
     def test_zero_budget_immediate_timeout(self) -> None:
         with pytest.raises(TimeoutExceededError):

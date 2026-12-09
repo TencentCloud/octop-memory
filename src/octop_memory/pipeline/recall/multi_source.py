@@ -5,11 +5,14 @@ and returns a flat ``list[RerankCandidate]`` ready for the reranker.
 Per D39-A this is **synchronous sequential** in the router-provided
 source order.
 
-Each source call is wrapped in :func:`octop_memory.pipeline.recall.timeout.with_deadline`
-so a stuck SQLite call can't drag the whole pipeline past the global
-hard deadline. Per-source timeouts are taken from D43-A defaults but
-clamped to the remaining global budget so we don't spend 50ms on
-atom when only 30ms is left overall.
+Each source call runs under a deadline (``with_deadline``, or
+``vector_with_deadline`` for the vector source) so a stuck call can't drag the
+whole pipeline past the global hard deadline. Per-source timeouts are taken
+from D43-A defaults but clamped to the remaining global budget so we don't
+spend 50ms on atom when only 30ms is left overall. A source keeps at most one
+worker running. A caller waits for that worker for at most its own budget, and
+the source is skipped for that call if the time runs out (see
+``_STAGE_SLOTS``).
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from octop_memory.pipeline.recall.suppress import duplicates_manual_context, man
 from octop_memory.pipeline.recall.timeout import (
     DEFAULT_ATOM_BUDGET_MS,
     DEFAULT_RAW_BUDGET_MS,
+    OutstandingWork,
     Stopwatch,
     TimeoutExceededError,
     vector_with_deadline,
@@ -46,6 +50,19 @@ if TYPE_CHECKING:
     from octop_memory.types import EntityPage
 
 _log = logging.getLogger(__name__)
+
+_STAGE_SLOTS = OutstandingWork()
+"""Slots for running stage workers, keyed by ``(source, id(memory))``.
+
+Module level so every recall for one memory instance shares the bound. Keys
+are per source and instance, so a slow source never keeps the other sources
+or other instances from running.
+"""
+
+
+def _skipped_label(source: str, exc: TimeoutExceededError) -> str:
+    """Stopwatch label for a source that produced nothing."""
+    return f"{source}_busy" if exc.previous_still_running else f"{source}_timeout"
 
 
 def gather_candidates(
@@ -128,9 +145,11 @@ def gather_candidates(
                     lambda: _gather_atoms(memory, parsed, limit=per_source_limit, anchor_ids=entity_anchor_ids),
                     stage="atom",
                     budget_ms=atom_budget,
+                    outstanding=_STAGE_SLOTS,
+                    key=(source, id(memory)),
                 )
-            except TimeoutExceededError:
-                stopwatch.split("atom_timeout")
+            except TimeoutExceededError as exc:
+                stopwatch.split(_skipped_label(source, exc))
                 continue
             except DRIVER_ERRORS:
                 _log.warning("recall atom gather failed", exc_info=True)
@@ -146,9 +165,11 @@ def gather_candidates(
                     lambda: _per_token_raw_search(memory, parsed, limit=per_source_limit * 2),
                     stage="raw",
                     budget_ms=raw_budget,
+                    outstanding=_STAGE_SLOTS,
+                    key=(source, id(memory)),
                 )
-            except TimeoutExceededError:
-                stopwatch.split("raw_timeout")
+            except TimeoutExceededError as exc:
+                stopwatch.split(_skipped_label(source, exc))
                 continue
             except DRIVER_ERRORS:
                 _log.warning("recall raw gather failed", exc_info=True)
@@ -177,9 +198,11 @@ def gather_candidates(
                     lambda: _gather_page_headlines(memory, entity_anchor_ids, limit=per_source_limit),
                     stage="page_headline",
                     budget_ms=ph_budget,
+                    outstanding=_STAGE_SLOTS,
+                    key=(source, id(memory)),
                 )
-            except TimeoutExceededError:
-                stopwatch.split("page_headline_timeout")
+            except TimeoutExceededError as exc:
+                stopwatch.split(_skipped_label(source, exc))
                 continue
             except DRIVER_ERRORS:
                 _log.warning("recall page_headline gather failed", exc_info=True)
@@ -203,9 +226,11 @@ def gather_candidates(
                 vector_atoms = vector_with_deadline(
                     lambda: _gather_vector_atoms(memory, parsed, limit=per_source_limit, anchor_ids=entity_anchor_ids),
                     budget_ms=vector_budget,
+                    outstanding=_STAGE_SLOTS,
+                    key=(source, id(memory)),
                 )
-            except TimeoutExceededError:
-                stopwatch.split("vector_timeout")
+            except TimeoutExceededError as exc:
+                stopwatch.split(_skipped_label(source, exc))
                 continue
             except DRIVER_ERRORS:
                 _log.warning("recall vector gather failed", exc_info=True)
@@ -225,9 +250,11 @@ def gather_candidates(
                     lambda: _gather_episodes(memory, parsed, limit=per_source_limit),
                     stage="episode",
                     budget_ms=ep_budget,
+                    outstanding=_STAGE_SLOTS,
+                    key=(source, id(memory)),
                 )
-            except TimeoutExceededError:
-                stopwatch.split("episode_timeout")
+            except TimeoutExceededError as exc:
+                stopwatch.split(_skipped_label(source, exc))
                 continue
             seen_ep_ids: set[str] = set()
             for idx, ep in enumerate(episodes):
