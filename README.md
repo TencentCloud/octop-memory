@@ -48,7 +48,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 
 | | What stands out | What you get |
 |---|---|---|
-| 🔌 | **Share memory across coding tools (MCP)** | Run `octop-memory serve` over HTTP MCP with per-client tokens, and wire **Claude Code, Codex, Cursor, Kiro, and DSH** into one shared space. |
+| 🔌 | **Share memory across coding tools (MCP)** | Run `octop-memory serve` over HTTP MCP with per-client tokens, and wire **Claude Code, Codex, Cursor, Kiro, DSH, and Antigravity** into one shared space. |
 | 🪶 | **Start small, add what you need** | Zero core dependencies: Python's standard library + SQLite/FTS5. Manual storage and lexical recall work out of the box without any LLM. |
 | 🧠 | **Auditable experience governance** | Model-assisted extraction and promotion turn raw events into evidence-backed `AtomCard` facts, with conflict replacement and full `Journal` audit trails. |
 | 🔍 | **Disciplined prompt recall** | Automatic prompt recall injects canonical atoms only (no raw-chat fallback pollution), bounded by ranking, deduplication, and token/time budgets; explicit tools search deeper on demand. |
@@ -115,6 +115,8 @@ octop-memory token create --space my-project --name claude-code --scope read,wri
 octop-memory serve --host 127.0.0.1 --port 8790
 ```
 
+For Antigravity search and readback, see the [terminal installer](plugins/harness/README.md#antigravity-mcp).
+
 Then either install automatic recall + turn-capture hooks for **Claude Code, Codex, Cursor, Kiro, or DSH** in one command:
 
 ```bash
@@ -161,7 +163,7 @@ See the [standalone server guide](SERVER.md) for space management, token rotatio
   )
   ```
   Inject real credentials from deployment configuration. SQLite isolates memory with table prefixes; PostgreSQL uses namespace-first keys in the shared `octop_memory` schema. Within one process, PostgreSQL instances with the same connection settings share a business pool (up to 8 connections) and a checkpoint/maintenance pool (up to 4), independent of agent count. Each pool allows at most 64 queued requests with a 30-second checkout timeout; saturation raises an explicit error. Idle pools can shrink to zero, and closing one instance leaves other instances usable. Budget separately for multiple processes, different connection settings, and the host's own database connections.
-- **Optional vector indexes (experimental):** Vector search interfaces and Chroma/Qdrant adapters exist in the code, but current tests use fake/mock implementations; real Chroma/Qdrant integration remains unverified. Vector search is not enabled by default and is not yet presented as a fully supported installation option. Using it requires initializing an index and injecting `vector_index` and `embedding_provider` into `Memory`; installing dependencies alone does not enable it. The database backend remains `sqlite` or `postgres`.
+- **Optional semantic Atom recall.** Install the `chroma` extra and configure an OpenAI-compatible embedding endpoint to add semantic Atom recall to SQLite or PostgreSQL. Python, the CLI and the built-in MCP server support this opt-in projection. Query hits are checked against the live relational Atom. See [embedding setup and backfill](docs/integrations.md#atom-embeddings). Python callers can also inject a custom index and provider. The Qdrant adapter has mock-level coverage.
 
 </details>
 

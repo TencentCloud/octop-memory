@@ -338,3 +338,7 @@ Background review records evidence of possible assignment errors, similar names 
 The original assertion remains the prompt evidence. Extractor v2.5 may emit up to three alternate topic phrases in its existing response. Promotion carries them into the atom's existing lexical index. They have no authority to link entities or supply a requested value. On correction the new assertion discards the old generated phrases.
 
 For recognized subject/field combinations, query expansion uses both existing lexical routes and preserves the complete recognized subject before ranking. A field-specific check admits only assertions with the requested value and scope. This supports old atoms without reindexing. Empty recall is appropriate when the correct type of evidence is absent. New fields need positive examples and close negative controls on both backends.
+
+## ADR-048: Make semantic Atom retrieval an optional derived projection (local implementation)
+
+SQL owns the fact, its evidence and its lifecycle. Configured Chroma collections are scoped to a store and model generation. Retrieval verifies the indexed assertion fingerprint against a live Atom, respects entity and time constraints, and admits low-overlap wording only above the configured cosine floor. A bounded vector worker pool lets keyword hits return when a model endpoint is slow. Reconciliation derives pending work from durable Atom rows and index metadata. A process can retry after interruption without maintaining a second queue of fact text.

@@ -91,6 +91,22 @@ Tool search retains its multi-source policies and file sources.
 
 ## Memory configuration
 
+Antigravity uses the terminal installer for explicit MCP tools. Global registration uses Streamable HTTP; project registration starts a private stdio relay. The serving process owns embedding configuration for both transports.
+
+### Optional embedding configuration
+
+`embedding.enabled` defaults to false. Python accepts the section via `Memory(embedding_config=...)`.
+The CLI and standalone MCP SpaceRegistry pass the same section. Required fields are `model` and positive
+`dimensions`. The OpenAI-compatible `base_url` defaults to `https://api.openai.com/v1`. `api_key_env`
+defaults to `OPENAI_API_KEY`. The local Chroma `directory` defaults to `~/.octop-memory/chroma`.
+`revision` defaults to `"1"`. Store identity, model endpoint, name, dimension and revision select the collection.
+`min_similarity` is a cosine floor in [-1,1], default 0.75. `query_budget_ms` defaults to 1500 for the vector stage of an explicit tool search. Tool search adds this allowance to its
+200 ms lexical budget. Automatic prompt recall and host prefetch still clamp the vector stage to the remaining
+200 ms total budget. `timeout_seconds` defaults to 3 for the HTTP call itself.
+Reopen instances to apply settings. Inspect or reconcile with `db sync-embeddings`. Both SQL backends
+provide keyset scans and defer projection I/O until the outer transaction commits.
+[Setup and maintenance](../integrations.md#atom-embeddings)
+
 ### Recall threshold and result limits
 
 `recall.min_token_coverage` sets the minimum fraction of distinct query terms a candidate must cover.

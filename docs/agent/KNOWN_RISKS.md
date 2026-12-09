@@ -98,12 +98,15 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   paraphrase. Independent durable-value checks and workload-specific negative-query evaluation remain follow-up work.
 - Hermes captures raw without automatic extraction; its prefetch stays empty until canonical atoms exist through save or promotion.
 - Machine load affects recall wall-clock budgets. Distinguish scheduling jitter from actual retrieval regressions when investigating timeouts.
-- Chroma/Qdrant adapters currently have fake/mock coverage, not real vector-backend acceptance.
-  Installing an extra does not initialize/inject an index or enable vector recall.
+- Managed local Chroma has a real-service synthetic evaluation for SQLite and PostgreSQL. One process owns
+  a writable Chroma directory. The cosine floor needs calibration for each deployed model. Pending work after
+  an outage can be retried with `db sync-embeddings`. The Qdrant adapter still has mock-level coverage.
+- SQLite sqlite-vec and PostgreSQL pgvector can execute database-native nearest-neighbor queries. Selecting
+  these extensions as managed projection backends would require separate adapters.
 - Synthetic recall evaluation is not a production quality gate; see its labels, time sensitivity, and sample limitations in
   [TEST_MATRIX](TEST_MATRIX.md#validation-boundaries).
 - Driver, I/O, and payload errors degrade according to each entry point's exception tuples; other exceptions propagate.
-  Vector-client exceptions absent from `VECTOR_ERRORS` are not swallowed. See ADR-038.
+  Vector-client exceptions absent from `vector_errors()` are not swallowed. See ADR-038.
 
 ## Existing installation migration
 

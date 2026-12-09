@@ -54,6 +54,24 @@ db_group.add_command(checkpoints_cmd)
 db_group.add_command(slim_cmd)
 
 
+@db_group.command(name="sync-embeddings")
+@click.option("--status", is_flag=True, help="Count pending and stale records without embedding or repairing them.")
+@click.option("--batch-size", type=click.IntRange(min=1), default=128, show_default=True)
+@click.pass_context
+def sync_embeddings_cmd(ctx: click.Context, batch_size: int, status: bool) -> None:
+    """Reconcile the configured Atom embedding index for this database and namespace."""
+    memory = get_memory(ctx)
+    try:
+        if memory.managed_embedding is None:
+            raise click.ClickException("enable embedding in the selected config file first")
+        report = memory.managed_embedding.sync(batch_size, status_only=status)
+        click.echo(json.dumps(report))
+        if report["failed"]:
+            raise click.ClickException("some Atom embeddings failed; rerun to retry")
+    finally:
+        memory.close()
+
+
 @db_group.command(name="upgrade-index")
 @click.pass_context
 def upgrade_index_cmd(ctx: click.Context) -> None:
