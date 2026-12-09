@@ -381,7 +381,8 @@ original records for matching captions. `memory_get` reads the original evidence
 ## Storage and connections
 
 SQLite isolates namespaces with table prefixes; PostgreSQL uses shared `octop_memory` schema and namespace-first keys.
-Chroma/Qdrant are optional indexes, not replacements for relational data/transactions; real vector-backend validation is still missing.
+Chroma/Qdrant are optional indexes, not replacements for relational data/transactions. Chroma has an opt-in real-backend suite; Qdrant real validation is still missing.
+A flat `where` dict of scalar values means every key must match on both adapters.
 LangGraph checkpoints optionally persist execution state; `checkpoint_ns` differs from the memory namespace.
 SQLite and PostgreSQL retention select checkpoints by count or age, then keep the ancestry and writes needed by each survivor.
 The saver serializes planning and deletion in a single transaction per thread. Only a survivor that can restore

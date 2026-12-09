@@ -2265,17 +2265,6 @@ class TestEntityIdentityAndRecall:
         assert memory.find_entity_by_alias("信使") is None
 
 
-@pytest.fixture
-def deterministic_recall(monkeypatch: pytest.MonkeyPatch) -> None:
-    # These are storage/lexical assertions. Exercise the real database reads
-    # even if a scheduled worker or database takes longer than an interactive turn.
-    from octop_memory.pipeline.recall import multi_source
-    from octop_memory.pipeline.recall.timeout import Stopwatch
-
-    monkeypatch.setattr(Stopwatch, "elapsed_ms", property(lambda _: 0))
-    monkeypatch.setattr(multi_source, "with_deadline", lambda search, **_: search())
-
-
 @pytest.mark.usefixtures("deterministic_recall")
 class TestRecallAdmission:
     @pytest.fixture
