@@ -6,7 +6,7 @@
 核心 API 与开发流程见
 [README](../README_CN.md) 和 [CONTRIBUTING](../CONTRIBUTING.md)，全部文档见 [文档导航](README.md)。
 
-按场景阅读：[Python 宿主](#python-宿主) · [JSON-RPC bridge](#json-rpc-bridge) · [终端客户端](#终端客户端) · [OpenClaw](#openclaw) · [Hermes](#hermes) · [排错](#共同验证与排错) · [旧安装迁移](#更名与已有安装迁移)。
+按场景阅读：[Python 宿主](#python-宿主) · [JSON-RPC bridge](#json-rpc-bridge) · [终端客户端](#终端客户端) · [Windsurf 与 Cline](#windsurf-与-cline) · [OpenClaw](#openclaw) · [Hermes](#hermes) · [排错](#共同验证与排错) · [旧安装迁移](#更名与已有安装迁移)。
 
 ## 接入方式与边界
 
@@ -157,6 +157,43 @@ Codex 自提取会先调用 `memory_codex_related`；Octop 代提取从同一服
 记忆概览显示最近一轮 Codex 复核的进度，包括原文已上报、复核续轮结束时未收到候选，以及实际提交的候选数量。旧版 hook 上报的原文和候选也能显示。确认一轮结束且没有候选，需要新版 hook 的完成回执。服务端提取保留独立的时间和结果。
 
 各终端目录、`config.json` 形状，以及可以整页交给助手的说明，见 [plugins/harness/README.md](../plugins/harness/README.md) 和 [AI-SETUP.md](../plugins/harness/AI-SETUP.md)。
+
+### Windsurf 与 Cline
+
+其他兼容 MCP 的编码客户端（如 Windsurf、Cline 或 Roo Code）可以直接连接到 `octop-memory serve` 暴露的无状态 Streamable HTTP 端点（默认 `http://127.0.0.1:8790/mcp/`，服务启动与空间 token 签发见 [SERVER.md](../SERVER.md)）。为每个客户端实例单独签发 `omcp_…` token，并通过 `Authorization: Bearer omcp_…` 传递；不要携带 `X-Octop-Agent-Id` 请求头（服务端会返回 HTTP 400）。直接接入仅开放记忆工具（`memory_search`、`memory_get`、`memory_save` 等），不安装本地对话记录上报 hook。
+
+**Windsurf**（`~/.codeium/windsurf/mcp_config.json`，或在命令面板执行 `Windsurf: Configure MCP Servers`）：
+
+```json
+{
+  "mcpServers": {
+    "octop-memory": {
+      "serverUrl": "http://127.0.0.1:8790/mcp/",
+      "headers": {
+        "Authorization": "Bearer omcp_…"
+      }
+    }
+  }
+}
+```
+
+**Cline**（`~/.cline/data/settings/cline_mcp_settings.json`，或在面板进入 **MCP Servers → Configure → Configure MCP Servers**）：
+
+```json
+{
+  "mcpServers": {
+    "octop-memory": {
+      "type": "streamableHttp",
+      "url": "http://127.0.0.1:8790/mcp/",
+      "headers": {
+        "Authorization": "Bearer omcp_…"
+      }
+    }
+  }
+}
+```
+
+Cline 必须显式指定 `"type": "streamableHttp"`（省略 `type` 会回退到旧版 SSE）。Roo Code 等支持 Streamable HTTP 的客户端同样使用上述 `streamableHttp` / `url` / `headers` 结构。
 
 ## OpenClaw
 
