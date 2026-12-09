@@ -32,6 +32,7 @@ Python 宿主优先使用 `MemoryService`；跨语言或隔离进程通过 stdio
 | 提炼 | `extract(session_id, incremental=True, promote=True, regen_pages=True)`；同步调用，应在回复路径外执行；检查 `failure_reason` 与各阶段结果 |
 | prompt 注入 | `recall(query, session_id=..., thread_id=..., manual_context=...)`，使用返回的 `rendered` 或 `snippets` |
 | 工具读取 | `search(query, max_results=..., corpus=...)` 返回 `hits`；把实际返回的 path 交给 `get(path, start=..., lines=...)` |
+| checkpoint 维护 | 同步图操作用 `memory.checkpoint_activity(thread_id)`，异步宿主用 `async with memory.acheckpoint_activity(thread_id)`，等待已接收的 saver I/O 并拒绝迟到子任务写入。PG 的 `memory.checkpoint_maintenance(thread_id)` 返回是否取得独占锁，取得后在同一上下文里预览、备份并裁剪。宿主须另行核实线程归属，定时裁剪前须升级全部写入端。SQLite 不增加数据库锁，仍需宿主暂停机制；异步 scope 同样等待已接收的 saver I/O。 |
 | 关闭 | 宿主先停止/等待自己创建的后台任务，再释放自己持有的 backend、checkpoint 和文件索引资源 |
 
 `Memory.search()` 检索归档会话消息，`Memory.recall()` 返回事实的 leaf 投影，不能与 Service 的

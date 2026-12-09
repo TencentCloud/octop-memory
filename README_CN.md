@@ -189,6 +189,10 @@ octop-memory --help
 
 参数以 `<command> --help` 为准。`db slim FILE` 默认只读预览 SQLite checkpoint 去重；添加 `--apply --offline` 后先备份再执行，不删除历史。迁移或降级 reader 前请阅读 [checkpoint 兼容性与维护](CONTRIBUTING.md#checkpoint-maintenance)。
 
+PostgreSQL 上执行 `thread prune` 前先核实 `--thread-id` 的归属。全局 `--namespace` 不会限制共享 checkpoint 表的范围。实际裁剪前，在所有宿主暂停该线程的执行、审批恢复和历史分叉，直到命令返回。`--offline` 用于确认你已完成暂停。
+
+同步宿主可用 `Memory.checkpoint_activity(thread_id)`，异步宿主用 `async with Memory.acheckpoint_activity(thread_id)` 包住完整图操作，并用 `Memory.checkpoint_maintenance(thread_id)` 包住预览、备份和裁剪；线程忙时后者返回 `False`。启用定时裁剪前，所有写入端都必须参与该协议，旧宿主不会被这些锁自动暂停。锁按 saver 的实际 schema 隔离，每个进程及连接配置在活动期间额外共享一条协调连接，维护另用短连接。预览、备份和裁剪须在同一维护上下文执行；异步宿主应将整个维护动作一起放到工作线程。异步接口在两种后端上都会追踪继承的 saver 子任务，退出前等待已接收的 I/O，拒绝已结束作用域的迟到写入；SQLite 不增加数据库锁，仍须使用宿主暂停机制。`backup_postgres_checkpoints(memory, output, thread_id=...)` 只备份已核实归属的线程及其 writes、blobs。
+
 > 说明：本地 dashboard 当前仅供源码 checkout 配合 `[dashboard]` 依赖运行，其模块未打入 wheel；仅从 PyPI 安装 `octop-memory[dashboard]` 不会获得 dashboard 命令。
 
 <a id="外部-agent-适配"></a>

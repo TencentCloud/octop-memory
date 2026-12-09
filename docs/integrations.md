@@ -35,6 +35,7 @@ Hosts provide identities, decide when to call, and manage background work; the l
 | Extract | `extract(session_id, incremental=True, promote=True, regen_pages=True)` runs synchronously outside the reply path; inspect `failure_reason` and each stage result |
 | Prompt injection | `recall(query, session_id=..., thread_id=..., manual_context=...)`; consume `rendered` or `snippets` |
 | Tool reads | `search(query, max_results=..., corpus=...)` returns `hits`; pass an actual returned path to `get(path, start=..., lines=...)` |
+| Checkpoint maintenance | Hold `memory.checkpoint_activity(thread_id)` for synchronous graph operations; asynchronous hosts use `async with memory.acheckpoint_activity(thread_id)` to drain accepted saver tasks and reject late child writes. On PG, `memory.checkpoint_maintenance(thread_id)` yields whether an exclusive guard was obtained; keep it across preview, backup and pruning. Verify thread ownership separately and upgrade every writer before enabling scheduled pruning. SQLite adds no database lock and still requires the host pause gate, but its async scope also drains accepted saver I/O. |
 | Close | Stop/wait for host-created tasks before releasing owned backend, checkpoint, and file-index resources |
 
 `Memory.search()` searches archived chat messages; `Memory.recall()` returns fact-backed leaves.
