@@ -6,7 +6,7 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-The current code baseline is **1.0.7**, as declared in `pyproject.toml`. The following work is merged and no longer
+The current code baseline is **1.0.8**, as declared in `pyproject.toml`. The following work is merged and no longer
 awaiting review or release. Inclusion in the baseline does not mean the current environment has revalidated
 PostgreSQL, real hosts, or release artifacts.
 
@@ -23,6 +23,10 @@ are part of the current implementation. See [PROJECT_MAP](PROJECT_MAP.md), ADR-0
 baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
+
+### Antigravity MCP installer
+
+Adds `--terminals antigravity` to `plugins/harness` for explicit MCP search and Atom readback (`memory_search` + `memory_get`). Global registration writes `~/.gemini/config/mcp_config.json` with native Streamable HTTP. Because Antigravity CLI rejects plugin discovery references outside the workspace, project registration writes `<project>/.agents/mcp_config.json` to launch a private Python stdio relay (`~/.octop-memory/antigravity/<scope>/stdio.py`) that reads endpoint and token from the user directory. See the [integration guide](../integrations.md) and [test matrix](TEST_MATRIX.md) for setup and validation. Native Windows and the graphical IDE await live validation.
 
 ### Durable MCP raw capture
 

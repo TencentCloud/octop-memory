@@ -8,6 +8,7 @@
 
 ### 新增
 
+- Antigravity 可以通过 MCP 搜索记忆空间，并按命中路径回读 Atom。终端安装器支持全局和项目级注册。
 - 新增 [SQLite 决策更新示例](examples/decision_conflict_walkthrough.py)，演示如何替换已有决定、召回当前决定，并通过原始证据和编辑历史追溯变更（#82、#98，感谢 @mig-builds）。
 
 ## [1.0.8] - 2026-12-02

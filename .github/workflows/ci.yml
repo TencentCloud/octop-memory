@@ -56,6 +56,9 @@ jobs:
       - name: Test
         run: make test
 
+      - name: Test terminal installers
+        run: uv run --no-sync pytest -o addopts= -q plugins/harness/tests
+
       - name: Test real Harness background review
         run: |
           # Pin the host containing the asynchronous review scheduler (Harness #110).

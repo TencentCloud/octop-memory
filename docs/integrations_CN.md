@@ -88,6 +88,8 @@ Hermes 适配要求具备 `MemoryProvider` 接口的 v0.10.0+。安装说明不�
 
 ## 终端客户端
 
+Antigravity 使用 `octop-memory-harness install --terminals antigravity --url https://<memory-host>/mcp/`，凭据由环境变量 `OCTOP_MEMORY_TOKEN` 提供。全局条目写入 `~/.gemini/config/mcp_config.json`。加上 `--project <dir>` 时，项目的 `.agents/mcp_config.json` 启动本机 Python stdio 转发器，由它从用户目录读取端点和 token，再访问 HTTP MCP。重新打开项目，用 `memory_search` 搜索，然后把命中的 `path` 传给 `memory_get`。卸载时指定同一范围。
+
 `plugins/harness` 为 Claude Code、Codex、Cursor、Kiro、DSH 安装召回与上报 hook。分发包名是 `octop-memory-harness`。每个终端安装使用自己的空间 token 调用记忆 MCP，不打开本地记忆库，也不把凭据写进仓库。
 
 一行安装命令使用已发布的 `main` 分支。发布前可以用本地 checkout 验证安装器的改动。

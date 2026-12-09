@@ -91,6 +91,8 @@ Tool search retains its multi-source policies and file sources.
 
 ## Memory configuration
 
+Antigravity uses the terminal installer for explicit MCP tools. Global registration uses Streamable HTTP; project registration starts a private stdio relay.
+
 ### Recall threshold and result limits
 
 `recall.min_token_coverage` sets the minimum fraction of distinct query terms a candidate must cover.

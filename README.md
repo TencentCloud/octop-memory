@@ -48,7 +48,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 
 | | What stands out | What you get |
 |---|---|---|
-| 🔌 | **Share memory across coding tools (MCP)** | Run `octop-memory serve` over HTTP MCP with per-client tokens, and wire **Claude Code, Codex, Cursor, Kiro, and DSH** into one shared space. |
+| 🔌 | **Share memory across coding tools (MCP)** | Run `octop-memory serve` over HTTP MCP with per-client tokens, and wire **Claude Code, Codex, Cursor, Kiro, DSH, and Antigravity** into one shared space. |
 | 🪶 | **Start small, add what you need** | Zero core dependencies: Python's standard library + SQLite/FTS5. Manual storage and lexical recall work out of the box without any LLM. |
 | 🧠 | **Auditable experience governance** | Model-assisted extraction and promotion turn raw events into evidence-backed `AtomCard` facts, with conflict replacement and full `Journal` audit trails. |
 | 🔍 | **Disciplined prompt recall** | Automatic prompt recall injects canonical atoms only (no raw-chat fallback pollution), bounded by ranking, deduplication, and token/time budgets; explicit tools search deeper on demand. |
@@ -114,6 +114,8 @@ octop-memory space create my-project --backend sqlite
 octop-memory token create --space my-project --name claude-code --scope read,write
 octop-memory serve --host 127.0.0.1 --port 8790
 ```
+
+For Antigravity search and readback, see the [terminal installer](plugins/harness/README.md#antigravity-mcp).
 
 Then either install automatic recall + turn-capture hooks for **Claude Code, Codex, Cursor, Kiro, or DSH** in one command:
 
