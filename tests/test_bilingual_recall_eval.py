@@ -1,4 +1,4 @@
-"""Synthetic recall report checks and per-case regression guards."""
+""""Synthetic recall report checks and per-case regression guards."""
 
 import json
 import subprocess
@@ -6,6 +6,26 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from evals.recall.negative_cases import FACTS
+
+
+SOURCE_PROJECT = {source_id: project for source_id, project, _ in FACTS}
+
+
+def _assert_positive_recall(row, expected, source_project=SOURCE_PROJECT):
+    """Require the expected source in top five and reject every foreign-project hit."""
+    qid = row["qid"]
+    assert row["gold"] == expected
+    assert expected in row["hits"][:5], (
+        f"{qid}: expected {expected!r} in top five, got {row['hits'][:5]!r}"
+    )
+    off_project = [
+        source_id
+        for source_id in row["hits"]
+        if source_project.get(source_id) != row["project"]
+    ]
+    assert not off_project, f"{qid}: off-project hits alongside positive recall: {off_project!r}"
 
 
 @pytest.fixture(scope="module")
@@ -89,10 +109,43 @@ def test_negative_recall_abstains(recall_report, qid):
     ],
 )
 def test_positive_recall_top5(recall_report, qid, expected):
-    """Each positive query must retrieve its expected atom in the first five hits."""
+    """Each positive fixture must have only same-project hits, not just its gold hit."""
     matching = [row for row in recall_report["questions"] if row["qid"] == qid]
     assert len(matching) == 1
-    row = matching[0]
-    assert row["gold"] == expected
-    hits = row["hits"][:5]
-    assert expected in hits, f"{qid}: expected {expected!r} in top five, got {hits!r}"
+    _assert_positive_recall(matching[0], expected)
+
+
+@pytest.mark.parametrize(
+    "qid, expected",
+    [
+        ("p01", "a1"),
+        ("p02", "a2"),
+        ("p03", "a3"),
+        ("p04", "b1"),
+        ("p05", "b2"),
+        ("p06", "b3"),
+    ],
+)
+def test_positive_guard_rejects_foreign_atom_and_accepts_rank_five(qid, expected):
+    """Each positive guard catches a foreign Atom and permits a same-project rank-five hit."""
+    project = SOURCE_PROJECT[expected]
+    foreign_id = next(source_id for source_id, owner in SOURCE_PROJECT.items() if owner != project)
+    contaminated = {
+        "qid": qid,
+        "gold": expected,
+        "project": project,
+        "hits": [expected, foreign_id],
+    }
+    with pytest.raises(AssertionError, match="off-project hits"):
+        _assert_positive_recall(contaminated, expected)
+
+    valid_owners = dict(SOURCE_PROJECT)
+    preceding_hits = [f"{qid}-same-project-{index}" for index in range(4)]
+    valid_owners.update({source_id: project for source_id in preceding_hits})
+    rank_five = {
+        "qid": qid,
+        "gold": expected,
+        "project": project,
+        "hits": [*preceding_hits, expected],
+    }
+    _assert_positive_recall(rank_five, expected, valid_owners)
