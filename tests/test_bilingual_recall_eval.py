@@ -20,10 +20,11 @@ def _assert_positive_recall(row, expected, source_project=SOURCE_PROJECT):
     assert expected in row["hits"][:5], (
         f"{qid}: expected {expected!r} in top five, got {row['hits'][:5]!r}"
     )
+    expected_project = source_project[expected]
     off_project = [
         source_id
         for source_id in row["hits"]
-        if source_project.get(source_id) != row["project"]
+        if source_project.get(source_id) != expected_project
     ]
     assert not off_project, f"{qid}: off-project hits alongside positive recall: {off_project!r}"
 
@@ -133,7 +134,6 @@ def test_positive_guard_rejects_foreign_atom_and_accepts_rank_five(qid, expected
     contaminated = {
         "qid": qid,
         "gold": expected,
-        "project": project,
         "hits": [expected, foreign_id],
     }
     with pytest.raises(AssertionError, match="off-project hits"):
@@ -145,7 +145,6 @@ def test_positive_guard_rejects_foreign_atom_and_accepts_rank_five(qid, expected
     rank_five = {
         "qid": qid,
         "gold": expected,
-        "project": project,
         "hits": [*preceding_hits, expected],
     }
     _assert_positive_recall(rank_five, expected, valid_owners)
