@@ -66,7 +66,8 @@ The continued Stop sends a completion receipt through `memory_capture`. Overview
 `last_codex_review` from eligible user events, the matching receipt and submitted quote candidates.
 `last_extract_run` continues to describe server extraction.
 `tests/` contains behavior tests, `evals/recall/` synthetic evaluation, and `examples/basic_usage.py` a public-API
-example of temporary-database writes, trees, and prompt recall. `scripts/` contains builds, deployments,
+example of temporary-database writes, trees, and prompt recall. The [decision walkthrough](../../examples/decision_conflict_walkthrough.py)
+traces an explicit `replace_atom()` correction through recall, the original RawEvent, and the edit Journal. `scripts/` contains builds, deployments,
 real-host E2E, and maintenance launchers; deployments are not substitutes for unit tests.
 
 Codex delegated review (`OCTOP_CODEX_EXTRACTION=octop`) captures user evidence through the existing MCP and queues event IDs for the configured Octop review endpoint. The host uses `memory_codex_review_evidence` to verify the credential, space, turn and eligible source before calling its selected model. `memory_propose` validates each assertion's exact quote and uses the same transactional reconciliation as native review. Native review obtains policy and matching target IDs with `memory_codex_related`. Targets come from the same credential in the same space. Matching uses scoped attributes, values and target versions. Repetition appends evidence to the existing candidate and active atom. Explicit changes supersede a confirmed atom or retire an older draft. A conflicting suggestion leaves the old value active until a reviewer decides. Each turn receipt records the resulting IDs, including merges.
@@ -89,6 +90,22 @@ Automatic injection is atom-only; Runtime raw/host-file configuration does not w
 Tool search retains its multi-source policies and file sources.
 
 ## Memory configuration
+
+Antigravity uses the terminal installer for explicit MCP tools. Global registration uses Streamable HTTP; project registration starts a private stdio relay. The serving process owns embedding configuration for both transports.
+
+### Optional embedding configuration
+
+`embedding.enabled` defaults to false. Python accepts the section via `Memory(embedding_config=...)`.
+The CLI and standalone MCP SpaceRegistry pass the same section. Required fields are `model` and positive
+`dimensions`. The OpenAI-compatible `base_url` defaults to `https://api.openai.com/v1`. `api_key_env`
+defaults to `OPENAI_API_KEY`. The local Chroma `directory` defaults to `~/.octop-memory/chroma`.
+`revision` defaults to `"1"`. Store identity, model endpoint, name, dimension and revision select the collection.
+`min_similarity` is a cosine floor in [-1,1], default 0.75. `query_budget_ms` defaults to 1500 for the vector stage of an explicit tool search. Tool search adds this allowance to its
+200 ms lexical budget. Automatic prompt recall and host prefetch still clamp the vector stage to the remaining
+200 ms total budget. `timeout_seconds` defaults to 3 for the HTTP call itself.
+Reopen instances to apply settings. Inspect or reconcile with `db sync-embeddings`. Both SQL backends
+provide keyset scans and defer projection I/O until the outer transaction commits.
+[Setup and maintenance](../integrations.md#atom-embeddings)
 
 ### Recall threshold and result limits
 
@@ -374,15 +391,35 @@ Harness uses scheduled SQLite cleanup with `skip_pending=True`, leaving checkpoi
 For root-only threads Harness also supplies its messages reducer. A retained boundary with only a message
 dependency can store a full DeltaChannel snapshot in the pruning transaction. The boundary keeps its ID,
 metadata and writes. The planner keeps dependencies for other channels and unrecognized checkpoint formats.
-PostgreSQL stores the message seed in the native versioned blob table and holds a transaction-level writer
-reservation while applying a thread's plan. Consistent PG replay handles a reader that fetched the retained
+PostgreSQL stores the message seed in the native versioned blob table and reserves existing checkpoint, blob
+and write rows for the target thread with NOWAIT before replanning in the apply transaction. Other threads
+can keep writing; preventing new target-thread inserts remains the host activity/offline contract. Consistent PG replay handles a reader that fetched the retained
 boundary before it was detached. PostgreSQL releases blob versions only when every surviving checkpoint
 in that namespace has stopped referencing them. Retained branches that can reuse an integer message
-version keep their replay ancestry.
+version keep their replay ancestry. PostgreSQL uses the native saver to generate branch-safe versions
+for new writes. Its compatibility adapter normalizes legacy integer versions for LangGraph comparisons
+while preserving their original stored blob keys.
 The PostgreSQL dispatcher requires an explicit caller-verified thread ID and offline confirmation for writes.
-Scheduled maintenance has neither an ownership source nor a cross-host pause and skips PG pruning.
+Generic scheduled maintenance has no ownership source and still skips PG pruning. A host with verified thread IDs can
+coordinate synchronous graph operations with `Memory.checkpoint_activity(thread_id)`, asynchronous operations
+with `Memory.acheckpoint_activity(thread_id)`, and try-exclusive
+`Memory.checkpoint_maintenance(thread_id)` across preview, thread-scoped backup, and apply. The storage implementation
+lives in `postgres_checkpoint_coordination.py`; locks use the actual saver schema plus thread ID, independent of
+memory namespace. Every writer must participate. Activity scopes share one separate session per process/configuration
+while active, with no saver pool checkout across a turn; maintenance uses a separate short-lived session. Each
+participating saver I/O takes a short shared transaction guard before validating the activity session, fencing
+stale graph reads/writes after connection loss. Async saver workers settle before cancellation reaches the host.
+Preview, thread-scoped backup and pruning reuse the exclusive maintenance connection in its owning context,
+so connection failure aborts maintenance. Thread-scoped backup statements time out after 30 seconds. SQLite
+coordinates the same activity and maintenance methods with `sqlite_checkpoint_coordination.py`: an in-process
+gate, then a reference-counted sidecar file lock, then the saver connection. Maintenance never waits and never
+upgrades a shared lease. Non-cooperating writers are outside this protocol. The backend-neutral
+`storage/checkpoint_activity.py` token tracks accepted asynchronous saver workers on both backends. Scope exit
+stops admission, drains its accepted workers and marks the token ended; inherited late child tasks fail closed.
+Async generator pulls and close must share the owning execution context.
 Opt-in subgraph removal preserves threads with stable or unrecognized namespaces and checks the reconstructed
-root reply when the caller supplies a messages DeltaChannel.
+root reply when the caller supplies a messages DeltaChannel. SQLite can snapshot that messages channel even when
+completed task subgraphs will be removed. Other incremental channels keep their replay ancestors.
 
 Each SQLite backend has one connection and a reentrant lock across complete SQL/results, transactions, maintenance, and close.
 Failed standalone writes roll back; close waits for operations and never reopens. Different backends have independent locks;

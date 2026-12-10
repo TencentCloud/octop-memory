@@ -48,7 +48,7 @@
 
 | | 亮点 | 带来的价值 |
 |---|---|---|
-| 🔌 | **多终端共享记忆（HTTP MCP）** | 运行 `octop-memory serve` 为每个客户端签发独立 token，把 **Claude Code、Codex、Cursor、Kiro、DSH** 接入同一份记忆空间。 |
+| 🔌 | **多终端共享记忆（HTTP MCP）** | 运行 `octop-memory serve` 为每个客户端签发独立 token，把 **Claude Code、Codex、Cursor、Kiro、DSH、Antigravity** 接入同一份记忆空间。 |
 | 🪶 | **轻装上手，按需扩展** | 核心零依赖，仅 Python 标准库 + SQLite/FTS5；手工存储与全文召回无需配置任何模型即可跑通。 |
 | 🧠 | **可审计的经验治理** | 模型辅助抽取与 promotion 将原始事件提炼为带证据引用的 `AtomCard`，新旧冲突有序替代并通过 `Journal` 全程留痕。 |
 | 🔍 | **克制、精准的上下文召回** | 自动预取只注入经治理的正式 `AtomCard`（不回退灌入聊天原文），配合排序、去重与 token/时间预算；细节交由主动搜索工具按需下钻。 |
@@ -63,7 +63,7 @@
 
 ## 🚀 快速开始
 
-当前版本：**1.0.7**。更新内容见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**1.0.8**。更新内容见[中文更新日志](CHANGELOG_CN.md)。
 
 ### 方式一：嵌入 Python 应用（核心零依赖）
 
@@ -95,6 +95,11 @@ print(result.rendered)
 
 示例会创建本地 SQLite 数据库；最小 FTS 验证请使用原文中出现的词。`Memory.search()` 检索归档对话消息，与事实召回是不同入口。
 
+完整的决策更新示例可在开发仓库中运行 `uv run python examples/decision_conflict_walkthrough.py`。
+[示例](examples/decision_conflict_walkthrough.py)将 PostgreSQL 决策显式替换为 v1 使用 SQLite，展示当前决策召回、
+已被替代的历史，以及原始 `RawEvent` 和记录替换过程的 `Journal`。示例使用合成数据和临时 SQLite 数据库，
+无需 LLM、网络请求或凭据。这里演示的是用户显式更正，而非自动冲突检测。
+
 <a id="多终端共享记忆-mcp"></a>
 
 ### 方式二：让 Claude Code / Cursor / Codex 共享本地记忆（HTTP MCP）
@@ -108,6 +113,8 @@ octop-memory space create my-project --backend sqlite
 octop-memory token create --space my-project --name claude-code --scope read,write
 octop-memory serve --host 127.0.0.1 --port 8790
 ```
+
+Antigravity 的主动搜索和回读配置见[终端安装器](plugins/harness/README.md#antigravity-mcp)。
 
 一行命令安装 **Claude Code / Codex / Cursor / Kiro / DSH** 的自动召回与会话上报 hooks：
 
@@ -155,7 +162,7 @@ curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plug
   )
   ```
   实际凭据从部署配置注入。SQLite 使用 namespace 表名前缀；PostgreSQL 在共享 `octop_memory` schema 中使用 namespace-first key/index 隔离。同一进程、相同连接配置的 PostgreSQL 实例共享业务池（最多 8 条连接）及 checkpoint/维护池（最多 4 条），不随 agent 数量增加。每池最多等待 30 秒、最多排队 64 个请求；池满超时或队列已满会明确报错。空闲池可收缩到 0，关闭一个实例不影响其它实例。多进程、不同连接配置及宿主自身数据库连接需另计容量。
-- **可选向量检索（实验性接口）：** 代码已有向量检索接口和 Chroma/Qdrant 适配实现，但当前测试使用 fake/mock，尚缺真实 Chroma/Qdrant 集成验证。向量检索默认不启用，暂不作为已完整支持的安装选项。使用时需初始化索引并将 `vector_index` 与 `embedding_provider` 注入 `Memory`；仅安装依赖不会启用。关系存储 `backend` 仍是 `sqlite` 或 `postgres`。
+- **可选 Atom 语义召回。** SQLite 和 PostgreSQL 都可启用 Atom 语义召回。安装 `chroma` 可选依赖并配置兼容 OpenAI 的 embedding 端点后，Python、CLI 和内置 MCP 服务会使用持久化的 Chroma 索引，命中结果回主库核实。默认关闭。见[配置与历史数据补建](docs/integrations_CN.md#atom-向量检索)。Python 也可手动注入索引和 provider。Qdrant 适配器已有模拟测试。
 
 </details>
 
@@ -181,6 +188,10 @@ octop-memory --help
 | `config`、`openclaw`、`backfill` | 配置、宿主接入与历史抽取 |
 
 参数以 `<command> --help` 为准。`db slim FILE` 默认只读预览 SQLite checkpoint 去重；添加 `--apply --offline` 后先备份再执行，不删除历史。迁移或降级 reader 前请阅读 [checkpoint 兼容性与维护](CONTRIBUTING.md#checkpoint-maintenance)。
+
+PostgreSQL 上执行 `thread prune` 前先核实 `--thread-id` 的归属。全局 `--namespace` 不会限制共享 checkpoint 表的范围。实际裁剪前，在所有宿主暂停该线程的执行、审批恢复和历史分叉，直到命令返回。`--offline` 用于确认你已完成暂停。
+
+同步宿主可用 `Memory.checkpoint_activity(thread_id)`，异步宿主用 `async with Memory.acheckpoint_activity(thread_id)` 包住完整图操作，并用 `Memory.checkpoint_maintenance(thread_id)` 包住预览、备份和裁剪；线程忙时后者返回 `False`。启用定时裁剪前，所有写入端都必须参与该协议，旧宿主不会被这些锁自动暂停。锁按 saver 的实际 schema 隔离，每个进程及连接配置在活动期间额外共享一条协调连接，维护另用短连接。预览、备份和裁剪须在同一维护上下文执行；异步宿主应将整个维护动作一起放到工作线程。异步接口在两种后端上都会追踪继承的 saver 子任务，退出前等待已接收的 I/O，拒绝已结束作用域的迟到写入；SQLite 不增加数据库锁，仍须使用宿主暂停机制。`backup_postgres_checkpoints(memory, output, thread_id=...)` 只备份已核实归属的线程及其 writes、blobs。
 
 > 说明：本地 dashboard 当前仅供源码 checkout 配合 `[dashboard]` 依赖运行，其模块未打入 wheel；仅从 PyPI 安装 `octop-memory[dashboard]` 不会获得 dashboard 命令。
 

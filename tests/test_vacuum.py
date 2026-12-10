@@ -364,8 +364,8 @@ class TestPostgresNudgeVacuum:
             # if some checkpointer has run against this database before —
             # either outcome (skip / vacuumed) is valid, just must be one
             # of the two, not an error.
-            for table in ("public.checkpoints", "public.checkpoint_blobs", "public.checkpoint_writes"):
-                result = by_table[table]
+            for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+                result = next(t for t in stats.tables if t.table.split(".")[-1] == table)
                 assert result.action in ("VACUUM", "skip")
         finally:
             memory.backend.purge_namespace()  # type: ignore[attr-defined]
@@ -422,8 +422,8 @@ class TestPostgresCheckStorage:
             assert journal.exists is True
             assert journal.dead_tuples is not None
             assert journal.live_tuples is not None
-            for table in ("public.checkpoints", "public.checkpoint_blobs", "public.checkpoint_writes"):
-                assert table in by_table
+            for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+                assert any(name.split(".")[-1] == table for name in by_table)
         finally:
             memory.backend.purge_namespace()  # type: ignore[attr-defined]
             memory.backend.close()  # type: ignore[attr-defined]
