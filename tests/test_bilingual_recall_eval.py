@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from evals.recall.negative_cases import FACTS
 
 
