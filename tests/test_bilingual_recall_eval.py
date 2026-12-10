@@ -19,15 +19,9 @@ def _assert_positive_recall(row, expected, source_project):
     """Require the expected source in top five and reject every foreign-project hit."""
     qid = row["qid"]
     assert row["gold"] == expected
-    assert expected in row["hits"][:5], (
-        f"{qid}: expected {expected!r} in top five, got {row['hits'][:5]!r}"
-    )
+    assert expected in row["hits"][:5], f"{qid}: expected {expected!r} in top five, got {row['hits'][:5]!r}"
     expected_project = source_project[expected]
-    off_project = [
-        source_id
-        for source_id in row["hits"]
-        if source_project.get(source_id) != expected_project
-    ]
+    off_project = [source_id for source_id in row["hits"] if source_project.get(source_id) != expected_project]
     assert not off_project, f"{qid}: off-project hits alongside positive recall: {off_project!r}"
 
 
