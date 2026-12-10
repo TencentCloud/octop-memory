@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from threading import Event
 from typing import Annotated, Any, TypedDict
 from uuid import uuid4
@@ -134,20 +135,78 @@ def test_age_window_pending_and_subgraph_policy(store):
     assert len(list(memory.list(_config(thread)))) == 1
 
 
-def test_defers_when_a_writer_holds_a_checkpoint_table(store, postgres_dsn):
+@pytest.mark.parametrize("table", ["checkpoints", "checkpoint_blobs", "checkpoint_writes"])
+def test_defers_when_a_writer_holds_target_thread_rows(store, postgres_dsn, table):
     import psycopg
-    from langgraph.checkpoint.base import create_checkpoint, empty_checkpoint
+    from langgraph.checkpoint.base import empty_checkpoint
+    from psycopg import sql
 
     memory, thread = store
     config = _config(thread)
     for step in range(3):
-        config = memory.put(config, create_checkpoint(empty_checkpoint(), None, step), {}, {})
+        checkpoint = empty_checkpoint()
+        checkpoint["channel_values"]["value"] = [step]
+        checkpoint["channel_versions"]["value"] = str(step)
+        config = memory.put(config, checkpoint, {}, {"value": str(step)})
+        memory.put_writes(config, [("value", step)], "task")
     with closing(psycopg.connect(postgres_dsn)) as other, other.transaction():
-        other.execute("LOCK TABLE checkpoint_writes IN ROW EXCLUSIVE MODE")
+        assert other.execute(
+            sql.SQL("SELECT 1 FROM {} WHERE thread_id = %s LIMIT 1 FOR UPDATE").format(sql.Identifier(table)),
+            (thread,),
+        ).fetchall()
         result = prune_checkpoints(memory, thread_id=thread, keep_last=1, offline=True)
         assert result.checkpoints_deleted == 0
         assert result.parent_prunes_skipped == 1
+        from octop_memory.adapters.cli.thread_cmd import _stats_to_json
+
+        assert '"parent_prunes_skipped": 1' in _stats_to_json(result)
     assert prune_checkpoints(memory, thread_id=thread, keep_last=1, offline=True).checkpoints_deleted == 2
+
+
+def test_pruning_does_not_block_another_threads_saver_writes(store, postgres_dsn, monkeypatch):
+    import psycopg
+    from langgraph.checkpoint.base import create_checkpoint, empty_checkpoint
+    from langgraph.checkpoint.postgres import PostgresSaver
+    from psycopg.rows import dict_row
+
+    from octop_memory.storage.backends import postgres_checkpoint_retention as retention
+
+    memory, thread = store
+    other_thread = uuid4().hex
+    config = _config(thread)
+    for step in range(3):
+        config = memory.put(config, create_checkpoint(empty_checkpoint(), None, step), {}, {})
+    locked = Event()
+    proceed = Event()
+    original = retention._prune_thread
+
+    def pause_after_locks(*args, **kwargs):
+        locked.set()
+        assert proceed.wait(5), "test did not release the paused maintenance transaction"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(retention, "_prune_thread", pause_after_locks)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(prune_checkpoints, memory, thread_id=thread, keep_last=1, offline=True)
+            try:
+                assert locked.wait(5), "maintenance did not acquire its target row locks"
+                with closing(psycopg.connect(postgres_dsn, autocommit=True, row_factory=dict_row)) as conn:
+                    # This saver must finish while the maintenance transaction
+                    # remains open; a shared-table write lock fails this check.
+                    conn.execute("SET lock_timeout = '1s'")
+                    saver = PostgresSaver(conn)
+                    checkpoint = empty_checkpoint()
+                    checkpoint["channel_values"]["value"] = ["other agent"]
+                    checkpoint["channel_versions"]["value"] = "1"
+                    saved = saver.put(_config(other_thread), checkpoint, {}, {"value": "1"})
+                    saver.put_writes(saved, [("value", "pending")], "other-task")
+                    assert saver.get_tuple(saved).checkpoint["channel_values"]["value"] == ["other agent"]
+            finally:
+                proceed.set()
+            assert future.result(timeout=5).checkpoints_deleted == 2
+    finally:
+        memory.delete_thread(other_thread)
 
 
 def test_pruning_leaves_shared_integer_versions_available_to_a_retained_branch(store):
@@ -226,6 +285,10 @@ def test_shared_store_requires_an_explicit_thread_and_leaves_other_agent_untouch
                 prune_checkpoints(memory, keep_last=1, offline=True)
             runner = CliRunner()
             cli_config = {"backend": "postgres", "namespace": memory.namespace, "dsn": postgres_dsn, "db": ""}
+            help_result = runner.invoke(thread_group, ["prune", "--help"], obj=cli_config)
+            assert help_result.exit_code == 0
+            assert "--namespace" in help_result.output
+            assert "historical forks" in help_result.output
             result = runner.invoke(thread_group, ["prune", "--dry-run"], obj=cli_config)
             assert result.exit_code == 2
             assert "requires --thread-id" in result.output
@@ -291,11 +354,16 @@ def test_live_fork_keeps_its_parent_chain(store):
     assert parents <= ids
 
 
-def test_persistent_subgraph_keeps_state_across_turns(store):
+@pytest.mark.parametrize(("backend", "force"), [("sqlite", False), ("sqlite", True), ("postgres", False)])
+def test_persistent_subgraph_keeps_state_across_turns(backend, force, request, tmp_path):
     from langchain_core.messages import AIMessage
     from langgraph.graph import END, START, StateGraph
 
-    memory, thread = store
+    memory, thread = (
+        request.getfixturevalue("store")
+        if backend == "postgres"
+        else (Memory("retention", backend_config={"db_path": str(tmp_path / "memory.db")}), "thread")
+    )
 
     class State(TypedDict, total=False):
         count: int
@@ -322,21 +390,33 @@ def test_persistent_subgraph_keeps_state_across_turns(store):
         assert graph.invoke({"messages": []}, config, durability="sync")["count"] == count
     state = list(memory.list(_config(thread, "child")))
     assert state
-    opts = {"thread_id": thread, "keep_last": 1, "drop_subgraph_streams": True, "offline": True}
+    opts = {
+        "thread_id": thread,
+        "keep_last": 1,
+        "drop_subgraph_streams": True,
+        "offline": True,
+        "force_drop_subgraphs": force,
+    }
     assert prune_checkpoints(memory, **opts, dry_run=True).streams_dropped == 0
     assert prune_checkpoints(memory, **opts).checkpoints_deleted == 0
     assert list(memory.list(_config(thread, "child"))) == state
     assert graph.invoke({"messages": []}, config, durability="sync")["count"] == 3
 
 
-def test_completed_task_subgraphs_prune_with_delta_messages(store):
+@pytest.mark.parametrize(("backend", "frequency"), [("postgres", 200), ("sqlite", 200), ("postgres", 2)])
+def test_completed_task_subgraphs_prune_with_delta_messages(backend, frequency, request, tmp_path):
     from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.serde.types import _DeltaSnapshot
     from langgraph.graph import END, START, StateGraph
 
-    memory, thread = store
+    memory, thread = (
+        request.getfixturevalue("store")
+        if backend == "postgres"
+        else (Memory("retention", backend_config={"db_path": str(tmp_path / "memory.db")}), "thread")
+    )
     delta = pytest.importorskip("langgraph.channels.delta").DeltaChannel
     reducer = pytest.importorskip("langgraph.graph.message")._messages_delta_reducer
-    channel = delta(reducer, list, snapshot_frequency=200)
+    channel = delta(reducer, list, snapshot_frequency=frequency)
     schema = TypedDict("State", {"messages": Annotated[list, channel]})  # noqa: UP013 - runtime channel definition
     child = (
         StateGraph(schema)
@@ -356,14 +436,17 @@ def test_completed_task_subgraphs_prune_with_delta_messages(store):
     for i in range(3):
         graph.invoke({"messages": [HumanMessage(content=f"turn {i}")]}, config, durability="sync")
     head = memory.get_tuple(config)
-    assert "messages" not in head.checkpoint["channel_values"]
+    if frequency == 2:
+        assert isinstance(head.checkpoint["channel_values"]["messages"], _DeltaSnapshot)
+    else:
+        assert "messages" not in head.checkpoint["channel_values"]
     before = graph.get_state(config)
     assert isinstance(before.values["messages"][-1], AIMessage)
     opts = {
         "thread_id": thread,
         "keep_last": 1,
         "drop_subgraph_streams": True,
-        "messages_channel": channel,
+        "messages_channel": channel if frequency == 200 else None,
         "offline": True,
     }
     preview = prune_checkpoints(memory, **opts, dry_run=True)
@@ -380,3 +463,168 @@ def test_completed_task_subgraphs_prune_with_delta_messages(store):
     output = graph.invoke({"messages": [HumanMessage(content="next")]}, config, durability="sync")
     assert output["messages"][: len(before.values["messages"])] == before.values["messages"]
     assert [message.content for message in output["messages"][-2:]] == ["next", "done"]
+
+
+@pytest.mark.parametrize("legacy_versions", [False, True])
+def test_fork_from_pg_boundary_keeps_blobs_and_messages(store, monkeypatch, legacy_versions):
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.base import BaseCheckpointSaver
+    from langgraph.checkpoint.postgres import PostgresSaver
+    from langgraph.graph import END, START, StateGraph
+
+    memory, thread = store
+    delta = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+    reducer = pytest.importorskip("langgraph.graph.message")._messages_delta_reducer
+    channel = delta(reducer, list, snapshot_frequency=4)
+    schema = TypedDict("State", {"messages": Annotated[list, channel], "files": dict})  # noqa: UP013
+
+    def reply(state):
+        text = state["messages"][-1].content
+        return {"messages": [AIMessage(content=f"reply:{text}")], "files": {"value": text}}
+
+    app = StateGraph(schema).add_node("reply", reply).add_edge(START, "reply").add_edge("reply", END)
+    config = _config(thread)
+    memory._ensure_checkpointer()
+    raw_saver = PostgresSaver(memory._checkpointer_pool)
+    initial_saver = raw_saver if legacy_versions else memory
+    if legacy_versions:
+        monkeypatch.setattr(raw_saver, "get_next_version", BaseCheckpointSaver.get_next_version.__get__(raw_saver))
+    old_graph = app.compile(checkpointer=initial_saver)
+    for i in range(5):
+        old_graph.invoke({"messages": [HumanMessage(content=f"main:{i}")]}, config, durability="sync")
+
+    graph = app.compile(checkpointer=memory)
+    original = list(memory.list(config))
+    boundary, main_head = original[6], original[0]
+    version_type = int if legacy_versions else str
+    assert all(
+        isinstance(v, version_type)
+        for v in raw_saver.get_tuple(boundary.config).checkpoint["channel_versions"].values()
+    )
+    opts = {"thread_id": thread, "keep_last": 7, "messages_channel": channel, "offline": True}
+    preview = prune_checkpoints(memory, **opts, dry_run=True)
+    if not legacy_versions:
+        assert preview.checkpoints_deleted > 0
+    assert prune_checkpoints(memory, **opts).checkpoints_deleted == preview.checkpoints_deleted
+    main_before = graph.get_state(main_head.config).values
+    graph.invoke({"messages": [HumanMessage(content="fork:1")]}, boundary.config, durability="sync")
+    output = graph.invoke({"messages": [HumanMessage(content="fork:2")]}, config, durability="sync")
+    assert graph.get_state(config).values == output
+    assert any(isinstance(v, str) for v in raw_saver.get_tuple(config).checkpoint["channel_versions"].values())
+    assert output["files"] == {"value": "fork:2"}
+    assert output["messages"][-1].content == "reply:fork:2"
+    assert graph.get_state(main_head.config).values == main_before
+
+
+def test_pg_backup_restore_and_reclamation_follow_saver_search_path(postgres_dsn):
+    import psycopg
+    from langgraph.checkpoint.base import empty_checkpoint
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    from octop_memory.application.checkpoint_maintenance import backup_postgres_checkpoints
+    from octop_memory.pipeline.lifecycle.vacuum import check_storage, compact_vacuum, nudge_vacuum
+
+    dbname = f"retention_{uuid4().hex}"
+    name = sql.Identifier(dbname)
+    with psycopg.connect(postgres_dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(name))
+        dsn = make_conninfo(postgres_dsn, dbname=dbname)
+        public = Memory(
+            "public_store", backend="postgres", backend_config={"dsn": dsn, "options": "-csearch_path=public"}
+        )
+        custom = Memory(
+            "custom_store",
+            backend="postgres",
+            backend_config={"dsn": dsn, "options": "-csearch_path=octop_memory,public"},
+        )
+        try:
+            for owner, total in ((public, 2), (custom, 4)):
+                config = _config("thread")
+                for version in range(total):
+                    checkpoint = empty_checkpoint()
+                    checkpoint["channel_versions"]["files"] = version
+                    checkpoint["channel_values"]["files"] = {"version": version}
+                    config = owner.put(config, checkpoint, {}, {"files": version})
+                    owner.put_writes(config, [("files", {"version": version})], "task")
+
+            # The same thread name in another physical saver schema is independent.
+            with public.checkpoint_activity("thread"):
+                with custom.checkpoint_maintenance("thread") as acquired:
+                    assert acquired
+                with public.checkpoint_maintenance("thread") as acquired:
+                    assert not acquired
+
+            result = prune_checkpoints(custom, thread_id="thread", keep_last=1, offline=True)
+            assert result.checkpoints_deleted == 3
+            assert len(list(public.list(_config("thread")))) == 2
+            assert len(list(custom.list(_config("thread")))) == 1
+            expected = {f"octop_memory.{table}" for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes")}
+            for stats in (check_storage(custom), nudge_vacuum(custom), compact_vacuum(custom)):
+                assert {t.table for t in stats.tables if t.table != "octop_memory.journal"} == expected
+
+            output = BytesIO()
+            backup_postgres_checkpoints(custom, output)
+            with psycopg.connect(dsn, options="-csearch_path=public", autocommit=True) as conn:
+                public_before = conn.execute("SELECT * FROM public.checkpoints ORDER BY checkpoint_id").fetchall()
+                for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+                    conn.execute(sql.SQL("TRUNCATE octop_memory.{}").format(sql.Identifier(table)))
+                # Execute the generated COPY commands in a session with a different search path.
+                stream = BytesIO(output.getvalue())
+                for line in stream:
+                    if not line.startswith(b"COPY "):
+                        continue
+                    assert line.startswith(b'COPY "octop_memory".')
+                    assert b' ("thread_id", ' in line
+                    with conn.cursor().copy(line.decode()) as copy:
+                        for row in stream:
+                            if row == b"\\.\n":
+                                break
+                            copy.write(row)
+                assert (
+                    conn.execute("SELECT * FROM public.checkpoints ORDER BY checkpoint_id").fetchall() == public_before
+                )
+                assert custom.get_tuple(_config("thread")).checkpoint["channel_values"]["files"] == {"version": 3}
+                assert custom.get_tuple(_config("thread")).pending_writes
+        finally:
+            for owner in (custom, public):
+                if owner._checkpointer_pool is not None:
+                    owner._checkpointer_pool.close()
+                owner.backend.close()
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(name))
+
+
+def test_postgres_missing_parent_is_not_an_empty_transcript(store, postgres_dsn):
+    from typing import Annotated, TypedDict
+
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.graph import END, START, StateGraph
+
+    from octop_memory.application.checkpoint_maintenance import read_checkpoint_messages
+    from octop_memory.storage.backends.checkpoint_retention import CheckpointMessageError
+
+    memory, thread = store
+    delta = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+    reducer = pytest.importorskip("langgraph.graph.message")._messages_delta_reducer
+    channel = delta(reducer, list, snapshot_frequency=200)
+    schema = TypedDict("State", {"messages": Annotated[list, channel]})  # noqa: UP013
+    app = (
+        StateGraph(schema)
+        .add_node("reply", lambda _state: {"messages": [AIMessage(content="done")]})
+        .add_edge(START, "reply")
+        .add_edge("reply", END)
+        .compile(checkpointer=memory)
+    )
+    config = _config(thread)
+    for index in range(3):
+        app.invoke({"messages": [HumanMessage(content=f"turn {index}")]}, config, durability="sync")
+    head = memory.get_tuple(config)
+    assert "messages" not in head.checkpoint["channel_values"]
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(postgres_dsn, autocommit=True) as connection:
+        connection.execute(
+            "DELETE FROM checkpoints WHERE thread_id = %s AND checkpoint_id <> %s",
+            (thread, head.checkpoint["id"]),
+        )
+    with pytest.raises(CheckpointMessageError, match="parent is missing"):
+        read_checkpoint_messages(memory._checkpointer, thread, messages_channel=channel)

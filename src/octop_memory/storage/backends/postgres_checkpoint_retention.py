@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres import PostgresSaver
+from psycopg import sql
 from psycopg.errors import LockNotAvailable
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
@@ -18,11 +18,13 @@ from psycopg_pool import ConnectionPool
 from octop_memory.storage.backends.checkpoint_retention import (
     CheckpointPrunePlan,
     checkpoint_has_pending_work,
+    is_task_namespace,
     messages_end_with_final_reply,
     plan_checkpoint_dependencies,
     select_victim_ids,
+    unwrap_messages_snapshot,
 )
-from octop_memory.storage.backends.postgres_pool import acquire_pool
+from octop_memory.storage.backends.postgres_pool import CHECKPOINT_TABLES, maintenance_connection, resolve_table
 from octop_memory.storage.driver_errors import REPORTABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -35,10 +37,6 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _SNAPSHOT_MARKER = "_octop_memory_messages_snapshot"
-_TABLES = ("checkpoints", "checkpoint_writes", "checkpoint_blobs")
-# LangGraph appends a task ID to each invocation-scoped path component.
-# Persistent subgraphs use a stable path with those task IDs stripped.
-_TASK_NAMESPACE = re.compile(r"[^:|]+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 type _Cursor = Cursor[tuple[Any, ...]]
 
 
@@ -47,35 +45,56 @@ class _UnsafeMessageSnapshot(ValueError):
 
 
 @contextmanager
-def _connection(backend: PostgresMemoryBackend) -> Iterator[Connection[dict[str, Any]]]:
+def _connection(
+    backend: PostgresMemoryBackend, *, thread_id: str | None = None
+) -> Iterator[Connection[dict[str, Any]]]:
+    if thread_id is not None:
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import maintenance_connection_for_thread
+
+        reserved = maintenance_connection_for_thread(backend._dsn, backend._connect_kwargs, thread_id)
+        if reserved is not None:
+            yield reserved
+            return
     # Share LangGraph's connection budget without initializing DDL or retaining
     # a new pool lease for every idle agent.
-    lease = acquire_pool(backend._dsn, purpose="checkpoint", connect_kwargs=backend._connect_kwargs)
-    try:
-        with lease.connection() as conn:
-            yield conn
-    finally:
-        lease.close()
+    with maintenance_connection(backend._dsn, connect_kwargs=backend._connect_kwargs) as conn:
+        yield conn
 
 
-def backup_checkpoint_tables(backend: PostgresMemoryBackend, output: BinaryIO) -> None:
-    """Write a transactional SQL data backup for a matching initialized schema."""
-    with _connection(backend) as conn, conn.transaction(), conn.cursor() as cur:
+def backup_checkpoint_tables(backend: PostgresMemoryBackend, output: BinaryIO, *, thread_id: str | None = None) -> None:
+    """Write a transactional SQL backup, optionally restricted to one thread."""
+    with _connection(backend, thread_id=thread_id) as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        if thread_id is not None:
+            cur.execute("SET LOCAL statement_timeout = '30s'")
         cur.execute("SET LOCAL client_encoding TO 'UTF8'")
+        targets = []
+        for name in CHECKPOINT_TABLES:
+            relation = resolve_table(conn, name)
+            if relation is None:
+                raise ValueError(f"PostgreSQL checkpoint table {name} is missing")
+            table = sql.Identifier(*relation)
+            cur.execute(sql.SQL("SELECT * FROM {} LIMIT 0").format(table))
+            columns = sql.SQL(", ").join(sql.Identifier(column.name) for column in cur.description or ())
+            target = sql.SQL("{} ({})").format(table, columns)
+            source = (
+                sql.SQL("(SELECT {} FROM {} WHERE thread_id = {})").format(columns, table, sql.Literal(thread_id))
+                if thread_id is not None
+                else target
+            )
+            targets.append((target, source))
         output.write(b"\\set ON_ERROR_STOP on\nBEGIN;\nSET LOCAL client_encoding TO 'UTF8';\n")
-        for table in _TABLES:
-            # Names are fixed by the saver. COPY text escapes record separators.
-            output.write(f"COPY {table} FROM stdin;\n".encode())
-            with cur.copy(f"COPY {table} TO STDOUT") as copy:
+        for target, source in targets:
+            output.write(sql.SQL("COPY {} FROM stdin;\n").format(target).as_string(conn).encode())
+            with cur.copy(sql.SQL("COPY {} TO STDOUT").format(source)) as copy:
                 for block in copy:
                     output.write(block)
             output.write(b"\\.\n")
         output.write(b"COMMIT;\n")
 
 
-def _config(thread: str, cid: str | None = None) -> RunnableConfig:
-    cfg = {"thread_id": thread, "checkpoint_ns": ""}
+def _config(thread: str, cid: str | None = None, *, checkpoint_ns: str = "") -> RunnableConfig:
+    cfg = {"thread_id": thread, "checkpoint_ns": checkpoint_ns}
     if cid is not None:
         cfg["checkpoint_id"] = cid
     return {"configurable": cfg}
@@ -92,10 +111,11 @@ def read_delta_history(
 ) -> dict[str, DeltaChannelHistory]:
     """Read the whole chain in one MVCC snapshot, including a concurrent cut."""
     pool = saver.conn
-    if not isinstance(pool, ConnectionPool):
-        raise TypeError("PostgreSQL replay requires a pooled checkpoint saver")
-    with pool.connection() as conn, conn.transaction():
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    pooled = isinstance(pool, ConnectionPool)
+    connection = pool.connection() if isinstance(pool, ConnectionPool) else nullcontext(pool)
+    with connection as conn, conn.transaction():
+        if pooled:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         reader = PostgresSaver(conn, serde=saver.serde)
         target = reader.get_tuple(config) if "messages" in channels else None
         if target and target.parent_config is None and target.checkpoint.get(_SNAPSHOT_MARKER):
@@ -118,6 +138,32 @@ def _has_pending(cur: _Cursor, thread: str, latest: CheckpointTuple) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def _subgraph_head_unstable(cur: _Cursor, reader: PostgresSaver, thread: str, root_id: str) -> bool:
+    """True when a child head is newer than the root or still has unconsumed writes."""
+    cur.execute(
+        "SELECT checkpoint_ns, max(checkpoint_id) FROM checkpoints "
+        "WHERE thread_id = %s AND checkpoint_ns <> '' GROUP BY checkpoint_ns",
+        (thread,),
+    )
+    heads = cur.fetchall()
+    for namespace, checkpoint_id in heads:
+        if checkpoint_id > root_id:
+            return True
+        current = reader.get_tuple(_config(thread, checkpoint_id, checkpoint_ns=namespace))
+        if current is None or checkpoint_has_pending_work(current.checkpoint):
+            return True
+        if (
+            cur.execute(
+                "SELECT 1 FROM checkpoint_writes WHERE thread_id = %s AND checkpoint_ns = %s "
+                "AND checkpoint_id = %s LIMIT 1",
+                (thread, namespace, checkpoint_id),
+            ).fetchone()
+            is not None
+        ):
+            return True
+    return False
 
 
 def _plan(cur: _Cursor, thread: str, candidates: list[str], *, snapshot_messages: bool) -> CheckpointPrunePlan:
@@ -151,7 +197,11 @@ def _replay_messages(reader: PostgresSaver, thread: str, cid: str, channel: Delt
     from langgraph._internal._typing import MISSING
     from langgraph.checkpoint.serde.types import _DeltaSnapshot
 
-    history = _history(reader, _config(thread, cid), ["messages"])["messages"]
+    config = _config(thread, cid)
+    target = reader.get_tuple(config)
+    if target is not None and isinstance(seed := target.checkpoint["channel_values"].get("messages"), _DeltaSnapshot):
+        return seed
+    history = _history(reader, config, ["messages"])["messages"]
     messages = channel.from_checkpoint(history.get("seed", MISSING))
     messages.replay_writes(history["writes"])
     return _DeltaSnapshot(messages.get())
@@ -175,12 +225,20 @@ def _prepare_snapshots(
         if version is None:
             raise ValueError("Missing PostgreSQL message snapshot version")
         if isinstance(version, int) and any(
-            other is None or (isinstance(other, int) and other < version) for other, _ in retained.values()
+            other is None or (isinstance(other, int) and other != version) for other, _ in retained.values()
         ):
-            # Legacy Memory checkpoints increment integer versions. A fork
-            # from a lower surviving version can write this exact version
-            # later, even when there is no conflicting peer in the DB yet.
-            raise _UnsafeMessageSnapshot("A retained branch can reuse this integer message version")
+            # An old writer could reuse a version when forking between retained
+            # integer checkpoints. Preserve the history instead of seeding it.
+            raise _UnsafeMessageSnapshot("Retained checkpoints can share a legacy integer version after a fork")
+        if (
+            isinstance(version, int)
+            and cur.execute(
+                "SELECT 1 FROM checkpoint_blobs WHERE thread_id = %s AND checkpoint_ns = '' AND channel = 'messages' "
+                "AND CASE WHEN version ~ '^[0-9]+$' THEN version::numeric > %s ELSE false END LIMIT 1",
+                (thread, version),
+            ).fetchone()
+        ):
+            raise _UnsafeMessageSnapshot("A newer integer message blob belongs to this thread")
         seed = _replay_messages(reader, thread, cid, channel)
         # A native blob is shared by all rows with the same channel version.
         # Verify their state before filling that blob and preserve the version.
@@ -263,18 +321,18 @@ def _prune_thread(
     skip_pending: bool,
     dry_run: bool,
     messages_channel: DeltaChannel[list[Any]] | None,
-) -> tuple[int, int, int, int, bool] | None:
+) -> tuple[int, int, int, int, bool, str] | None:
     cur.execute("SELECT DISTINCT checkpoint_ns FROM checkpoints WHERE thread_id = %s", (thread,))
     namespaces = [ns for (ns,) in cur]
     if not namespaces:
         return None
     subgraphs = [ns for ns in namespaces if ns]
-    skipped = (len(namespaces), 0, 0, 0, True)
-    if subgraphs and (
-        not drop_subgraph_streams
-        or not all(_TASK_NAMESPACE.fullmatch(part) for ns in subgraphs for part in ns.split("|"))
-    ):
-        return skipped
+
+    def skipped(reason: str) -> tuple[int, int, int, int, bool, str]:
+        return (len(namespaces), 0, 0, 0, True, reason)
+
+    if subgraphs and (not drop_subgraph_streams or not all(is_task_namespace(ns) for ns in subgraphs)):
+        return skipped("protected_subgraph")
     cur.execute(
         "SELECT checkpoint_id FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = '' ORDER BY checkpoint_id DESC",
         (thread,),
@@ -285,22 +343,17 @@ def _prune_thread(
         latest = reader.get_tuple(_config(thread)) if (skip_pending and candidates) or subgraphs else None
         pending = latest is not None and _has_pending(cur, thread, latest)
         if skip_pending and candidates and pending:
-            return skipped
+            return skipped("pending")
         if subgraphs:
             if latest is None or pending:
-                return skipped
-            messages = latest.checkpoint["channel_values"].get("messages")
+                return skipped("pending" if pending else "incomplete")
+            if _subgraph_head_unstable(cur, reader, thread, latest.checkpoint["id"]):
+                return skipped("subgraph_unstable")
+            messages = unwrap_messages_snapshot(latest.checkpoint["channel_values"].get("messages"))
             if not isinstance(messages, list) and messages_channel is not None:
                 messages = _replay_messages(reader, thread, latest.checkpoint["id"], messages_channel).value
-            if (
-                not messages_end_with_final_reply(messages)
-                or cur.execute(
-                    "SELECT 1 FROM checkpoints WHERE thread_id = %s AND checkpoint_ns <> '' "
-                    "AND checkpoint_id > %s LIMIT 1",
-                    (thread, latest.checkpoint["id"]),
-                ).fetchone()
-            ):
-                return skipped
+            if not messages_end_with_final_reply(messages):
+                return skipped("incomplete")
         plan = _plan(cur, thread, candidates, snapshot_messages=messages_channel is not None)
         snapshots = []
         if messages_channel is not None and plan.message_snapshot_ids:
@@ -311,10 +364,10 @@ def _prune_thread(
                 # independently restorable ancestors of this thread.
                 plan = _plan(cur, thread, candidates, snapshot_messages=False)
         if subgraphs and len(roots) - len(plan.victims) != 1:
-            return skipped
+            return skipped("retained_history")
     except REPORTABLE_ERRORS:
         _LOG.warning("prune_checkpoints: cannot verify ancestry for thread=%s", thread, exc_info=True)
-        return skipped
+        return skipped("ancestry_error")
 
     checkpoints = len(plan.victims)
     if dry_run:
@@ -344,13 +397,13 @@ def _prune_thread(
             cur.execute("DELETE FROM checkpoints WHERE thread_id = %s AND checkpoint_ns = %s", (thread, ns))
             checkpoints += cur.rowcount
             cur.execute("DELETE FROM checkpoint_blobs WHERE thread_id = %s AND checkpoint_ns = %s", (thread, ns))
-    return len(namespaces), len(subgraphs), checkpoints, writes, False
+    return len(namespaces), len(subgraphs), checkpoints, writes, False, ""
 
 
 def prune_postgres(
     backend: PostgresMemoryBackend, *, thread_id: str, dry_run: bool, **options: Any
-) -> tuple[int, int, int, int, bool] | None:
-    with _connection(backend) as conn, conn.cursor(row_factory=tuple_row) as cur:
+) -> tuple[int, int, int, int, bool, str] | None:
+    with _connection(backend, thread_id=thread_id) as conn, conn.cursor(row_factory=tuple_row) as cur:
         tables = cur.execute(
             "SELECT to_regclass('checkpoints'), to_regclass('checkpoint_writes'), to_regclass('checkpoint_blobs')"
         ).fetchone()
@@ -362,11 +415,21 @@ def prune_postgres(
                 if dry_run:
                     cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 else:
-                    # Other threads can still write to these shared tables.
-                    cur.execute(
-                        "LOCK TABLE checkpoints, checkpoint_blobs, checkpoint_writes IN SHARE ROW EXCLUSIVE MODE NOWAIT"
-                    )
+                    # Lock only this thread's existing rows, then plan again
+                    # inside the transaction. Unrelated threads keep writing.
+                    # New rows cannot be fenced by these locks: the caller must
+                    # still pause the thread (or hold its maintenance guard).
+                    # Acquire the ordinary SELECT FOR UPDATE relation locks
+                    # without waiting for schema changes; ROW SHARE permits DML.
+                    cur.execute("LOCK TABLE checkpoints, checkpoint_blobs, checkpoint_writes IN ROW SHARE MODE NOWAIT")
+                    for name in CHECKPOINT_TABLES:
+                        cur.execute(
+                            sql.SQL("SELECT 1 FROM {} WHERE thread_id = %s FOR UPDATE NOWAIT").format(
+                                sql.Identifier(name)
+                            ),
+                            (thread_id,),
+                        ).fetchall()
                 return _prune_thread(cur, reader, thread_id, dry_run=dry_run, **options)
         except LockNotAvailable:
             _LOG.debug("prune_checkpoints: concurrent PostgreSQL writer for thread=%s", thread_id)
-            return (0, 0, 0, 0, True)
+            return (0, 0, 0, 0, True, "lock_busy")

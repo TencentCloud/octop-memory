@@ -88,7 +88,8 @@ def build_mcp(registry: SpaceRegistry) -> FastMCP:
                     "corpus": "memory" if atom_only else corpus,
                     "atomOnly": atom_only,
                     "maxResults": max_results,
-                }
+                },
+                active_search=True,
             )
             return {**result, "corpus": corpus}
 
