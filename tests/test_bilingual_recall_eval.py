@@ -5,8 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
 from evals.recall.negative_cases import FACTS
+import pytest
 
 
 SOURCE_PROJECT = {source_id: project for source_id, project, _ in FACTS}
