@@ -47,6 +47,8 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 `reconcile_manual_documents()`；`manual_context` 则是实际聊天快照，两者不可互相替代。
 公共后台入口从 1.0.3 可用，详细状态与版本校验见 [手动文档治理](agent/PROJECT_MAP.md#manual-document-governance)。
 
+模型报告的冲突在审核前不会停用事实。采纳会原子替换已核对的旧事实，忽略建议则保留旧事实；此修复不会自动恢复旧版本已停用的事实。
+
 ## Atom 向量检索
 
 安装 `octop-memory[chroma,server]`，使用 PostgreSQL 时加装 `postgres` 可选依赖。把端点密钥写入配置指定的环境变量，本机免鉴权端点可以使用占位值。启用后会把 Atom 正文和查询文本发送到该端点。维度填写模型实际输出的长度。以下示例使用本机提供 OpenAI 兼容接口的中文模型。

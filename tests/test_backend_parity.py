@@ -291,7 +291,7 @@ class TestHarnessManualReview:
                 middleware.shutdown()
 
     @pytest.mark.parametrize("trigger", ["save", "maintenance"])
-    def test_real_host_reviews_and_quarantines_conflicts(self, stack: Any, trigger: str) -> None:
+    def test_real_host_proposes_conflicts_without_retiring_facts(self, stack: Any, trigger: str) -> None:
         memory, service, middleware, model = stack
         if trigger == "save":
             node = service.save("The user prefers English replies.")
@@ -302,7 +302,7 @@ class TestHarnessManualReview:
             pass
         assert len(model.batches) == 1
         atom = memory.get_atom(node.atom_id)
-        assert atom.deprecated_at is not None
+        assert atom.deprecated_at is None
         assert memory.get_raw(atom.quote_event_id) is not None
         candidates = memory.list_candidates(status="conflict")
         assert len(candidates) == 1
@@ -325,7 +325,7 @@ class TestHarnessManualReview:
         with middleware.pause_background(timeout=10):
             pass
         assert len(model.batches) == 1
-        assert memory.get_atom(node.atom_id).deprecated_at is not None
+        assert memory.get_atom(node.atom_id).deprecated_at is None
         assert len(memory.list_candidates(status="conflict")) == 1
 
     def test_host_drains_one_bounded_batch_without_rechecking_completed_atoms(self, stack: Any) -> None:
@@ -484,14 +484,15 @@ class TestManualDocumentGovernanceParity:
         docs = {"USER.md": "The user prefers Chinese replies."}
         first = service.reconcile_manual_documents(docs)
         assert first["conflicts"] == 1
-        assert memory.get_atom(old.id).deprecated_at is not None
+        assert memory.get_atom(old.id).deprecated_at is None
         assert memory.get_raw(old.quote_event_id) is not None
-        assert not recall_for_prompt(memory, "English", raw_policy="always", atom_only=False).snippets
+        assert recall_for_prompt(memory, "English", raw_policy="always", atom_only=False).snippets
         assert service.reconcile_manual_documents(docs)["conflicts"] == 1
         candidate = memory.list_candidates(status="conflict")[0]
         assert candidate.payload["demoted_atom_id"] == old.id
         promote_candidate(memory, {"candidate_id": candidate.id})
         assert [a.assertion for a in memory.list_atoms()] == [docs["USER.md"]]
+        assert not recall_for_prompt(memory, "English", raw_policy="always", atom_only=False).snippets
 
     @pytest.mark.parametrize("filename", ["USER.md", "MEMORY.md"])
     def test_duplicate_uses_session_snapshot_without_deleting_atom(self, backend: Any, filename: str) -> None:

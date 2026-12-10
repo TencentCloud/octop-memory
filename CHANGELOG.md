@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- Manual-document model comparisons keep the original fact active until a reviewer approves its replacement. Rejecting a suggestion preserves the fact; approval checks the exact target and atomically updates recall exclusions. Existing retired facts are not automatically restored (#110).
+
 ### Added
 
 - Antigravity can search a memory space and read back the matching Atom through MCP. The terminal installer supports global and project-scoped registration.
