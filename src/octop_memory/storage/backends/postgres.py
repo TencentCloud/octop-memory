@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -1407,9 +1408,12 @@ class PostgresMemoryBackend:
         target_ids = frozenset(raw_event_ids)
         with self._cursor() as cur:
             if self._in_transaction:
+                # 64-bit key: a 32-bit hashtext collision between two keys could
+                # still invert the caller's sorted lock order and deadlock.
+                key = f"candidate\x1f{self._ns}\x1f{subject_name}\x1f{assertion}".encode()
                 cur.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
-                    (f"candidate\x1f{self._ns}\x1f{subject_name}\x1f{assertion}",),
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "big", signed=True),),
                 )
             cur.execute(
                 """SELECT raw_event_ids FROM candidates

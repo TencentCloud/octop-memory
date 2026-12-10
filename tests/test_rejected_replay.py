@@ -22,6 +22,8 @@ import pytest
 
 from octop_memory import Memory
 from octop_memory.application.runtime import MemoryRuntime
+from octop_memory.operations.migration.backfill import backfill_namespace
+from octop_memory.pipeline.extractor import CandidateExtractor
 from octop_memory.ports.llm import MockLLMClient
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 from octop_memory.types import Candidate
@@ -130,16 +132,33 @@ def test_new_evidence_for_same_assertion_is_still_stored(open_memory: OpenMemory
     assert memory.add_candidates([other]) == [other]
 
 
-def test_concurrent_workers_store_one_candidate(open_memory: OpenMemory) -> None:
-    first, second = open_memory(), open_memory()
-    base = Candidate(
-        id="",
+def test_backfill_replay_keeps_rejection_and_promotes_nothing(open_memory: OpenMemory) -> None:
+    memory = open_memory()
+    llm, cand = _extracted(memory)
+    memory.backend.update_candidate_status(cand.id, status="rejected", decided_by="user")
+
+    summary = backfill_namespace(
+        memory,
+        extractor=CandidateExtractor(llm=llm),
+        rate_limit_per_minute=0,
+        skip_sessions_with_existing_candidates=False,
+        promote=True,
+    )
+
+    assert (summary.total_candidates, summary.total_promoted) == (0, 0)
+    assert [(c.id, c.status) for c in memory.list_candidates(session_id="s1")] == [(cand.id, "rejected")]
+    assert memory.list_atoms() == []
+
+
+def _candidate(assertion: str) -> Candidate:
+    return Candidate(
+        id=str(uuid4()),
         raw_event_ids=["raw-1"],
         candidate_type="Decision",
         status="pending",
-        title="mode decision",
-        assertion="mode decision",
-        verbatim_quote="mode decision",
+        title=assertion,
+        assertion=assertion,
+        verbatim_quote=assertion,
         quote_event_id="raw-1",
         subject_name="Project X",
         subject_entity_type="Project",
@@ -152,7 +171,10 @@ def test_concurrent_workers_store_one_candidate(open_memory: OpenMemory) -> None
         created_at=datetime.now(UTC),
         session_id="s1",
     )
-    # Hold worker 1 between its check and its insert so worker 2 provably overlaps.
+
+
+def _race(first: Memory, second: Memory, one: list[Candidate], two: list[Candidate]) -> list[list[Candidate]]:
+    """Run two add_candidates calls with worker 1 held after each check so they overlap."""
     check = first.backend.find_duplicate_candidate
 
     def slow_check(*args: object) -> bool:
@@ -162,18 +184,48 @@ def test_concurrent_workers_store_one_candidate(open_memory: OpenMemory) -> None
 
     first.backend.find_duplicate_candidate = slow_check  # type: ignore[method-assign]
 
-    results: dict[str, list[Candidate]] = {}
+    results: dict[int, list[Candidate]] = {}
+    errors: list[BaseException] = []
 
-    def run(name: str, memory: Memory) -> None:
-        results[name] = memory.add_candidates([replace(base, id=str(uuid4()))])
+    def run(slot: int, memory: Memory, batch: list[Candidate]) -> None:
+        try:
+            results[slot] = memory.add_candidates(batch)
+        except BaseException as exc:  # surfaced below; a deadlock lands here
+            errors.append(exc)
 
-    t1 = threading.Thread(target=run, args=("first", first))
-    t2 = threading.Thread(target=run, args=("second", second))
+    t1 = threading.Thread(target=run, args=(1, first, one))
+    t2 = threading.Thread(target=run, args=(2, second, two))
     t1.start()
     time.sleep(0.1)
     t2.start()
     t1.join()
     t2.join()
+    assert errors == []
+    return [results[1], results[2]]
+
+
+def test_concurrent_workers_store_one_candidate(open_memory: OpenMemory) -> None:
+    first, second = open_memory(), open_memory()
+    base = _candidate("mode decision")
+
+    results = _race(first, second, [replace(base, id=str(uuid4()))], [replace(base, id=str(uuid4()))])
 
     assert len(first.list_candidates(session_id="s1")) == 1
-    assert sorted(len(v) for v in results.values()) == [0, 1]
+    assert sorted(len(v) for v in results) == [0, 1]
+
+
+def test_concurrent_reversed_batches_do_not_deadlock(open_memory: OpenMemory) -> None:
+    """Batches A/B and B/A used to take PostgreSQL advisory locks in opposite order (40P01)."""
+    first, second = open_memory(), open_memory()
+    a, b = _candidate("alpha decision"), _candidate("beta decision")
+
+    results = _race(
+        first,
+        second,
+        [replace(a, id=str(uuid4())), replace(b, id=str(uuid4()))],
+        [replace(b, id=str(uuid4())), replace(a, id=str(uuid4()))],
+    )
+
+    stored = sorted(c.assertion for c in first.list_candidates(session_id="s1"))
+    assert stored == ["alpha decision", "beta decision"]
+    assert sum(len(v) for v in results) == 2
