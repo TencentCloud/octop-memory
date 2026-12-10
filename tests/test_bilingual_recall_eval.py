@@ -1,6 +1,7 @@
 """Synthetic recall report checks and per-case regression guards."""
 
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -9,10 +10,10 @@ import pytest
 
 
 def _source_projects():
-    """Load the synthetic source ownership contract without a module-level evals import."""
-    from evals.recall.negative_cases import FACTS
-
-    return {source_id: project for source_id, project, _ in FACTS}
+    """Load the synthetic source ownership contract directly from the repository file."""
+    fixture_path = Path(__file__).resolve().parents[1] / "evals" / "recall" / "negative_cases.py"
+    namespace = runpy.run_path(str(fixture_path))
+    return {source_id: project for source_id, project, _ in namespace["FACTS"]}
 
 
 def _assert_positive_recall(row, expected, source_project):
@@ -134,7 +135,7 @@ def test_positive_guard_rejects_foreign_atom_and_accepts_rank_five(qid, expected
         "hits": [expected, foreign_id],
     }
     with pytest.raises(AssertionError, match="off-project hits"):
-        _assert_positive_recall(contaminated, expected)
+        _assert_positive_recall(contaminated, expected, source_project)
 
     valid_owners = dict(source_project)
     preceding_hits = [f"{qid}-same-project-{index}" for index in range(4)]
