@@ -1,4 +1,4 @@
-""""Synthetic recall report checks and per-case regression guards."""
+"""Synthetic recall report checks and per-case regression guards."""
 
 import json
 import subprocess
