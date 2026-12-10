@@ -5,14 +5,17 @@ import subprocess
 import sys
 from pathlib import Path
 
-from evals.recall.negative_cases import FACTS
 import pytest
 
 
-SOURCE_PROJECT = {source_id: project for source_id, project, _ in FACTS}
+def _source_projects():
+    """Load the synthetic source ownership contract without a module-level evals import."""
+    from evals.recall.negative_cases import FACTS
+
+    return {source_id: project for source_id, project, _ in FACTS}
 
 
-def _assert_positive_recall(row, expected, source_project=SOURCE_PROJECT):
+def _assert_positive_recall(row, expected, source_project):
     """Require the expected source in top five and reject every foreign-project hit."""
     qid = row["qid"]
     assert row["gold"] == expected
@@ -112,7 +115,7 @@ def test_positive_recall_top5(recall_report, qid, expected):
     """Each positive fixture must have only same-project hits, not just its gold hit."""
     matching = [row for row in recall_report["questions"] if row["qid"] == qid]
     assert len(matching) == 1
-    _assert_positive_recall(matching[0], expected)
+    _assert_positive_recall(matching[0], expected, _source_projects())
 
 
 @pytest.mark.parametrize(
@@ -128,8 +131,9 @@ def test_positive_recall_top5(recall_report, qid, expected):
 )
 def test_positive_guard_rejects_foreign_atom_and_accepts_rank_five(qid, expected):
     """Each positive guard catches a foreign Atom and permits a same-project rank-five hit."""
-    project = SOURCE_PROJECT[expected]
-    foreign_id = next(source_id for source_id, owner in SOURCE_PROJECT.items() if owner != project)
+    source_project = _source_projects()
+    project = source_project[expected]
+    foreign_id = next(source_id for source_id, owner in source_project.items() if owner != project)
     contaminated = {
         "qid": qid,
         "gold": expected,
@@ -138,7 +142,7 @@ def test_positive_guard_rejects_foreign_atom_and_accepts_rank_five(qid, expected
     with pytest.raises(AssertionError, match="off-project hits"):
         _assert_positive_recall(contaminated, expected)
 
-    valid_owners = dict(SOURCE_PROJECT)
+    valid_owners = dict(source_project)
     preceding_hits = [f"{qid}-same-project-{index}" for index in range(4)]
     valid_owners.update({source_id: project for source_id in preceding_hits})
     rank_five = {
