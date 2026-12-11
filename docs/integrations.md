@@ -35,6 +35,7 @@ Hosts provide identities, decide when to call, and manage background work; the l
 | Extract | `extract(session_id, incremental=True, promote=True, regen_pages=True)` runs synchronously outside the reply path; inspect `failure_reason` and each stage result |
 | Prompt injection | `recall(query, session_id=..., thread_id=..., manual_context=...)`; consume `rendered` or `snippets` |
 | Tool reads | `search(query, max_results=..., corpus=...)` returns `hits`; pass an actual returned path to `get(path, start=..., lines=...)` |
+| Checkpoint maintenance | Hold `memory.checkpoint_activity(thread_id)` for synchronous graph operations; asynchronous hosts use `async with memory.acheckpoint_activity(thread_id)` to drain accepted saver tasks and reject late child writes. On PG, `memory.checkpoint_maintenance(thread_id)` yields whether an exclusive guard was obtained; keep it across preview, backup and pruning. Verify thread ownership separately and upgrade every writer before enabling scheduled pruning. SQLite adds no database lock and still requires the host pause gate, but its async scope also drains accepted saver I/O. |
 | Close | Stop/wait for host-created tasks before releasing owned backend, checkpoint, and file-index resources |
 
 `Memory.search()` searches archived chat messages; `Memory.recall()` returns fact-backed leaves.
@@ -50,6 +51,35 @@ register an immediately returning enqueue callback with `set_manual_review_sched
 Explicit reconciliation uses `reconcile_manual_documents()`; `manual_context` is the actual chat snapshot, a distinct input.
 The public background-review entry point is available from 1.0.3; see
 [manual document governance](agent/PROJECT_MAP.md#manual-document-governance) for statuses/version checks.
+
+## Atom embeddings
+
+Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL). Set the named environment variable to the endpoint's key, or a placeholder for a local endpoint accepting unauthenticated requests. Enabling the feature sends the Atom assertion and search query to that endpoint. Supply the model's actual output dimension. This example uses a multilingual model served on a local OpenAI-compatible endpoint.
+
+```json
+{
+  "embedding": {
+    "enabled": true,
+    "base_url": "http://127.0.0.1:11434/v1",
+    "model": "bge-m3",
+    "dimensions": 1024,
+    "api_key_env": "EMBEDDING_API_KEY",
+    "directory": "~/.octop-memory/chroma",
+    "min_similarity": 0.59
+  }
+}
+```
+
+Pass the inner object as `Memory(..., embedding_config=config["embedding"])` in Python. The CLI and built-in MCP read the top-level section. Search through `MemoryService.recall()` or MCP `memory_search`; a returned path opens with `memory_get`. Call `memory.close()` when the host releases its instance.
+
+Use the same database and namespace as the service for maintenance. For PostgreSQL, replace `--db ./example.db` with `--backend postgres --dsn "$TEST_POSTGRES_DSN"` pointing at the intended database.
+
+```sh
+octop-memory --config config.json --namespace example --db ./example.db db sync-embeddings --status
+octop-memory --config config.json --namespace example --db ./example.db db sync-embeddings --batch-size 128
+```
+
+New writes update the projection after relational commit. After an import, restore, outage or interrupted rebuild, rerun the sync and inspect pending, failed and stale counts. Each batch skips persisted fingerprints already current. Use one process to write a local Chroma directory at a time. Stop its MCP service before running the standalone repair CLI against that directory. To change models, build and verify the new generation with the new config, then restart the service with that config. Explicitly bump `revision` when replacing weights under the same model name. To disable semantic recall, set `enabled` to false and reopen the instance. An explicit search allows 1500 ms for the vector stage by default. Adjust `query_budget_ms` for the endpoint. Automatic prefetch retains its 200 ms total budget and may return only keyword hits on a slow model response. Tune `min_similarity` with labeled retrieval and no-answer cases for the selected model.
 
 ## JSON-RPC bridge
 
@@ -92,6 +122,8 @@ Use Python 3.12+ and SQLite with FTS5. Host requirements follow the
 Hermes needs v0.10.0+ with `MemoryProvider`; installation instructions are not acceptance of every later host version.
 
 ## Terminal clients
+
+Antigravity users can run `octop-memory-harness install --terminals antigravity --url https://<memory-host>/mcp/` with `OCTOP_MEMORY_TOKEN` set. The global entry goes in `~/.gemini/config/mcp_config.json`. With `--project <dir>`, the workspace `.agents/mcp_config.json` launches a local Python stdio relay. It reads the endpoint and token from the user directory and forwards MCP messages over HTTP. Reopen the project, call `memory_search`, then pass a hit’s `path` to `memory_get`. Embedding settings belong to the serving process. Use the same scope on uninstall.
 
 `plugins/harness` installs recall and capture hooks for Claude Code, Codex, Cursor, Kiro, and DSH. The distribution name is `octop-memory-harness`. Each terminal installation calls the memory MCP endpoint with its own space token. It does not open a local memory database and does not embed a credential in the repository.
 

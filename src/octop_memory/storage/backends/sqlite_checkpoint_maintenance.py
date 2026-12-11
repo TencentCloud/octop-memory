@@ -83,6 +83,22 @@ class CheckpointMessageSnapshot:
     blobs: dict[str, tuple[str, bytes]]
 
 
+def replay_checkpoint_messages(
+    saver: CompactSqliteSaver, thread: str, cid: str, channel: DeltaChannel[list[Any]]
+) -> Any:
+    from langgraph._internal._typing import MISSING
+    from langgraph.checkpoint.serde.types import _DeltaSnapshot
+
+    # A separate reader lock sees the caller's transaction without reentering the writer.
+    reader = SqliteSaver(saver.conn, serde=saver.serde)
+    reader.is_setup = True
+    config: RunnableConfig = {"configurable": {"thread_id": thread, "checkpoint_ns": "", "checkpoint_id": cid}}
+    history = reader.get_delta_channel_history(config=config, channels=["messages"])["messages"]
+    messages = channel.from_checkpoint(history.get("seed", MISSING))
+    messages.replay_writes(history["writes"])
+    return _DeltaSnapshot(messages.get())
+
+
 def prepare_checkpoint_message_snapshots(
     cur: sqlite3.Cursor,
     saver: CompactSqliteSaver,
@@ -91,13 +107,6 @@ def prepare_checkpoint_message_snapshots(
     channel: DeltaChannel[list[Any]],
 ) -> list[CheckpointMessageSnapshot]:
     """Replay through a reader on the caller's locked SQLite transaction."""
-    from langgraph._internal._typing import MISSING
-    from langgraph.checkpoint.serde.types import _DeltaSnapshot
-
-    # A separate saver lock avoids reentering the writer. Its read cursors
-    # neither start nor commit a transaction and can see the same snapshot.
-    reader = SqliteSaver(saver.conn, serde=saver.serde)
-    reader.is_setup = True
     snapshots = []
     for cid in checkpoint_ids:
         row = cur.execute(
@@ -107,11 +116,7 @@ def prepare_checkpoint_message_snapshots(
         if row is None:
             raise ValueError("Missing checkpoint at the message snapshot boundary")
         checkpoint = saver.serde.loads_typed(row)
-        config: RunnableConfig = {"configurable": {"thread_id": thread, "checkpoint_ns": "", "checkpoint_id": cid}}
-        history = reader.get_delta_channel_history(config=config, channels=["messages"])["messages"]
-        messages = channel.from_checkpoint(history.get("seed", MISSING))
-        messages.replay_writes(history["writes"])
-        checkpoint["channel_values"]["messages"] = _DeltaSnapshot(messages.get())
+        checkpoint["channel_values"]["messages"] = replay_checkpoint_messages(saver, thread, cid, channel)
         if saver.compact:
             kind, payload, blobs = saver.codec.encode(checkpoint)
         else:

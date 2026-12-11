@@ -13,10 +13,18 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Added
 
+- Antigravity can search a memory space and read back the matching Atom through MCP. The terminal installer supports global and project-scoped registration.
+- Python, the CLI, and the standalone MCP server can enable semantic Atom search with OpenAI-compatible embeddings and persistent Chroma. Use `db sync-embeddings` to index existing Atoms stored in SQLite or PostgreSQL.
 - Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
+
+### Changed
+
+- Added cooperative checkpoint guards (`Memory.checkpoint_activity(thread_id)`, `acheckpoint_activity(thread_id)`, and `checkpoint_maintenance(thread_id)`). PostgreSQL uses advisory locks; SQLite uses an in-process shared/exclusive lease plus a sidecar file lock for cooperating processes sharing the database file. Guards span from the first restore read through accepted background saver I/O, and maintenance skips busy threads. `backup_postgres_checkpoints(..., thread_id=...)` exports a single verified thread. Async activity scopes drain accepted saver I/O on cancellation and reject late writes from ended scopes on both backends.
 
 ### Fixed
 
+- SQLite threads with task-scoped subgraphs can now materialize the latest root checkpoint as an independent message snapshot before pruning older root ancestors and completed task subgraphs. Completion checks replay non-list message channels instead of treating `_DeltaSnapshot` or pending deltas as unfinished. Added `read_checkpoint_messages` (raising `CheckpointMessageError` on broken/cyclic ancestry or undecodable payloads) and `CHECKPOINT_RETENTION_CAPABILITY = 2`.
+- PostgreSQL checkpoint forks from retained history points now use native versions instead of sharing integer blob keys across messages and file state. Backup, check, and VACUUM locate checkpoint tables using the saver's connection configuration. SQLite pruning preserves persistent and unrecognized subgraphs, and both backends recognize snapshotted DeltaChannel final replies.
 - Terminal hooks now decode the declared JSON/SSE format and correlate JSON-RPC replies, including notifications, primers and multiline events. Comments, malformed bodies, missing/other request IDs and RPC/tool failures cannot advance either upload path's saved progress.
 
 ## [1.0.8] - 2026-12-02
