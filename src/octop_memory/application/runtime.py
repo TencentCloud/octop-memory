@@ -39,6 +39,7 @@ from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
 from octop_memory.pipeline.recall import recall_for_prompt
 from octop_memory.pipeline.recall.cache import RecallCache
+from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
 from octop_memory.storage.backends import SearchIndexUpgradeRequired
@@ -239,7 +240,7 @@ class MemoryRuntime:
             "host_files": self._host_files.stats(),
         }
 
-    def memory_search(self, params: dict[str, Any]) -> dict[str, Any]:
+    def memory_search(self, params: dict[str, Any], *, active_search: bool = False) -> dict[str, Any]:
         """Run multi-source recall and return ``memory_search``-shaped hits.
 
         OpenClaw schema (memory-core/index.ts MemorySearchSchema), plus
@@ -306,12 +307,19 @@ class MemoryRuntime:
             if not atom_only and raw_policy != "never" and not self._memory.raw_search_index_ready():
                 upgrade_hint = str(SearchIndexUpgradeRequired())
                 raw_policy = "never"
+            # Tool callers may wait for network inference. Automatic prefetch
+            # keeps the prompt path's original deadline, including when atomOnly.
+            budget_ms = DEFAULT_TOTAL_BUDGET_MS
+            managed = self._memory.managed_embedding
+            if managed is not None and (active_search or not atom_only):
+                budget_ms += managed.query_budget_ms
             result = recall_for_prompt(
                 self._memory,
                 query,
                 thread_id=thread_id,
                 limit=max_results * 3,
                 cache=self._recall_cache,
+                total_budget_ms=budget_ms,
                 raw_policy=raw_policy,
                 atom_only=atom_only,
                 min_token_coverage=_coerce_ratio(recall_cfg.get("min_token_coverage")),

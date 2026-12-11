@@ -4,7 +4,7 @@ This module renders the installer scripts; the ``octop-memory-harness`` CLI runs
 locally, so the credential is an MCP token issued for this installation passed in by the person running it, never fetched::
 
     octop-memory-harness install --url https://<memory-host>/mcp/ --token omcp_…
-    #   → 检测到：1) Claude Code  2) Kiro  3) DSH  4) Codex  5) Cursor
+    #   → 检测到：1) Claude Code  2) Kiro  3) DSH  4) Codex  5) Cursor  6) Antigravity
     #   → 要配置哪些？   MCP token: ****（不回显）
 
 Windows uses the native PowerShell installer (no Git Bash, no ``.cmd`` shim); the CLI
@@ -78,7 +78,7 @@ _DSH_NATIVE_PACKAGE = "dsh-octop-memory@^0.1.7"
 _DSH_NATIVE_NAME = "dsh-octop-memory"
 """插件目录名、package.json 包名、cordis.patch.yml 行 id、dsh.profile.bundles 名（同一个）。"""
 
-TERMINALS: tuple[str, ...] = ("claude-code", "kiro", "dsh", "codex", "cursor")
+TERMINALS: tuple[str, ...] = ("claude-code", "kiro", "dsh", "codex", "cursor", "antigravity")
 """Terminals this installer knows how to configure."""
 
 # Owned by each terminal, so no cross-terminal directory is invented.
@@ -235,7 +235,10 @@ def _codex_owns_hook(value, scripts_dir):
 '''
 
 
-_MERGE_PY = _CODEX_TOML_PY + '''
+_ANTIGRAVITY_PY = Path(__file__).with_name("antigravity.py").read_text(encoding="utf-8") + "\n"
+
+_AGY_RELAY = Path(__file__).with_name("antigravity_stdio.py").read_text(encoding="utf-8")
+_MERGE_PY = f"AGY_RELAY = {_AGY_RELAY!r}\n" + _ANTIGRAVITY_PY + _CODEX_TOML_PY + '''
 import base64
 import hashlib
 import json
@@ -1422,12 +1425,14 @@ print(f"· {terminal}")
     "dsh": do_dsh,
     "codex": do_codex,
     "cursor": do_cursor,
+    "antigravity": lambda: configure_antigravity(PROJECT_DIR, ENTRY_URL, TOKEN, AGY_RELAY),
 }[terminal]()
 
-print("  · hook 角色：用户提交时召回（CC / Codex 的 UserPromptSubmit，Cursor 的 beforeSubmitPrompt）；")
-print("    回合结束时上报会话 transcript（Stop / Cursor 的 stop）")
-print(f"  · hooks 直连 {HOOK_URL}；客户端 MCP 条目 {ENTRY_URL}（只用 Authorization: Bearer <MCP token>）")
-print("  · DSH 用原生插件 dsh-octop-memory 在进程内召回/上报（不装 hooks 桥接）")
+if terminal != "antigravity":
+    print("  · hook 角色：用户提交时召回（CC / Codex 的 UserPromptSubmit，Cursor 的 beforeSubmitPrompt）；")
+    print("    回合结束时上报会话 transcript（Stop / Cursor 的 stop）")
+    print(f"  · hooks 直连 {HOOK_URL}；客户端 MCP 条目 {ENTRY_URL}（只用 Authorization: Bearer <MCP token>）")
+    print("  · DSH 用原生插件 dsh-octop-memory 在进程内召回/上报（不装 hooks 桥接）")
 print("  · octop memory 接入完成（可重复执行，不会影响其它 MCP/hook 条目）")
 '''.strip()
 
@@ -1537,12 +1542,13 @@ CODEX_DIR='{HOOKS_DIRS["codex"]}'
 CURSOR_DIR='{HOOKS_DIRS["cursor"]}'
 
 # ---- 1) 检测本机装了哪些终端（目录或命令任一命中）
-have_claude=0; have_kiro=0; have_dsh=0; have_codex=0; have_cursor=0
+have_claude=0; have_kiro=0; have_dsh=0; have_codex=0; have_cursor=0; have_agy=0
 {{ [ -e "$HOME/.claude.json" ] || [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1; }} && have_claude=1
 {{ [ -d "$HOME/.kiro" ] || command -v kiro >/dev/null 2>&1; }} && have_kiro=1
 {{ [ -d "$HOME/.dsh" ] || command -v dsh >/dev/null 2>&1; }} && have_dsh=1
 {{ [ -d "$HOME/.codex" ] || command -v codex >/dev/null 2>&1; }} && have_codex=1
 {{ [ -d "$HOME/.cursor" ] || command -v cursor >/dev/null 2>&1; }} && have_cursor=1
+{{ [ -d "$HOME/.gemini/antigravity" ] || [ -d "$HOME/.gemini/antigravity-cli" ] || [ -d "$HOME/.gemini/antigravity-ide" ] || command -v agy >/dev/null 2>&1; }} && have_agy=1
 
 DETECTED=''
 [ "$have_claude" = 1 ] && DETECTED="$DETECTED claude-code"
@@ -1550,6 +1556,7 @@ DETECTED=''
 [ "$have_dsh" = 1 ] && DETECTED="$DETECTED dsh"
 [ "$have_codex" = 1 ] && DETECTED="$DETECTED codex"
 [ "$have_cursor" = 1 ] && DETECTED="$DETECTED cursor"
+[ "$have_agy" = 1 ] && DETECTED="$DETECTED antigravity"
 [ -n "$DETECTED" ] || DETECTED='claude-code'
 
 echo "octop memory 接入 → {mcp_url}"
@@ -1559,6 +1566,7 @@ echo "检测到："
 [ "$have_dsh" = 1 ] && echo "  3) DSH　　　　（装原生插件 dsh-octop-memory，进程内召回/上报）"
 [ "$have_codex" = 1 ] && echo "  4) Codex　　　（hook 装到 ~/.codex/hooks，配置写 ~/.codex/config.toml）"
 [ "$have_cursor" = 1 ] && echo "  5) Cursor　　　（hook 装到 ~/.cursor/hooks，配置写 ~/.cursor/hooks.json）"
+[ "$have_agy" = 1 ] && echo "  6) Antigravity　（MCP）"
 
 # 有 controlling tty 才交互：curl | sh 时 stdin 是脚本本身，读它会把脚本吃掉；
 # 没有 tty（CI/cron）时依赖环境变量，缺什么就明确报错而不是盲读 stdin。
@@ -1583,11 +1591,11 @@ if [ -z "$TERMINALS" ] && [ "$HAS_TTY" = 1 ]; then
   TERMINALS="$(ask "请选择一个终端（名称或编号，默认 $_first）: " "$_first")"
   case "$TERMINALS" in
     1) TERMINALS=claude-code ;; 2) TERMINALS=kiro ;; 3) TERMINALS=dsh ;;
-    4) TERMINALS=codex ;; 5) TERMINALS=cursor ;;
+    4) TERMINALS=codex ;; 5) TERMINALS=cursor ;; 6) TERMINALS=antigravity ;;
   esac
 fi
 case "$TERMINALS" in
-  claude-code|kiro|dsh|codex|cursor) ;;
+  claude-code|kiro|dsh|codex|cursor|antigravity) ;;
   *) echo "每枚 token 只安装到一个终端，请用 --terminals 指定一个终端名称。" >&2; exit 1 ;;
 esac
 
@@ -1730,7 +1738,7 @@ echo "  · 重开终端/IDE（Kiro 重载 hooks；Codex 首次需在 codex 里�
 """
 
 
-_UNINSTALL_PY = _CODEX_TOML_PY + r'''
+_UNINSTALL_PY = _ANTIGRAVITY_PY + _CODEX_TOML_PY + r'''
 import hashlib
 import json
 import os
@@ -2287,6 +2295,7 @@ for terminal in os.environ["OCTOP_TERMINALS"].split(","):
         "dsh": undo_dsh,
         "codex": undo_codex,
         "cursor": undo_cursor,
+        "antigravity": lambda: configure_antigravity(PROJECT_DIR),
     }[terminal]()
 
 print("  · octop memory 卸载完成（可重复执行；服务端已有记忆不会删除）")
@@ -2318,12 +2327,13 @@ DSH_DIR='{HOOKS_DIRS["dsh"]}'
 CODEX_DIR='{HOOKS_DIRS["codex"]}'
 CURSOR_DIR='{HOOKS_DIRS["cursor"]}'
 
-have_claude=0; have_kiro=0; have_dsh=0; have_codex=0; have_cursor=0
+have_claude=0; have_kiro=0; have_dsh=0; have_codex=0; have_cursor=0; have_agy=0
 {{ [ -e "$HOME/.claude.json" ] || [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1; }} && have_claude=1
 {{ [ -d "$HOME/.kiro" ] || command -v kiro >/dev/null 2>&1; }} && have_kiro=1
 {{ [ -d "$HOME/.dsh" ] || command -v dsh >/dev/null 2>&1; }} && have_dsh=1
 {{ [ -d "$HOME/.codex" ] || command -v codex >/dev/null 2>&1; }} && have_codex=1
 {{ [ -d "$HOME/.cursor" ] || command -v cursor >/dev/null 2>&1; }} && have_cursor=1
+{{ [ -d "$HOME/.gemini/antigravity" ] || [ -d "$HOME/.gemini/antigravity-cli" ] || [ -d "$HOME/.gemini/antigravity-ide" ] || command -v agy >/dev/null 2>&1; }} && have_agy=1
 
 DETECTED=''
 [ "$have_claude" = 1 ] && DETECTED="$DETECTED claude-code"
@@ -2331,6 +2341,7 @@ DETECTED=''
 [ "$have_dsh" = 1 ] && DETECTED="$DETECTED dsh"
 [ "$have_codex" = 1 ] && DETECTED="$DETECTED codex"
 [ "$have_cursor" = 1 ] && DETECTED="$DETECTED cursor"
+[ "$have_agy" = 1 ] && DETECTED="$DETECTED antigravity"
 [ -n "$DETECTED" ] || DETECTED='cursor'
 
 echo "octop memory 卸载"
@@ -2340,6 +2351,7 @@ echo "检测到："
 [ "$have_dsh" = 1 ] && echo "  3) DSH　　　　（清原生插件 + profile 登记 + ~/.dsh/hooks 桥接/preset）"
 [ "$have_codex" = 1 ] && echo "  4) Codex　　　（清 ~/.codex/hooks + config.toml 中的 octop hooks）"
 [ "$have_cursor" = 1 ] && echo "  5) Cursor　　　（清 ~/.cursor/hooks + hooks.json；顺带去掉 mcp.json 里的 octop-memory*）"
+[ "$have_agy" = 1 ] && echo "  6) Antigravity　（MCP）"
 
 HAS_TTY=0
 if (true </dev/tty) 2>/dev/null; then HAS_TTY=1; fi
@@ -2354,6 +2366,7 @@ if [ -z "$TERMINALS" ] && [ "$HAS_TTY" = 1 ]; then
     [ "$have_dsh" = 1 ] && set -- "$@" "dsh|DSH"
     [ "$have_codex" = 1 ] && set -- "$@" "codex|Codex"
     [ "$have_cursor" = 1 ] && set -- "$@" "cursor|Cursor"
+    [ "$have_agy" = 1 ] && set -- "$@" "antigravity|Antigravity"
     _picked="$(python3 - "$@" 2>/dev/null <<'OCTOP_SELECT'
 {_SELECT_PY}
 OCTOP_SELECT
@@ -2383,6 +2396,7 @@ OCTOP_SELECT
                 3) _add="$([ "$have_dsh" = 1 ] && echo dsh)" ;;
                 4) _add="$([ "$have_codex" = 1 ] && echo codex)" ;;
                 5) _add="$([ "$have_cursor" = 1 ] && echo cursor)" ;;
+                6) _add="$([ "$have_agy" = 1 ] && echo antigravity)" ;;
                 *) _add='' ;;
               esac
               if [ -z "$_add" ]; then
@@ -2527,10 +2541,12 @@ if ($PSVersionTable.PSVersion.Major -lt 5) { throw '需要 PowerShell 5.1 或更
   $haveCodex = (Test-Path (Join-Path $HOME '.codex')) -or (Test-Terminal 'codex')
   $haveCursor = (Test-Path (Join-Path $HOME '.cursor')) -or (Test-Terminal 'cursor')
 
-  # 固定槽位与 POSIX 安装器一致：1 Claude Code 2 Kiro 3 DSH 4 Codex 5 Cursor
-  $slotName = @{ 1 = 'claude-code'; 2 = 'kiro'; 3 = 'dsh'; 4 = 'codex'; 5 = 'cursor' }
-  $slotDetected = @{ 1 = $haveClaude; 2 = $haveKiro; 3 = $haveDsh; 4 = $haveCodex; 5 = $haveCursor }
+  # 固定槽位与 POSIX 安装器一致：1 Claude Code 2 Kiro 3 DSH 4 Codex 5 Cursor 6 Antigravity
+  $haveAgy = (Test-Path (Join-Path $HOME '.gemini/antigravity')) -or (Test-Path (Join-Path $HOME '.gemini/antigravity-cli')) -or (Test-Path (Join-Path $HOME '.gemini/antigravity-ide')) -or (Test-Terminal 'agy')
+  $slotName = @{ 1 = 'claude-code'; 2 = 'kiro'; 3 = 'dsh'; 4 = 'codex'; 5 = 'cursor'; 6 = 'antigravity' }
+  $slotDetected = @{ 1 = $haveClaude; 2 = $haveKiro; 3 = $haveDsh; 4 = $haveCodex; 5 = $haveCursor; 6 = $haveAgy }
   $slotHint = @{
+    6 = 'Antigravity　（MCP）'
     1 = 'Claude Code　（hook 装到 ~/.claude/hooks-events）'
     2 = 'Kiro　（hook 装到 ~/.kiro/hooks）'
     3 = 'DSH　（装原生插件 dsh-octop-memory，进程内召回/上报）'
@@ -2538,12 +2554,12 @@ if ($PSVersionTable.PSVersion.Major -lt 5) { throw '需要 PowerShell 5.1 或更
     5 = 'Cursor　（hook 装到 ~/.cursor/hooks，配置写 ~/.cursor/hooks.json）'
   }
   $detected = @()
-  foreach ($key in 1, 2, 3, 4, 5) { if ($slotDetected[$key]) { $detected += $slotName[$key] } }
+  foreach ($key in 1, 2, 3, 4, 5, 6) { if ($slotDetected[$key]) { $detected += $slotName[$key] } }
   if ($detected.Count -eq 0) { $detected = @('claude-code') }
 
   Write-Host "octop memory 接入 → $URL"
   Write-Host '检测到：'
-  foreach ($key in 1, 2, 3, 4, 5) {
+  foreach ($key in 1, 2, 3, 4, 5, 6) {
     if ($slotDetected[$key]) { Write-Host ("  {0}) {1}" -f $key, $slotHint[$key]) }
   }
 
@@ -2553,7 +2569,7 @@ if ($PSVersionTable.PSVersion.Major -lt 5) { throw '需要 PowerShell 5.1 或更
   if (-not $terminals -and $interactive) {
     $pick = Read-Host "请选择一个终端（名称或编号，默认 $($detected[0])）"
     if (-not $pick) { $terminals = $detected[0] }
-    elseif ($pick -match '^[1-5]$') { $terminals = $slotName[[int]$pick] }
+    elseif ($pick -match '^[1-6]$') { $terminals = $slotName[[int]$pick] }
     else { $terminals = $pick }
   }
   if ($terminals -cnotin $slotName.Values) {
@@ -2815,9 +2831,11 @@ if ($PSVersionTable.PSVersion.Major -lt 5) { throw '需要 PowerShell 5.1 或更
   $haveCodex = (Test-Path (Join-Path $HOME '.codex')) -or (Test-Terminal 'codex')
   $haveCursor = (Test-Path (Join-Path $HOME '.cursor')) -or (Test-Terminal 'cursor')
 
-  $slotName = @{ 1 = 'claude-code'; 2 = 'kiro'; 3 = 'dsh'; 4 = 'codex'; 5 = 'cursor' }
-  $slotDetected = @{ 1 = $haveClaude; 2 = $haveKiro; 3 = $haveDsh; 4 = $haveCodex; 5 = $haveCursor }
+  $haveAgy = (Test-Path (Join-Path $HOME '.gemini/antigravity')) -or (Test-Path (Join-Path $HOME '.gemini/antigravity-cli')) -or (Test-Path (Join-Path $HOME '.gemini/antigravity-ide')) -or (Test-Terminal 'agy')
+  $slotName = @{ 1 = 'claude-code'; 2 = 'kiro'; 3 = 'dsh'; 4 = 'codex'; 5 = 'cursor'; 6 = 'antigravity' }
+  $slotDetected = @{ 1 = $haveClaude; 2 = $haveKiro; 3 = $haveDsh; 4 = $haveCodex; 5 = $haveCursor; 6 = $haveAgy }
   $slotHint = @{
+    6 = 'Antigravity　（MCP）'
     1 = 'Claude Code　（清 ~/.claude/hooks-events + settings/MCP）'
     2 = 'Kiro　（清 ~/.kiro/hooks + MCP）'
     3 = 'DSH　（清原生插件 + profile 登记 + ~/.dsh/hooks 桥接/preset）'
@@ -2825,12 +2843,12 @@ if ($PSVersionTable.PSVersion.Major -lt 5) { throw '需要 PowerShell 5.1 或更
     5 = 'Cursor　（清 ~/.cursor/hooks + hooks.json）'
   }
   $detected = @()
-  foreach ($key in 1, 2, 3, 4, 5) { if ($slotDetected[$key]) { $detected += $slotName[$key] } }
+  foreach ($key in 1, 2, 3, 4, 5, 6) { if ($slotDetected[$key]) { $detected += $slotName[$key] } }
   if ($detected.Count -eq 0) { $detected = @('cursor') }
 
   Write-Host 'octop memory 卸载'
   Write-Host '检测到：'
-  foreach ($key in 1, 2, 3, 4, 5) {
+  foreach ($key in 1, 2, 3, 4, 5, 6) {
     if ($slotDetected[$key]) { Write-Host ("  {0}) {1}" -f $key, $slotHint[$key]) }
   }
 
@@ -2865,7 +2883,7 @@ if ($PSVersionTable.PSVersion.Major -lt 5) { throw '需要 PowerShell 5.1 或更
         }
       }
       if ($chosen.Count -gt 0) { $terminals = ($chosen -join ',') }
-      else { Write-Host '  ! 没有选中任何终端，请重选（1-5，或 a=全部）' -ForegroundColor Yellow }
+      else { Write-Host '  ! 没有选中任何终端，请重选（1-6，或 a=全部）' -ForegroundColor Yellow }
     }
   }
   if (-not $terminals) { throw '没有可卸载的终端：非交互请先设 $env:OCTOP_TERMINALS=cursor' }
