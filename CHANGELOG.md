@@ -25,6 +25,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 - SQLite threads with task-scoped subgraphs can now materialize the latest root checkpoint as an independent message snapshot before pruning older root ancestors and completed task subgraphs. Completion checks replay non-list message channels instead of treating `_DeltaSnapshot` or pending deltas as unfinished. Added `read_checkpoint_messages` (raising `CheckpointMessageError` on broken/cyclic ancestry or undecodable payloads) and `CHECKPOINT_RETENTION_CAPABILITY = 2`.
 - PostgreSQL checkpoint forks from retained history points now use native versions instead of sharing integer blob keys across messages and file state. Backup, check, and VACUUM locate checkpoint tables using the saver's connection configuration. SQLite pruning preserves persistent and unrecognized subgraphs, and both backends recognize snapshotted DeltaChannel final replies.
+- Terminal hooks now decode the declared JSON/SSE format and correlate JSON-RPC replies, including notifications, primers and multiline events. Comments, malformed bodies, missing/other request IDs and RPC/tool failures cannot advance either upload path's saved progress.
 
 ## [1.0.8] - 2026-12-02
 

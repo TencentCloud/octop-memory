@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
+import threading
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 LIB = PLUGIN_ROOT / "octopmemory_harness" / "hook_scripts" / "lib"
@@ -241,3 +247,278 @@ def test_partial_trailing_line_is_not_consumed(monkeypatch, tmp_path, capsys):
         (json.dumps({"line": "b"}) + "\n").encode()
     )
     assert payload["offset"] == consumed
+
+
+_RPC_REPLY = {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"accepted": 1}}}
+_RPC_NOTICE = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "working"}}
+_RPC_ERROR = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "Synthetic failure"}}
+_RPC_TOOL_ERROR = {
+    **_RPC_REPLY,
+    "result": {
+        "isError": True,
+        "structuredContent": {"accepted": 99},
+        "content": [{"type": "text", "text": "rejected"}],
+    },
+}
+
+
+def _sse(*messages, newline="\n", space=" "):
+    return "".join(
+        f"event: message{newline}data:{space}{json.dumps(message)}{newline}{newline}" for message in messages
+    )
+
+
+def _rpc_case(wire, expected, *, id, content_type="text/event-stream"):
+    return pytest.param(wire, expected, content_type, id=id)
+
+
+def _rpc_wire_cases():
+    foreign = {**_RPC_REPLY, "id": 2}
+    foreign["result"] = {"structuredContent": {"accepted": 99}}
+    multiline = "\n".join(f"data: {line}" for line in json.dumps(_RPC_REPLY, indent=2).splitlines()) + "\n\n"
+    return [
+        _rpc_case(json.dumps(_RPC_REPLY), _RPC_REPLY, id="json", content_type="application/json"),
+        _rpc_case(
+            json.dumps({"id": 1, "result": _RPC_REPLY["result"]}),
+            None,
+            id="json-without-rpc-version",
+            content_type="application/json",
+        ),
+        _rpc_case(_sse({"id": 1, "result": _RPC_REPLY["result"]}), None, id="event-without-rpc-version"),
+        _rpc_case(json.dumps(_RPC_REPLY), None, id="sse-json-without-data"),
+        _rpc_case(json.dumps(_RPC_REPLY), None, id="unsupported-content-type", content_type="text/plain"),
+        _rpc_case(json.dumps(_RPC_REPLY), None, id="missing-content-type", content_type=None),
+        _rpc_case(
+            _sse(_RPC_REPLY), _RPC_REPLY, id="sse-content-parameters", content_type="Text/Event-Stream; charset=utf-8"
+        ),
+        _rpc_case(
+            " \n\t" + json.dumps(_RPC_REPLY) + "\r\n", _RPC_REPLY, id="json-whitespace", content_type="application/json"
+        ),
+        _rpc_case("\ufeff" + json.dumps(_RPC_REPLY), _RPC_REPLY, id="json-bom", content_type="application/json"),
+        _rpc_case(": " + json.dumps(_RPC_REPLY) + "\n\n", None, id="comment-only"),
+        _rpc_case(
+            "noise " + json.dumps(_RPC_REPLY) + " trailing", None, id="wrapped-json", content_type="application/json"
+        ),
+        _rpc_case(json.dumps(_ok(1)), None, id="idless-json-success", content_type="application/json"),
+        _rpc_case(
+            json.dumps({"jsonrpc": "2.0", "error": _RPC_ERROR["error"]}),
+            {"jsonrpc": "2.0", "error": _RPC_ERROR["error"]},
+            id="idless-json-error",
+            content_type="application/json",
+        ),
+        _rpc_case(_sse(_RPC_REPLY), _RPC_REPLY, id="single-event"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_REPLY), _RPC_REPLY, id="notice-before-reply"),
+        _rpc_case("id: prime\ndata:\n\n" + _sse(_RPC_REPLY), _RPC_REPLY, id="empty-primer"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_REPLY, space=""), _RPC_REPLY, id="no-field-space"),
+        _rpc_case(multiline, _RPC_REPLY, id="multiline-data"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_REPLY, newline="\r\n"), _RPC_REPLY, id="crlf"),
+        _rpc_case("\ufeff: heartbeat\r\r" + _sse(_RPC_NOTICE, _RPC_REPLY, newline="\r"), _RPC_REPLY, id="bom-cr"),
+        _rpc_case(_sse(foreign, _RPC_REPLY), _RPC_REPLY, id="foreign-id"),
+        _rpc_case(_sse({**foreign, "id": "1"}, _RPC_REPLY), _RPC_REPLY, id="string-id"),
+        _rpc_case(_sse({**foreign, "id": True}, _RPC_REPLY), _RPC_REPLY, id="boolean-id"),
+        _rpc_case(_sse({"jsonrpc": "2.0", "id": 1, "method": "ping"}, _RPC_REPLY), _RPC_REPLY, id="server-request"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_ERROR), _RPC_ERROR, id="rpc-error"),
+        _rpc_case(_sse(_RPC_NOTICE, _RPC_TOOL_ERROR), _RPC_TOOL_ERROR, id="tool-error"),
+        _rpc_case(_sse({**_RPC_ERROR, "id": None}), {**_RPC_ERROR, "id": None}, id="null-id-error"),
+        _rpc_case("data: heartbeat\n\n" + _sse(_RPC_REPLY), _RPC_REPLY, id="non-json-event"),
+        _rpc_case("data: " + json.dumps(_RPC_REPLY), _RPC_REPLY, id="legacy-eof"),
+        _rpc_case(_sse(foreign), None, id="missing-correlated-reply"),
+        _rpc_case(json.dumps(foreign), None, id="foreign-json-reply", content_type="application/json"),
+        _rpc_case(
+            json.dumps({**_RPC_REPLY, "error": None}),
+            None,
+            id="ambiguous-result-and-error",
+            content_type="application/json",
+        ),
+    ]
+
+
+@pytest.fixture
+def rpc_endpoint(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    state = SimpleNamespace(wire="", requests=[], content_type="text/event-stream")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            state.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            response = state.wire.encode("utf-8")
+            self.send_response(200)
+            if state.content_type is not None:
+                self.send_header("Content-Type", state.content_type)
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, *_args):
+            return
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        worker.start()
+        state.url = f"http://127.0.0.1:{server.server_port}/mcp/"
+        try:
+            yield state
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+@pytest.mark.parametrize("client", ["python", "javascript"])
+@pytest.mark.parametrize(("wire", "expected", "content_type"), _rpc_wire_cases())
+def test_rpc_response_selects_the_correlated_reply(tmp_path, rpc_endpoint, client, wire, expected, content_type):
+    rpc_endpoint.wire = wire
+    rpc_endpoint.content_type = content_type
+    if client == "python":
+        status, parsed = octop_ingest._post(
+            rpc_endpoint.url,
+            octop_ingest._headers({"token": "synthetic-token"}),
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
+        )
+        assert status == 200
+        if expected is None:
+            assert not octop_ingest._tool_ok(parsed)
+        else:
+            assert parsed == expected
+    else:
+        node = shutil.which("node")
+        if node is None:
+            pytest.skip("Node.js is required for the JavaScript hook transport")
+        library = tmp_path / "hooks" / "lib" / "octop-memory-client.mjs"
+        library.parent.mkdir(parents=True)
+        shutil.copyfile(LIB / library.name, library)
+        script = """
+            const client = await import(process.argv[1]);
+            const result = await client.rpc({endpoint: process.argv[2], token: 'synthetic-token'}, 'tools/call', {});
+            console.log(JSON.stringify(result));
+        """
+        response = subprocess.run(
+            [node, "--input-type=module", "-e", script, library.as_uri(), rpc_endpoint.url],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        result = json.loads(response.stdout)
+        succeeded = expected is not None and "error" not in expected and not expected.get("result", {}).get("isError")
+        assert result["ok"] is succeeded
+        assert result["status"] == 200
+        # Fetch decodes and removes a leading UTF-8 BOM before rpc() sees the text.
+        assert result["raw"] == wire.removeprefix("\ufeff")
+        if expected is None:
+            assert result["detail"] == {}
+            assert result["error"]
+        elif "error" in expected:
+            assert result["error"] == "Synthetic failure"
+        elif expected["result"].get("isError"):
+            assert result["detail"] == {"accepted": 99}
+            assert result["error"]
+        else:
+            assert result["detail"] == {"accepted": 1}
+    assert len(rpc_endpoint.requests) == 1
+    assert rpc_endpoint.requests[0]["id"] == 1
+
+
+@pytest.mark.parametrize(
+    ("wire_format", "reply", "matched"),
+    [
+        ("sse", _RPC_REPLY, True),
+        ("sse", {**_RPC_REPLY, "id": 2}, False),
+        ("json", _RPC_REPLY, True),
+        ("json", {**_RPC_REPLY, "id": 2}, False),
+        ("json", _ok(1), False),
+        ("sse", _ok(1), False),
+        ("comment", _RPC_REPLY, False),
+        ("garbage", _RPC_REPLY, False),
+        ("sse-json", _RPC_REPLY, False),
+    ],
+)
+def test_capture_advances_offset_only_for_its_rpc_reply(
+    monkeypatch, tmp_path, capsys, rpc_endpoint, matched, wire_format, reply
+):
+    rpc_endpoint.content_type = "application/json" if wire_format in {"json", "garbage"} else "text/event-stream"
+    if wire_format == "sse":
+        rpc_endpoint.wire = _sse(_RPC_NOTICE, reply) if matched else _sse(reply)
+    elif wire_format in {"json", "sse-json"}:
+        rpc_endpoint.wire = json.dumps(reply)
+    elif wire_format == "comment":
+        rpc_endpoint.wire = ": " + json.dumps(reply) + "\n\n"
+    else:
+        rpc_endpoint.wire = "noise " + json.dumps(reply) + " trailing"
+    path = _transcript(tmp_path, 1)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"url": rpc_endpoint.url, "token": "synthetic-token"}), encoding="utf-8")
+    monkeypatch.setitem(octop_ingest._PARSERS, "fake", _line_parser())
+
+    code = octop_ingest.main(["--config", str(config), "--source", "fake", "--path", str(path)])
+    result = _out(capsys)
+
+    assert result["ok"] is matched
+    assert code == (0 if matched else 1)
+    assert result["offset"] == (path.stat().st_size if matched else 0)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "success",
+        "missing-reply",
+        "rpc-error",
+        "tool-error",
+        "invalid-json",
+        "json-success",
+        "json-missing-reply",
+        "json-idless",
+        "comment-only",
+        "wrapped-json",
+        "unframed-sse",
+        "non-rpc-event",
+    ],
+)
+def test_javascript_capture_turns_keeps_offset_on_unsuccessful_rpc(tmp_path, rpc_endpoint, outcome):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for the JavaScript hook transport")
+    rpc_endpoint.wire = {
+        "success": _sse(_RPC_NOTICE, _RPC_REPLY),
+        "missing-reply": _sse({**_RPC_REPLY, "id": 2}),
+        "rpc-error": _sse(_RPC_NOTICE, _RPC_ERROR),
+        "tool-error": _sse(_RPC_NOTICE, _RPC_TOOL_ERROR),
+        "invalid-json": "data: {incomplete\n\n",
+        "json-success": json.dumps(_RPC_REPLY),
+        "json-missing-reply": json.dumps({**_RPC_REPLY, "id": 2}),
+        "json-idless": json.dumps(_ok(1)),
+        "comment-only": ": " + json.dumps(_RPC_REPLY) + "\n\n",
+        "wrapped-json": "noise " + json.dumps(_RPC_REPLY) + " trailing",
+        "unframed-sse": json.dumps(_RPC_REPLY),
+        "non-rpc-event": _sse({"id": 1, "result": _RPC_REPLY["result"]}),
+    }[outcome]
+    rpc_endpoint.content_type = (
+        "application/json" if outcome.startswith("json-") or outcome == "wrapped-json" else "text/event-stream"
+    )
+    library = tmp_path / "hooks" / "lib" / "octop-memory-client.mjs"
+    library.parent.mkdir(parents=True)
+    shutil.copyfile(LIB / library.name, library)
+    script = """
+        const client = await import(process.argv[1]);
+        client.saveState({synthetic: {path: 'synthetic.jsonl', offset: 17}});
+        const result = await client.captureTurns({
+            config: {endpoint: process.argv[2], token: 'synthetic-token'}, log: () => {}, event: 'Stop',
+            source: 'dsh', sessionId: 'synthetic', sessionPrefix: 'dsh:', transcriptPath: 'synthetic.jsonl',
+            startOffset: 17, turns: [{user: ['Synthetic preference'], assistant: [], endOffset: 100}]
+        });
+        console.log(JSON.stringify({result, state: client.loadState()}));
+    """
+    completed = subprocess.run(
+        [node, "--input-type=module", "-e", script, library.as_uri(), rpc_endpoint.url],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    payload = json.loads(completed.stdout)
+    succeeded = outcome in {"success", "json-success"}
+    assert payload["result"]["sent"] == (1 if succeeded else 0)
+    assert payload["result"]["status"] == 200
+    assert payload["result"]["offset"] == (100 if succeeded else 17)
+    assert payload["state"]["synthetic"]["offset"] == (100 if succeeded else 17)

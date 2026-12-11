@@ -12,6 +12,10 @@
 - Python、CLI 和独立 MCP 服务可配置 OpenAI 兼容的 embedding 端点及持久化 Chroma，启用 Atom 语义搜索。可用 `db sync-embeddings` 为 SQLite 或 PostgreSQL 中的存量 Atom 补建索引。
 - 新增 [SQLite 决策更新示例](examples/decision_conflict_walkthrough.py)，演示如何替换已有决定、召回当前决定，并通过原始证据和编辑历史追溯变更（#82、#98，感谢 @mig-builds）。
 
+### 修复
+
+- 终端 hooks 按声明的 JSON/SSE 格式关联当前请求的回复，支持通知、空事件和多行消息；注释、畸形消息、缺失或不匹配的请求 ID 及 RPC/工具错误均不会错误推进两条上传路径的已保存进度。
+
 ## [1.0.8] - 2026-12-02
 
 ### 新增
