@@ -253,7 +253,10 @@ class TestLayerField:
 
 
 class _BlockingProvider:
-    """Blocks inside ``embed`` while ``blocked`` is set, and records every call."""
+    """Blocks inside ``embed`` while ``blocked`` is set, and records every call.
+
+    Otherwise it answers after ``delay`` seconds, like a healthy embedding service.
+    """
 
     vector_size = 4
 
@@ -261,11 +264,13 @@ class _BlockingProvider:
         self.blocked = threading.Event()
         self.release = threading.Event()
         self.embeds: list[str] = []
+        self.delay = 0.0
 
     def embed(self, text: str) -> list[float]:
         self.embeds.append(text)
         if self.blocked.is_set():
             self.release.wait(5)
+        time.sleep(self.delay)
         return [1.0, 0.0, 0.0, 0.0]
 
 
@@ -299,10 +304,13 @@ class _RecordingIndex:
 
 def _memory_with_vector_source(
     tmp_path: Path,
+    *,
+    embed_delay: float = 0.0,
 ) -> tuple[Memory, MemoryNode, MemoryNode, _BlockingProvider, _RecordingIndex]:
     """A memory whose vector source returns a second atom that the keyword search misses."""
     backend = SqliteMemoryBackend(namespace="rec", db_path=tmp_path / "rec.sqlite")
     provider = _BlockingProvider()
+    provider.delay = embed_delay
     index = _RecordingIndex()
     memory = Memory(namespace="rec", backend=backend, vector_index=index, embedding_provider=provider)
     lexical = memory.store("PostgreSQL 默认端口是 5432", topic="db")
@@ -351,8 +359,8 @@ def test_concurrent_vector_timeouts_leave_one_worker_running(tmp_path: Path) -> 
             recalls = [callers.submit(recall_for_prompt, memory, "PostgreSQL") for _ in range(4)]
             results = [recall.result(timeout=10) for recall in recalls]
         # Every caller still gets the healthy source. Only the first one reached
-        # the provider; the others waited for its slot and were refused once it
-        # had timed out.
+        # the provider; the others ask for the same query, so they wait on its
+        # worker and give up when their own budgets run out.
         for result in results:
             assert lexical.atom_id in {snippet.source_id for snippet in result.snippets}
         assert len(provider.embeds) == 3
@@ -364,3 +372,36 @@ def test_concurrent_vector_timeouts_leave_one_worker_running(tmp_path: Path) -> 
     _wait_until(lambda: multi_source._STAGE_SLOTS.running(("vector", id(memory))) == 0)
     assert len(index.searches) == 1
     assert len(recall_for_prompt(memory, "PostgreSQL").snippets) == 2
+
+
+def _recall_together(memory: Memory, prompts: list[str]) -> list[set[str]]:
+    """Start one recall per prompt at the same moment and collect what each one returns."""
+    gate = threading.Barrier(len(prompts))
+
+    def call(prompt: str) -> set[str]:
+        gate.wait()
+        return {snippet.source_id for snippet in recall_for_prompt(memory, prompt).snippets}
+
+    with ThreadPoolExecutor(max_workers=len(prompts)) as callers:
+        return [future.result(timeout=10) for future in [callers.submit(call, prompt) for prompt in prompts]]
+
+
+def test_concurrent_recalls_for_one_query_keep_the_vector_hit(tmp_path: Path) -> None:
+    # A 30 ms embedding call under the 50 ms vector budget: waiting for another
+    # caller's worker and then running would not fit in the budget.
+    memory, _lexical, semantic, provider, _index = _memory_with_vector_source(tmp_path, embed_delay=0.03)
+    hits = _recall_together(memory, ["PostgreSQL"] * 4)
+    # The callers ask for the same thing, so one worker answers all of them.
+    for hit in hits:
+        assert semantic.atom_id in hit
+    assert len(provider.embeds) == 3  # two for indexing, one for the query
+
+
+def test_concurrent_recalls_for_different_queries_keep_their_vector_hits(tmp_path: Path) -> None:
+    memory, _lexical, semantic, provider, _index = _memory_with_vector_source(tmp_path, embed_delay=0.03)
+    hits = _recall_together(memory, ["PostgreSQL", "MySQL", "Redis", "SQLite"])
+    # Different queries cannot share a worker, so they take turns. Each caller
+    # waits while the workers ahead of it finish on time, then runs its own.
+    for hit in hits:
+        assert semantic.atom_id in hit
+    assert len(provider.embeds) == 6  # two for indexing, one per query

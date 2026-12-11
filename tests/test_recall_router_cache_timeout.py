@@ -254,6 +254,120 @@ class TestWithDeadline:
         _wait_until(lambda: outstanding.running("vector:1") == 0)
         assert with_deadline(lambda: 7, stage="vector", budget_ms=200, outstanding=outstanding, key="vector:1") == 7
 
+    def test_concurrent_callers_share_one_worker_for_the_same_work(self) -> None:
+        outstanding = OutstandingWork()
+        gate = threading.Barrier(4)
+        started: list[int] = []
+
+        def work() -> list[int]:
+            started.append(1)
+            time.sleep(0.03)
+            return [7]
+
+        def call() -> list[int]:
+            gate.wait()
+            return with_deadline(
+                work, stage="vector", budget_ms=100, outstanding=outstanding, key="vector:1", work="query"
+            )
+
+        with ThreadPoolExecutor(max_workers=4) as callers:
+            results = [future.result(timeout=5) for future in [callers.submit(call) for _ in range(4)]]
+        # One worker answered all four callers. Queueing for a slot would have
+        # made the second caller wait for the worker and then pay for its own run.
+        assert results == [[7]] * 4
+        assert len(started) == 1
+        assert len({id(result) for result in results}) == 4
+        assert outstanding.running("vector:1") == 0
+
+    def test_callers_with_different_work_take_turns(self) -> None:
+        outstanding = OutstandingWork()
+        gate = threading.Barrier(3)
+        events: list[tuple[str, int]] = []
+
+        def work(n: int) -> list[int]:
+            events.append(("start", n))
+            time.sleep(0.03)
+            events.append(("end", n))
+            return [n]
+
+        def call(n: int) -> list[int]:
+            gate.wait()
+            return with_deadline(
+                lambda: work(n),
+                stage="vector",
+                budget_ms=500,
+                outstanding=outstanding,
+                key="vector:1",
+                work=n,
+                # Room for the two callers ahead, as the recall budget allows.
+                wait_ms=5000,
+            )
+
+        with ThreadPoolExecutor(max_workers=3) as callers:
+            results = [future.result(timeout=5) for future in [callers.submit(call, n) for n in range(3)]]
+        # Queries that cannot share a result run one after another, each within
+        # the previous one. Every caller still gets its own answer.
+        assert sorted(results) == [[0], [1], [2]]
+        assert [kind for kind, _ in events] == ["start", "end"] * 3
+        assert [n for kind, n in events if kind == "start"] == [n for kind, n in events if kind == "end"]
+        assert outstanding.running("vector:1") == 0
+
+    def test_a_waiter_gives_up_once_the_worker_ahead_is_abandoned(self) -> None:
+        outstanding = OutstandingWork()
+        release = threading.Event()
+        started: list[int] = []
+
+        def blocked() -> int:
+            started.append(1)
+            release.wait(5)
+            return 1
+
+        try:
+            with pytest.raises(TimeoutExceededError):
+                with_deadline(blocked, stage="vector", budget_ms=20, outstanding=outstanding, key="vector:1")
+            started_at = time.perf_counter()
+            with pytest.raises(TimeoutExceededError) as exc_info:
+                with_deadline(
+                    lambda: 7,
+                    stage="vector",
+                    budget_ms=20,
+                    outstanding=outstanding,
+                    key="vector:1",
+                    work="other query",
+                    wait_ms=1000,
+                )
+            # The worker ahead was left behind by a caller that timed out. The
+            # waiter stops at its stage budget and keeps the longer wait to spend
+            # on a source that is still answering.
+            assert exc_info.value.previous_still_running
+            assert time.perf_counter() - started_at < 0.5
+            assert started == [1]
+        finally:
+            release.set()
+
+    def test_callers_for_stuck_work_never_start_a_second_worker(self) -> None:
+        outstanding = OutstandingWork()
+        release = threading.Event()
+        started: list[int] = []
+
+        def blocked() -> int:
+            started.append(1)
+            release.wait(5)
+            return 1
+
+        try:
+            for _ in range(4):
+                with pytest.raises(TimeoutExceededError):
+                    with_deadline(
+                        blocked, stage="vector", budget_ms=20, outstanding=outstanding, key="vector:1", work="query"
+                    )
+            # Later callers ask for the same work, so they wait on the one
+            # worker that is running it instead of adding to it.
+            assert started == [1]
+            assert outstanding.running("vector:1") == 1
+        finally:
+            release.set()
+
     def test_callers_wait_for_a_healthy_worker(self) -> None:
         outstanding = OutstandingWork()
         gate = threading.Barrier(2)

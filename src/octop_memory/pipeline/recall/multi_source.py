@@ -10,9 +10,10 @@ Each source call runs under a deadline (``with_deadline``, or
 whole pipeline past the global hard deadline. Per-source timeouts are taken
 from D43-A defaults but clamped to the remaining global budget so we don't
 spend 50ms on atom when only 30ms is left overall. A source keeps at most one
-worker running. A caller waits for that worker for at most its own budget, and
-the source is skipped for that call if the time runs out (see
-``_STAGE_SLOTS``).
+worker running per memory instance (see ``_STAGE_SLOTS``). Recalls that ask for
+the same thing while that worker runs share its result. Other recalls wait for
+a turn, but no longer than the recall budget, and not at all once the worker
+has outlived its own budget. The source is skipped for a call that gets no turn.
 """
 
 from __future__ import annotations
@@ -110,6 +111,10 @@ def gather_candidates(
         if query_terms and owner is not None and parsed.topic is not None
         else query_terms
     )
+    # Recalls with the same query share a stage worker that is already running.
+    # Every stage below reads only the memory, this query and these anchors.
+    # A recall that has to wait for a turn may use the rest of the recall budget.
+    work = (parsed, per_source_limit, tuple(entity_anchor_ids))
 
     def admit(candidate: RerankCandidate, *, semantic: bool = False) -> bool:
         if min_token_coverage > 0 and not semantic:
@@ -147,6 +152,8 @@ def gather_candidates(
                     budget_ms=atom_budget,
                     outstanding=_STAGE_SLOTS,
                     key=(source, id(memory)),
+                    work=work,
+                    wait_ms=stopwatch.remaining_ms,
                 )
             except TimeoutExceededError as exc:
                 stopwatch.split(_skipped_label(source, exc))
@@ -167,6 +174,8 @@ def gather_candidates(
                     budget_ms=raw_budget,
                     outstanding=_STAGE_SLOTS,
                     key=(source, id(memory)),
+                    work=work,
+                    wait_ms=stopwatch.remaining_ms,
                 )
             except TimeoutExceededError as exc:
                 stopwatch.split(_skipped_label(source, exc))
@@ -200,6 +209,8 @@ def gather_candidates(
                     budget_ms=ph_budget,
                     outstanding=_STAGE_SLOTS,
                     key=(source, id(memory)),
+                    work=work,
+                    wait_ms=stopwatch.remaining_ms,
                 )
             except TimeoutExceededError as exc:
                 stopwatch.split(_skipped_label(source, exc))
@@ -228,6 +239,8 @@ def gather_candidates(
                     budget_ms=vector_budget,
                     outstanding=_STAGE_SLOTS,
                     key=(source, id(memory)),
+                    work=work,
+                    wait_ms=stopwatch.remaining_ms,
                 )
             except TimeoutExceededError as exc:
                 stopwatch.split(_skipped_label(source, exc))
@@ -252,6 +265,8 @@ def gather_candidates(
                     budget_ms=ep_budget,
                     outstanding=_STAGE_SLOTS,
                     key=(source, id(memory)),
+                    work=work,
+                    wait_ms=stopwatch.remaining_ms,
                 )
             except TimeoutExceededError as exc:
                 stopwatch.split(_skipped_label(source, exc))
