@@ -551,8 +551,6 @@ class PromotionWorker:
                     note=note,
                 )
             )
-        # Index atom vector after transaction commit (outside tx; failure does not affect relational data)
-        self._memory._index_atom_vector(atom)
         # Refresh the outcome with the resolved entity_id (it may have
         # been None when check_entity proposed a NEW entity).
         resolved_outcome = PromotionOutcome(

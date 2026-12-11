@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
@@ -24,6 +26,8 @@ from octop_memory.server.mcp import (
     build_mcp,
 )
 from octop_memory.server.registry import SpaceRegistry
+
+_log = logging.getLogger(__name__)
 
 
 class TokenAuthMiddleware:
@@ -57,7 +61,14 @@ class TokenAuthMiddleware:
         if await asyncio.to_thread(self._control.get_space, token.space_id) is None:
             await _json(send, 403, {"error": "token space is not registered"})
             return
-        if not await asyncio.to_thread(self._control.record_use, plaintext):
+        try:
+            recorded = await asyncio.to_thread(self._control.record_use, plaintext)
+        except sqlite3.Error as exc:
+            # The counter is telemetry. A token that just authenticated must not
+            # fail because its usage update could not be written.
+            _log.warning("control store usage update failed: %s", exc)
+            recorded = True
+        if not recorded:
             await _json(send, 401, {"error": "invalid or revoked token"})
             return
         values: list[tuple[ContextVar[Any], CtxToken[Any]]] = [

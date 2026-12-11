@@ -39,7 +39,7 @@ try:
 except ImportError:
     _QDRANT_AVAILABLE = False
 
-from octop_memory.storage.driver_errors import VECTOR_ERRORS
+from octop_memory.storage.driver_errors import vector_errors
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +167,7 @@ class QdrantVectorIndex:
                 with_payload=False,
                 with_vectors=False,
             )
-        except VECTOR_ERRORS:
+        except vector_errors():
             # Collection is empty or the client failed; degrade to an empty list.
             logger.warning("qdrant search failed for %s", self._collection_name, exc_info=True)
             return []
@@ -181,7 +181,7 @@ class QdrantVectorIndex:
                 collection_name=self._collection_name,
                 points_selector=qmodels.PointIdsList(points=[atom_id]),
             )
-        except VECTOR_ERRORS:
+        except vector_errors():
             logger.warning("qdrant delete failed for %s", atom_id, exc_info=True)
 
     # ------------------------------------------------------------------
