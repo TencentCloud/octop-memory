@@ -396,3 +396,9 @@ A full turn can exceed the context budget. Its first 200 characters can also be 
 Repeated discussions can crowd out another part of a comparison. Count each spelling family once per event, then discount repeated terms, particularly within the same session. Use a soft discount because two unrelated costs may be reported together. Do not generate sums, combine quotes or change the caller's limit. A recognized port or version without measurement evidence should not suppress raw fallback for an explicit measured total. Preserve the configured raw policy and Atom-only automatic injection.
 
 Expose known speakers in the existing multi-source `role_hint` field from the event type. A role embedded in a message or arbitrary payload cannot establish its source. Keep the timestamp, raw layer and original path intact. This lets the host distinguish a proposal from a report, while leaving their interpretation to the reader.
+
+## ADR-054: Check complete search responses during performance work (Local, unreleased)
+
+A correct source can survive a hit-rate comparison while the supporting passage, order, timestamp or speaker changes. Hash the public response after stopping the search timer. Compare the ordered hits and all other fields, including responses to unlabelled and unanswerable queries. Keep strict comparison opt-in since retrieval experiments intentionally change results. Existing reports remain usable for hit-rate comparisons.
+
+Restrict reuse to one query. Never cache a past search to improve a repeated-query timing. Bound Jaccard by the ratio of set sizes and prune only when strictly below the caller's threshold. Preserve the Unicode fallback for estimate cues and the same rounding of Han and other characters.

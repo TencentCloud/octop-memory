@@ -69,8 +69,20 @@ def test_evidence_diagnostic(tmp_path, dataset):
     assert report["summary"]["nonempty_negative"] == 0  # no future turn or reference answer
     report["rows"]["example/both"]["rank"] = None
     initial.write_text(json.dumps(report))
-    run_eval(*command, paired, "--baseline", initial)
+    run_eval(*command, paired, "--baseline", initial, "--require-identical")
     assert json.loads(paired.read_text())["flips"] == {"gained": ["example/both"], "lost": []}
+    assert json.loads(paired.read_text())["changed_responses"] == []
+    # Even unlabelled queries can regress with unchanged answer metrics.
+    report["rows"]["example/unknown"]["response_sha256"] = "0" * 64
+    initial.write_text(json.dumps(report))
+    changed = root / "changed.json"
+    result = run_eval(*command, changed, "--baseline", initial, "--require-identical", check=False)
+    assert result.returncode and "search responses changed" in result.stderr
+    assert json.loads(changed.read_text())["changed_responses"] == ["example/unknown"]
+    report["rows"]["example/unknown"].pop("response_sha256")
+    initial.write_text(json.dumps(report))
+    result = run_eval(*command, root / "old.json", "--baseline", initial, "--require-identical", check=False)
+    assert result.returncode and "no response fingerprints" in result.stderr
     cases.write_text(json.dumps(history) + "\n")
     result = run_eval(*command, root / "rejected.json", "--baseline", initial, check=False)
     assert result.returncode and "incompatible run spec" in result.stderr

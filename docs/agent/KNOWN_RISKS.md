@@ -113,7 +113,7 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 - The local answer replay tests synthetic explicit saves and short answers with one model. A correct reply can still have distracting injected facts, e.g. an unrelated codename. Inspect the hit list separately. The replay does not measure automatic extraction, real customer workflows or public end-to-end rankings.
 
 - Recognized references include explicit ticket numbers and three-part releases. Several requested IDs use any-match semantics. An unrecognized spelling, an omitted project name in raw evidence, or a match outside a bounded probe can lose relevant material. A displayed identifier alone cannot prove a decision is current. English spelling variants are heuristic.
-- A manual search may return context for an unanswerable question. The offline evidence replay measures raw-only tool retrieval on SQLite. It cannot establish answer quality, automatic injection, concurrent latency or comparison with other systems. Direct raw-only APIs that bypass the prompt pipeline retain their own FTS behavior.
+- A manual search may return context for an unanswerable question. The offline evidence replay measures raw-only tool retrieval on SQLite. It cannot establish answer quality, automatic injection, concurrent latency or comparison with other systems. Lower search latency can allow a source to finish where earlier runs timed out. Validate response fingerprints separately from timing on the target workload. Direct raw-only APIs that bypass the prompt pipeline retain their own FTS behavior.
 - Bypassing the Runtime result cache trades repeated-query cost for visibility of edits from other sessions. A caller passing a low-level cache remains responsible for invalidation.
 
 - An unseen spelling can leave only a global topic match. Short overlapping terms may match the correct project but the wrong property. Widely paraphrased questions can still return no answer. The checked-in entity replay measures these separately.
@@ -126,7 +126,7 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   uses lexical overlap. A low floor can admit a wrong port on a shared word, and a high floor can miss a
   paraphrase. Independent durable-value checks and workload-specific negative-query evaluation remain follow-up work.
 - Hermes captures raw without automatic extraction; its prefetch stays empty until canonical atoms exist through save or promotion.
-- Machine load affects recall wall-clock budgets. Distinguish scheduling jitter from actual retrieval regressions when investigating timeouts.
+- Machine load affects recall wall-clock budgets. A raw-stage timeout under concurrent load can look like a genuine miss. The single-use executor also joins its worker on exit. Record stage splits separately from wall time before attributing delays to the storage backend.
 - Managed local Chroma has a real-service synthetic evaluation for SQLite and PostgreSQL. One process owns
   a writable Chroma directory. The cosine floor needs calibration for each deployed model. Pending work after
   an outage can be retried with `db sync-embeddings`. The Qdrant adapter still has mock-level coverage.

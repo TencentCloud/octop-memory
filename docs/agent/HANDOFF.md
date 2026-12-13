@@ -6,6 +6,22 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Search latency and parity (local, unreleased).** See ADR-054 and the strict evidence diagnostic
+in [TEST_MATRIX](TEST_MATRIX.md). Compared with e3a2544, serial SQLite replay preserved the full
+ordered responses on 3,406 queries and all 500 LongMemEval-S reader inputs. No model was called
+for this parity check. Pooling two runs in opposite orders, search p95 fell from 17.37 to 11.46 ms on
+LongMemEval-S, 18.44 to 12.38 ms on its 223 questions with aggregate cues, and 24.55 to 17.72 ms
+on BEAM. Existing timeouts and prompt budgets remain in force.
+
+Under uncontrolled overlap with both test suites the two reader runs differed on 17 inputs. One
+search returned no snippets where the other returned five (13 empty only on the old revision,
+four only on the new one). One PostgreSQL cross-entity search also returned nothing in the first
+full gate. The isolated case passed three times per backend per revision. No trace exists for
+that failure. In a separate four-thread reproduction with independent SQLite
+stores, 179 of 204 explicit searches on the 17 selected questions timed out at the raw stage (188
+at e3a2544). Serial checks on the same sample had zero and three timeouts respectively. These
+stress cases were selected for earlier discrepancies. Distinguish incomplete searches from true misses.
+
 **Project recall, cross-session evidence and host search (local on develop `4024005`, unreleased).**
 ⚠️ Recall/write path change. Repeated mentions could displace other costs. Deployment ports could
 suppress elapsed-time evidence, and hosts could not distinguish user records from assistant proposals.
@@ -19,15 +35,15 @@ does not prove the source is absent. Neither checkout is installed in the runnin
 run `PYTHONPATH=src python -m evals.recall.workflow --interactive` and try `/demo`, `/history`, then
 `/open 1`. The optional `--harness` path exercises actual prompt snapshots. Only temporary data is used.
 
-`make all` passed with dedicated PostgreSQL (1,956 passed, 19 skipped). The 18 optional tests passed
+`make all` passed with dedicated PostgreSQL (1,970 passed, 19 skipped). The 18 optional tests passed
 in separate environments. One descriptor test requires Linux `/proc`. Both backends passed the 78
 focused cases combined and eight scripted Agent checks each. With local Memory on the import path,
 213 Harness and 82 Octop consumer cases passed. Harness also passed `make all` against its released
 dependency (2,361 passed, 36 skipped).
 
 Compared with d429d8e, four evidence replays gained 10 positives and lost three at five. LoCoMo
-all-evidence hits decreased by one. LongMemEval-S and BEAM showed higher observed p95 latency under
-concurrent local inference. Recheck latency in isolation. Among 121 answerable multi-session questions,
+all-evidence hits decreased by one.
+Among 121 answerable multi-session questions,
 117 to 118 had a relevant session and 63 to 75 had all labeled sessions. Local Qwen3 4B exact
 answers increased from 3 to 5. Correct refusals increased from 29 to 30 on the same 30 unanswerable
 questions. The 58 positives outside the development split improved from 30 to 35 complete session sets

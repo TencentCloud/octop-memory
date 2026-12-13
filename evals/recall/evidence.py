@@ -29,6 +29,8 @@ def probe(service: MemoryService, query: str, expected: set[str], sources: dict[
     hits = [sources[s["source_id"]] for s in result["hits"]]
     rank = next((i for i, hit in enumerate(hits, 1) if hit in expected), None)
     return {
+        # Outside the timed region. Keep order and every public field without exporting conversations.
+        "response_sha256": hashlib.sha256(json.dumps(result, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
         "rank": rank,
         "coverage": len(expected.intersection(hits)) / len(expected) if expected else None,
         "returned": len(hits),
@@ -135,7 +137,12 @@ def main() -> None:
     parser.add_argument("--prepared", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument(
+        "--require-identical", action="store_true", help="fail if any ordered search response differs from --baseline"
+    )
     args = parser.parse_args()
+    if args.require_identical and not args.baseline:
+        parser.error("--require-identical needs --baseline")
     if args.out.exists():
         parser.error("choose a new output path")
     digest = hashlib.sha256()
@@ -156,9 +163,18 @@ def main() -> None:
         report["flips"] = compare(report, previous)
         report["baseline"] = {"summary": previous["summary"], "environment": previous["environment"]}
         print({k: len(v) for k, v in report["flips"].items()})
+        if args.require_identical:
+            if any("response_sha256" not in row for row in previous["rows"].values()):
+                parser.error("baseline has no response fingerprints, replay it with the same runner")
+            changed = [
+                key for key, row in rows.items() if row["response_sha256"] != previous["rows"][key]["response_sha256"]
+            ]
+            report["changed_responses"] = changed
     with args.out.open("x") as out:
         json.dump(report, out, indent=2)
     print(spec, report["summary"])
+    if report.get("changed_responses"):
+        raise SystemExit(f"{len(changed)} search responses changed, see {args.out}")
 
 
 if __name__ == "__main__":

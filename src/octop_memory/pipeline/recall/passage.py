@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from dataclasses import dataclass
 from heapq import merge
 
@@ -16,7 +16,8 @@ _LENGTH = 480
 _BOUNDARY = re.compile(r"[。\uff01？\n]|[.!?](?=\s)")
 
 
-def _matches(text: str, terms: dict[str, float]) -> Iterator[tuple[int, int, str]]:
+def passage_pattern(terms: dict[str, float]) -> re.Pattern[str] | None:
+    """Compile the query once for all candidate passages in this request."""
     # Match Han phrases without word boundaries. Latin words must not
     # align to pieces of unrelated longer words such as "port" in "report".
     words = sorted(terms, key=len, reverse=True)
@@ -27,9 +28,7 @@ def _matches(text: str, terms: dict[str, float]) -> Iterator[tuple[int, int, str
         parts.append(rf"(?<![a-z0-9])(?:{latin})(?![a-z0-9])")
     if han:
         parts.append(han)
-    if parts:
-        for match in re.finditer("|".join(parts), text, re.I):
-            yield match.start(), match.end(), match[0].lower()
+    return re.compile("|".join(parts), re.I) if parts else None
 
 
 def _best_span(matches: Iterable[tuple[int, int, str]], weights: dict[str, float], *, named: bool) -> tuple[int, int]:
@@ -54,11 +53,17 @@ def _best_span(matches: Iterable[tuple[int, int, str]], weights: dict[str, float
     return start, end
 
 
-def excerpt(text: str, weights: dict[str, float], refs: set[str], owner: re.Pattern[str] | None = None) -> str:
+def excerpt(
+    text: str, weights: dict[str, float], refs: set[str], owner: re.Pattern[str] | None, pattern: re.Pattern[str] | None
+) -> str:
     """Keep the strongest match within the host preview and mark omitted text."""
     if len(text) <= _VISIBLE:
         return text
-    matches = reference_spans(text, refs) if refs else _matches(text, weights)
+    matches: Iterable[tuple[int, int, str]] = ()
+    if refs:
+        matches = reference_spans(text, refs)
+    elif pattern:
+        matches = ((m.start(), m.end(), m[0].lower()) for m in pattern.finditer(text))
     if owner:
         # The same reference can occur under several projects in one turn.
         # An empty key marks the owner, which cannot be a match by itself.

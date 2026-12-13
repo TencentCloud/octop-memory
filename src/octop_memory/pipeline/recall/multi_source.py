@@ -35,7 +35,7 @@ from octop_memory.pipeline.recall.aggregate import (
 from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
 from octop_memory.pipeline.recall.names import project_hint
 from octop_memory.pipeline.recall.parser import ParsedQuery, reference_terms, references, tokenize_text, topic_terms
-from octop_memory.pipeline.recall.passage import excerpt, personal_question
+from octop_memory.pipeline.recall.passage import excerpt, passage_pattern, personal_question
 from octop_memory.pipeline.recall.rerank import (
     RerankCandidate,
     from_atom,
@@ -190,6 +190,7 @@ def gather_candidates(
                 _log.warning("recall raw gather failed", exc_info=True)
                 continue
             kept = 0
+            pattern = None if refs else passage_pattern(weights)
             relation = personal_question(parsed.text, topic_terms(parsed)) if not refs else None
             for event in events:
                 if event.payload.get("manual_document_evidence"):
@@ -199,7 +200,7 @@ def gather_candidates(
                 if event.id in raw_seen_ids:
                     continue  # already covered by an accepted atom
                 candidate = from_raw(event, rank_index=kept)
-                passage = excerpt(candidate.text, weights, refs, scoped_name or required_name)
+                passage = excerpt(candidate.text, weights, refs, scoped_name or required_name, pattern)
                 if scoped_name and not scoped_name.search(normalize_alias(passage)):
                     continue
                 if relation and not relation.supported(passage):

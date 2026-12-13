@@ -25,14 +25,35 @@ _DISTANCE = re.compile(r"\b(?:distance|miles?|kilometers?)\b|里程|距离|公�
 _LENGTH = re.compile(r"\d[- ]?(?:km|miles?|kilometers?|公里|英里)", re.I)
 _DURATION = re.compile(r"\b(?:minutes?|hours?|duration)\b|耗时|分钟|小时", re.I)
 _INTERVAL = re.compile(r"\d[- ]?(?:h(?:ou)?rs?|mins?|minutes?|分钟|小时)", re.I)
-_NUMBER = re.compile(r"\d|[一二三四五六七八九十]+(?:次|个|项|分钟|小时|元)")
+# Only presence matters. Checking the final numeral before a unit is sufficient
+# and avoids retrying every suffix of a long digit sequence with no unit.
+_NUMBER = re.compile(r"\d|[一二三四五六七八九十](?:次|个|项|分钟|小时|元)")
 _SETTING = re.compile(r"(?:端口号?|版本号?|\b(?:port|version)\b)\s*(?:是|为|is|[=:：])?\s*v?\d+(?:\.\d+)*", re.I)
 _CONNECTORS = re.compile(
     r"一共|合计|总共|总计|加起来|分别|相差|多少次|几次|多少|用了|花了|(?<=[㐀-鿿]{2})[和与及](?=[㐀-鿿]{2})"
 )
-_ESTIMATE = re.compile(
-    r"估计|预估|预计|估算|建议|计划|\b(?:estimat(?:e[ds]?|ing)|projected|might|suggested|forecasts?|set aside)\b", re.I
+_ESTIMATE_WORDS = (
+    "estimate",
+    "estimated",
+    "estimates",
+    "estimating",
+    "projected",
+    "might",
+    "suggested",
+    "forecast",
+    "forecasts",
+    "set aside",
 )
+_ESTIMATE = re.compile(r"估计|预估|预计|估算|建议|计划|\b(?:" + "|".join(_ESTIMATE_WORDS) + r")\b", re.I)
+
+
+def _has_estimate(text: str) -> bool:
+    # Rule out long ASCII transcripts with no possible match before the
+    # word-boundary checks. Non-ASCII text needs full Unicode case matching.
+    if text.isascii():
+        lower = text.lower()
+        return any(word in lower for word in _ESTIMATE_WORDS) and bool(_ESTIMATE.search(text))
+    return bool(_ESTIMATE.search(text))
 
 
 def split_subjects(topic: str) -> str:
@@ -63,12 +84,11 @@ class AggregateQuery:
 
     def evidence_weight(self, text: str) -> float:
         """Favor direct values. Counting events need not involve explicit numbers."""
-        if not self.estimates and _ESTIMATE.search(text):
+        if not self.estimates and _has_estimate(text):
             return 0.6
-        if any(unit.search(text) for unit in self.units):
-            return 2.0
+        # Each unit pattern requires a digit.
         if _NUMBER.search(text):
-            return 1.35
+            return 2.0 if any(unit.search(text) for unit in self.units) else 1.35
         if text.endswith(("?", "？")):
             return 0.5
         return 1.0
