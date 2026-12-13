@@ -8,13 +8,14 @@ from pathlib import Path
 import pytest
 
 
-def run_eval(*args, check=True):
+def run_eval(*args, check=True, stdin=None):
     return subprocess.run(
         [sys.executable, "-m", *map(str, args)],
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         encoding="utf-8",
         check=check,
+        input=stdin,
         timeout=60,
     )
 
@@ -154,3 +155,30 @@ def test_long_answers_selects_stably_and_never_prompts_with_labels(monkeypatch, 
     units[0]["sessions"].append({"questions": []})
     with pytest.raises(ValueError, match="at the end"):
         trial(units[0], check)
+
+
+def test_interactive_trial_preserves_evidence_and_isolates_threads():
+    steps = [
+        "/demo",
+        "/save Cedar | 部署端口为 5173。",
+        "/edit 1 部署端口改为 7301。",
+        "/why 1",
+        "/new",
+        "/edit 1 without a result",
+        "它的部署端口呢？",
+        "Cedar 的部署端口呢？",
+        "/search Cedar 端口",
+        "/exit",
+    ]
+    mode = ("evals.recall.workflow", "--interactive")
+    output = run_eval(*mode, stdin="\n".join(steps)).stdout
+    assert "Atlas  ·  部署端口是 4019" in output
+    assert "Beacon  ·  部署端口是 5182" in output
+    assert "来源 atom/" in output and "当前事实 部署端口改为 7301" in output
+    assert "最初原话（可能已更正） 部署端口为 5173" in output
+    after = output.split("新对话已就绪")[1]
+    assert "请用最近一组结果里的编号" in after and "本轮没有新增记忆" in after
+    assert after.count("Cedar  ·  部署端口改为 7301") == 2
+    assert "5173" not in after
+    fresh = run_eval(*mode, stdin="Cedar 的部署端口呢？\n").stdout
+    assert "本轮没有新增记忆" in fresh and "7301" not in fresh

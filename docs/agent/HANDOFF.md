@@ -6,6 +6,12 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Interactive trial (local, unreleased).** Run `PYTHONPATH=src python -m evals.recall.workflow --interactive`
+in a checkout and enter `/demo`. The optional `--harness` path reads actual prompt candidates.
+The trial shows evidence without model calls. Explicit saves and edits affect only temporary SQLite.
+Standalone and Harness smoke tests covered switching, correction, original quote readback and independent
+threads. See the [test matrix](TEST_MATRIX.md) for reproduction. No production behavior changed.
+
 **Project recall, prompt attribution and evidence lookup (local on develop `4024005`, unreleased).**
 ⚠️ Recall/write path change. An identical follow-up could keep the previous project after a switch.
 An unfamiliar project could match a different project's ticket. Two facts could be indistinguishable
