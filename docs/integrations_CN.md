@@ -49,6 +49,10 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 
 在同一对话追问时，保留线程 ID 以便解析指代。保存或更正后，Runtime 再次搜索会读取当前数据。命中实体页标题时返回 `layer="page"` 和 `path="page/<entity_id>.md"`。页面、Atom 和原始证据都直接按返回的路径读取。自动召回仍只注入 Atom。已安装 Octop Harness 时，在源码目录运行 `PYTHONPATH=src python -m evals.recall.workflow --harness`，可在临时记忆空间核对工具回读和消息快照。
 
+将运行配置中的同一 `thread_id` 传给 `service.recall` 和 `service.search(query, thread_id=thread_id)`，无需让模型填写。它用于解析指代并排除本对话原始消息。不同租户仍需使用独立的 namespace。请按安装版本核对宿主是否传递该参数，配套的 Harness 修改目前仅在本地验证。
+
+原始记录的搜索片段最多展示 480 个字符，尽量让关键证据出现在前 200 个字符内，适配短预览。省略处会显示「…」。按返回路径可回读完整来源。询问个人经历时，若同一句话中缺少支持细节，可用关键词扩大搜索范围。
+
 ## Atom 向量检索
 
 安装 `octop-memory[chroma,server]`，使用 PostgreSQL 时加装 `postgres` 可选依赖。把端点密钥写入配置指定的环境变量，本机免鉴权端点可以使用占位值。启用后会把 Atom 正文和查询文本发送到该端点。维度填写模型实际输出的长度。以下示例使用本机提供 OpenAI 兼容接口的中文模型。

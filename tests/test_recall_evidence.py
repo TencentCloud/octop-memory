@@ -172,6 +172,10 @@ def test_interactive_trial_preserves_evidence_and_isolates_threads():
     ]
     mode = ("evals.recall.workflow", "--interactive")
     output = run_eval(*mode, stdin="\n".join(steps)).stdout
+    previews = [part.split("对话 1 >")[0] for part in output.split("主动查证  ·  原始记录可能早于更正")[1:3]]
+    assert len(previews) == 2
+    assert "4019" in previews[0] and "5182" not in previews[0]
+    assert "5182" in previews[1] and "4019" not in previews[1]
     assert "Atlas  ·  部署端口是 4019" in output
     assert "Beacon  ·  部署端口是 5182" in output
     assert "来源 atom/" in output and "当前事实 部署端口改为 7301" in output
@@ -182,3 +186,52 @@ def test_interactive_trial_preserves_evidence_and_isolates_threads():
     assert "5173" not in after
     fresh = run_eval(*mode, stdin="Cedar 的部署端口呢？\n").stdout
     assert "本轮没有新增记忆" in fresh and "7301" not in fresh
+
+
+def test_long_answer_resume_checks_provenance_and_counts_cutoffs(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from evals.recall.answers import IncompleteReply
+    from evals.recall.long_answers import run_sample
+
+    source = tmp_path / "cases"
+    output = tmp_path / "results"
+    header = {"spec": {"digest": "model-A"}, "environment": {"code_sha256": "source-A"}}
+    units = []
+    for key in ("first", "skip", "last"):
+        q = {"id": key, "kind": "x", "question": key, "as_of": "today", "abstain": True, "evidence": [], "answer": ""}
+        units.append({"sessions": [{"id": "one", "dialogue": [], "questions": [q]}]})
+    source.write_text("\n".join(map(json.dumps, units)))
+    args = (source, {"first", "last"}, output, header)
+    seen = []
+
+    def flaky(messages):
+        seen.append(json.loads(messages[1]["content"])["question"])
+        if len(seen) == 1:
+            return "UNKNOWN"
+        if len(seen) == 2:
+            raise TimeoutError
+        raise IncompleteReply
+
+    with pytest.raises(TimeoutError):
+        run_sample(*args, flaky)
+    prefix = output.read_text()
+    assert seen == ["first", "last"] and len(prefix.splitlines()) == 2
+    with pytest.raises(FileExistsError):
+        run_sample(*args, flaky)
+    with pytest.raises(ValueError, match="header"):
+        run_sample(*args[:3], {"spec": {}}, flaky, resume=True)
+    for bad in (prefix.rstrip(), prefix.replace('"first"', '"last"'), prefix.replace('"reply"', '"other"')):
+        output.write_text(bad)
+        with pytest.raises(ValueError, match="row"):
+            run_sample(*args, flaky, resume=True)
+        assert output.read_text() == bad
+    output.write_text(prefix)
+    run_sample(*args, flaky, resume=True)
+    run_sample(*args, flaky, resume=True)
+    assert seen == ["first", "last", "last"]
+    _, first, last = map(json.loads, output.read_text().splitlines())
+    assert first["exact"] and first["declined"]
+    assert not last["exact"] and not last["declined"] and last["error"] == "incomplete"
+    output.write_text(output.read_text() + "{}\n")
+    with pytest.raises(ValueError, match="trailing"):
+        run_sample(*args, flaky, resume=True)

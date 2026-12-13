@@ -24,6 +24,7 @@ which the router falls back to topical FTS on.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -306,6 +307,14 @@ _REFERENCE = re.compile(
 def references(text: str) -> tuple[str, ...]:
     """Explicit tickets and three-part releases. A v prefix is optional."""
     return tuple(dict.fromkeys(ticket or version for ticket, version in _REFERENCE.findall(normalize_alias(text))))
+
+
+def reference_spans(text: str, refs: set[str]) -> Iterator[tuple[int, int, str]]:
+    """Return offsets in the original turn, without folding whitespace."""
+    for match in _REFERENCE.finditer(text):
+        value = (match[1] or match[2]).lower()
+        if value in refs:
+            yield match.start(), match.end(), value
 
 
 def reference_terms(refs: tuple[str, ...]) -> tuple[str, ...]:

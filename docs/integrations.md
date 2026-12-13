@@ -54,6 +54,10 @@ The public background-review entry point is available from 1.0.3; see
 
 For a follow-up in the same thread, keep the thread ID for entity resolution. Runtime searches read current data after a save or correction. A matching entity headline has `layer="page"` and `path="page/<entity_id>.md"`. Pass the path through unchanged, including for atom and raw hits. Automatic recall still injects only atoms. In a source checkout with Octop Harness installed, `PYTHONPATH=src python -m evals.recall.workflow --harness` checks tool readback and the message snapshot in a temporary memory space.
 
+Pass the same trusted runtime `thread_id` to `service.search(query, thread_id=thread_id)` and `service.recall`. Keep it out of model arguments. This supplies the current subject and excludes this conversation's raw turns. It does not provide tenant isolation. Use separate namespaces for that. Check the installed host adapter for forwarding support. The companion Harness change is local and unreleased.
+
+Raw search snippets use up to 480 characters of projected text and try to show matches within the first 200 for compact host tools. An ellipsis indicates a clipped edge. Read the returned path to inspect the full source. Keyword searches remain available when a personal question lacks supporting details in the same sentence.
+
 ## Atom embeddings
 
 Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL). Set the named environment variable to the endpoint's key, or a placeholder for a local endpoint accepting unauthenticated requests. Enabling the feature sends the Atom assertion and search query to that endpoint. Supply the model's actual output dimension. This example uses a multilingual model served on a local OpenAI-compatible endpoint.

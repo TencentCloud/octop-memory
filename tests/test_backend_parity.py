@@ -3293,3 +3293,99 @@ class TestWorkRecall:
         assert len(result.snippets) == 2
         assert '[topic="east"] 镜像标签用 sky-55。' in result.rendered
         assert '[topic="west"] 镜像标签用 sky-55。' in result.rendered
+
+
+@pytest.mark.usefixtures("deterministic_recall")
+class TestRawEvidence:
+    @pytest.fixture
+    def service(self, backend: Any):
+        from octop_memory import MemoryService
+
+        return MemoryService(Memory(namespace="work", backend=backend))
+
+    def test_long_turn_matches_middle_and_reads_back_full_source(self, service):
+        before = "Project status detail. " * 220
+        quote = "The canary rollback window is 43 minutes."
+        after = " Rehearsal notes." * 110
+        raw = service.memory.add_raw(before + quote + after, event_type="assistant_message")
+        query = "What is the canary rollback window?"
+        assert not service.recall(query).snippets
+        (hit,) = service.search(query)["hits"]
+        assert hit["source_id"] == raw.id
+        assert quote in hit["snippet"][:200] and len(hit["snippet"]) <= 480
+        assert hit["snippet"].strip("…") in raw.content
+        assert quote in service.get(hit["path"])["excerpt"]
+        assert service.memory.get_raw(raw.id).content == before + quote + after
+
+    def test_ticket_and_scope_survive_clipping(self, service):
+        service.save("Orchid planning", topic="Orchid")
+        noise = "Other notes about PR #5126. " * 21
+        good = service.memory.add_raw(noise + "Orchid PR #512 ships on Monday.", event_type="user_message")
+        service.memory.add_raw("Orchid planning. " + noise + "Tundra PR #512 has shipped.", event_type="user_message")
+        (hit,) = service.search("Orchid PR #512")["hits"]
+        assert hit["source_id"] == good.id
+        assert "Orchid PR #512 ships" in hit["snippet"][:200]
+
+    def test_long_chinese_projection_and_session(self, service):
+        image = json.dumps({"type": "image", "workspace_path": "hidden-file.png"}, ensure_ascii=False)
+        phrase = "回归报告的灰度清单由平台组复核。"
+        body = "周例会的记录。" * 64 + "\n" + image + "\n" + phrase + "其他项目的记录。" * 80
+        event = service.memory.add_raw(body, event_type="user_message", session_id="older")
+        service.memory.add_raw(body.replace("平台组", "产品组"), event_type="user_message", session_id="now")
+        query = "回归报告的灰度清单由谁复核？"
+        (hit,) = service.search(query, thread_id="now")["hits"]
+        assert hit["source_id"] == event.id
+        assert phrase in hit["snippet"][:200]
+        assert "hidden-file" not in hit["snippet"]
+
+    def test_focus_prefers_joint_evidence_over_an_isolated_keyword(self, service):
+        answer = "Production runs orchid release candidate 8."
+        text = "The release date is unknown. " + "Review later. " * 55 + answer
+        service.memory.add_raw(text, event_type="user_message")
+        (hit,) = service.search("production orchid release")["hits"]
+        assert answer in hit["snippet"][:200]
+
+    def test_raw_personal_subject_and_action(self, service):
+        memory = service.memory
+        memory.add_raw("My aunt gave me an easel as a birthday gift.", event_type="user_message")
+        memory.add_raw("I took my uncle to the park.", event_type="user_message")
+        query = "What birthday gift did my uncle give me?"
+        assert not service.search(query)["hits"]
+        assert service.search("birthday gift")["hits"]
+        old = memory.add_raw("My uncle sent me a wooden birthday gift.", event_type="user_message")
+        assert [h["source_id"] for h in service.search(query)["hits"]] == [old.id]
+
+    def test_location_must_involve_the_action(self, service):
+        memory = service.memory
+        memory.add_raw("I visited the downtown office to discuss our research project.", event_type="user_message")
+        query = "At which office did I deliver a talk about my research project?"
+        assert not service.search(query)["hits"]
+        yes = memory.add_raw("I delivered my research talk at the hillside office.", event_type="user_message")
+        assert [h["source_id"] for h in service.search(query)["hits"]] == [yes.id]
+
+    def test_project_matched_only_in_later_passage(self, service):
+        service.save("Lotus kickoff", topic="Lotus")
+        unrelated = "Dune PR #817 was closed. " + "Background notes. " * 39
+        text = unrelated + "Lotus PR #817 landed on staging."
+        item = service.memory.add_raw(text, event_type="user_message")
+        (hit,) = service.search("Lotus PR #817")["hits"]
+        assert hit["source_id"] == item.id and "Lotus PR #817" in hit["snippet"][:200]
+
+    def test_chinese_same_turn_different_subjects(self, service):
+        service.memory.add_raw("我的同事建议切到新分支。我的主管在休假。", event_type="user_message")
+        query = "我的主管建议切到哪个分支？"
+        assert not service.search(query)["hits"]
+        good = service.memory.add_raw("我的主管建议发布用 lilac 分支。", event_type="user_message")
+        assert [h["source_id"] for h in service.search(query)["hits"]] == [good.id]
+
+    def test_user_statement_outranks_generic_suggestion(self, service):
+        service.memory.add_raw("Your current notebook could be blue.", event_type="assistant_message")
+        user = service.memory.add_raw("My current notebook was printed in ochre.", event_type="user_message")
+        hits = service.search("What is my current notebook?")["hits"]
+        assert hits[0]["source_id"] == user.id and len(hits) == 2
+
+    def test_abbreviated_names_and_unsupported_relatives(self, service):
+        service.memory.add_raw("My sister bought a wool scarf for the holiday.", event_type="user_message")
+        good = service.memory.add_raw("My father brought a silk scarf for the holiday.", event_type="user_message")
+        assert [h["source_id"] for h in service.search("Which scarf did my dad bring?")["hits"]] == [good.id]
+        assert len(service.search("holiday scarf")["hits"]) == 2

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from octop_memory import Memory, MemoryService
 
-from .answers import complete, normalize
+from .answers import IncompleteReply, complete, normalize
 from .evidence import environment, replay_sessions
 
 PROMPT = (
@@ -78,11 +78,16 @@ def trial(unit: dict, answer: Callable[[list[dict[str, str]]], str]) -> dict:
         finally:
             memory.close()
     data = {"excerpts": excerpts, "as_of": q["as_of"], "question": q["question"]}
-    reply = answer(
-        [{"role": "system", "content": PROMPT}, {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
-    )
+    messages = [
+        {"role": "system", "content": PROMPT},
+        {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
+    ]
+    try:
+        reply = answer(messages)
+    except IncompleteReply:
+        reply = None
     refs = set(q["evidence"])
-    abstained = normalize(reply) == "unknown"
+    abstained = reply is not None and normalize(reply) == "unknown"
     return {
         "kind": q["kind"],
         "abstain": q["abstain"],
@@ -90,9 +95,60 @@ def trial(unit: dict, answer: Callable[[list[dict[str, str]]], str]) -> dict:
         "all_hit": bool(refs) and refs.issubset(sessions),
         "returned": len(excerpts),
         "declined": abstained,
-        "exact": abstained if q["abstain"] else normalize(reply) == normalize(str(q["answer"])),
-        "reply": reply,
+        "exact": abstained if q["abstain"] else reply is not None and normalize(reply) == normalize(str(q["answer"])),
+        "reply": reply or "",
+        **({"error": "incomplete"} if reply is None else {}),
     }
+
+
+def run_sample(
+    path: Path,
+    selected: set[str],
+    output: Path,
+    header: dict,
+    answer: Callable[[list[dict[str, str]]], str],
+    *,
+    resume: bool = False,
+) -> None:
+    """Append only after checking provenance and an intact prefix in source order."""
+    pending = selected.copy()
+    with output.open("r+" if resume else "x", encoding="utf-8") as out, path.open(encoding="utf-8") as stream:
+        if resume:
+            first = out.readline()
+            if not first.endswith("\n") or json.loads(first) != header:
+                raise ValueError("resume header mismatch")
+        else:
+            print(json.dumps(header), file=out, flush=True)
+        reading = resume
+        for line in stream:
+            unit = json.loads(line)
+            q = question(unit)
+            key = q["id"]
+            if key not in pending:
+                continue
+            pending.remove(key)
+            if reading:
+                saved = out.readline()
+                if saved:
+                    row = json.loads(saved)
+                    if (
+                        not saved.endswith("\n")
+                        or not isinstance(row, dict)
+                        or any(row.get(k) != q[k] for k in ("id", "kind", "abstain"))
+                        or not all(isinstance(row.get(k), bool) for k in ("exact", "hit", "all_hit", "declined"))
+                        or not isinstance(row.get("reply"), str)
+                        or type(row.get("returned")) is not int
+                    ):
+                        raise ValueError("invalid or out-of-order resume row")
+                    continue
+                reading = False
+                out.seek(0, 2)
+            result = trial(unit, answer)
+            print(json.dumps({"id": key, **result}, ensure_ascii=False), file=out, flush=True)
+        if reading and out.readline():
+            raise ValueError("unexpected trailing resume rows")
+    if pending:
+        raise ValueError("incomplete sample")
 
 
 def main() -> None:
@@ -102,6 +158,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=11434)
     parser.add_argument("--model", default="qwen3:4b")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--resume", action="store_true", help="Continue an existing matching JSONL file")
     args = parser.parse_args()
     conn = HTTPConnection("127.0.0.1", args.port, timeout=10)
     try:
@@ -124,18 +181,14 @@ def main() -> None:
             for name in ("answers.py", "evidence.py", "long_answers.py")
         },
     }
-    # Preserve completed questions after a model interruption without changing their sample.
-    with args.out.open("x") as out, path.open() as stream:
-        print(json.dumps({"spec": spec, "environment": environment()}), file=out, flush=True)
-        for line in stream:
-            unit = json.loads(line)
-            key = question(unit)["id"]
-            if key in selected:
-                row = trial(unit, lambda messages: complete(args.port, args.model, messages))
-                print(json.dumps({"id": key, **row}, ensure_ascii=False), file=out, flush=True)
-                selected.remove(key)
-    if selected:
-        raise ValueError("incomplete sample")
+    run_sample(
+        path,
+        selected,
+        args.out,
+        {"spec": spec, "environment": environment()},
+        lambda messages: complete(args.port, args.model, messages),
+        resume=args.resume,
+    )
 
 
 if __name__ == "__main__":

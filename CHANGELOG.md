@@ -23,6 +23,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Fixed
 
+- Explicit search can return a passage from a long raw turn that would exceed the result budget. It prioritizes the requested speaker and checks nearby evidence for supported personal questions. Read the source by its original path. The interactive trial keeps project focus for `/search`.
+
 - Follow-up questions use the current project in the same thread. Ambiguous switches stop reusing the previous project. Prompt labels distinguish similar facts across explicitly named projects. Common project fields such as deployment ports require supporting facts. A leading `Use only this message` skips fresh automatic recall.
 - Recall checks ticket numbers and release identifiers in the displayed fact, and topical requests about the last conversation can reach older decisions. PostgreSQL can find Chinese phrases inside longer archived sentences. Tool search combines terms across archived turns, refreshes after edits, and returns readable `page/<entity_id>.md` paths for matching headlines.
 

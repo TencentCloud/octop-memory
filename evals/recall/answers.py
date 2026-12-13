@@ -148,6 +148,10 @@ def normalize(text: str) -> str:
     return text.strip().strip("。 .\n\t`'\"").casefold()
 
 
+class IncompleteReply(RuntimeError):
+    """The model stopped before finishing its answer."""
+
+
 def complete(port: int, model: str, messages: list[dict[str, str]]) -> str:
     request = {
         "model": model,
@@ -170,7 +174,7 @@ def complete(port: int, model: str, messages: list[dict[str, str]]) -> str:
             raise RuntimeError(f"local model returned {response.status}")
         result = json.load(response)
         if not result.get("done") or result.get("done_reason") == "length":
-            raise RuntimeError("incomplete model reply")
+            raise IncompleteReply("incomplete model reply")
         return json.loads(result["message"]["content"])["answer"].strip()
     finally:
         conn.close()

@@ -28,6 +28,7 @@ from octop_memory.domain.retention import is_runtime_error
 from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
 from octop_memory.pipeline.recall.names import project_hint
 from octop_memory.pipeline.recall.parser import ParsedQuery, reference_terms, references, tokenize_text, topic_terms
+from octop_memory.pipeline.recall.passage import excerpt, personal_question
 from octop_memory.pipeline.recall.rerank import (
     RerankCandidate,
     from_atom,
@@ -97,7 +98,7 @@ def gather_candidates(
     # cross-owner candidates must match against the full query.
     owner = entity_anchor_ids[0] if len(entity_anchor_ids) == 1 else None
     hint = project_hint(parsed.text) if not entity_anchor_ids else None
-    required_name = re.compile(r"(?<![a-z0-9_-])" + re.escape(hint) + r"(?![a-z0-9_-])") if hint else None
+    required_name = re.compile(r"(?<![a-z0-9_-])" + re.escape(hint) + r"(?![a-z0-9_-])", re.I) if hint else None
     owner_terms = (
         frozenset(tokenize_text(parsed.topic))
         if query_terms and owner is not None and parsed.topic is not None
@@ -158,7 +159,7 @@ def gather_candidates(
         if source == "raw":
             raw_budget = min(DEFAULT_RAW_BUDGET_MS, max(1, stopwatch.remaining_ms))
             try:
-                events = with_deadline(
+                events, weights, scoped_name = with_deadline(
                     lambda: _per_token_raw_search(memory, parsed, limit=per_source_limit * 2, owner=owner),
                     stage="raw",
                     budget_ms=raw_budget,
@@ -170,6 +171,7 @@ def gather_candidates(
                 _log.warning("recall raw gather failed", exc_info=True)
                 continue
             kept = 0
+            relation = personal_question(parsed.text, topic_terms(parsed)) if not refs else None
             for event in events:
                 if event.payload.get("manual_document_evidence"):
                     continue
@@ -178,7 +180,12 @@ def gather_candidates(
                 if event.id in raw_seen_ids:
                     continue  # already covered by an accepted atom
                 candidate = from_raw(event, rank_index=kept)
-                if candidate.text and admit(candidate):
+                passage = excerpt(candidate.text, weights, refs, scoped_name or required_name)
+                if scoped_name and not scoped_name.search(normalize_alias(passage)):
+                    continue
+                if relation and not relation.supported(passage):
+                    continue
+                if passage and admit(replace(candidate, text=passage)):
                     kept += 1
             stopwatch.split("raw")
             continue
@@ -377,7 +384,7 @@ def _owner_pattern(memory: Memory, owner: str) -> re.Pattern[str]:
     alternatives = "|".join(re.escape(name) for name in names if name)
     if not alternatives:
         return re.compile(r"(?!)")
-    return re.compile(r"(?<![a-z0-9_-])(?:" + alternatives + r")(?![a-z0-9_-])")
+    return re.compile(r"(?<![a-z0-9_-])(?:" + alternatives + r")(?![a-z0-9_-])", re.I)
 
 
 def _raw_terms(terms: tuple[str, ...], topic: str) -> tuple[str, ...]:
@@ -399,7 +406,7 @@ def _per_token_raw_search(
     *,
     limit: int,
     owner: str | None = None,
-) -> list[RawEvent]:
+) -> tuple[list[RawEvent], dict[str, float], re.Pattern[str] | None]:
     """Fuse independent term rankings so generic leading words cannot exhaust the pool."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
     refs = references(topic)
@@ -410,10 +417,24 @@ def _per_token_raw_search(
         terms = topic_terms(replace(parsed, topic=None)) or (parsed.text,)
     named = parsed.topic is not None and parsed.topic != normalize_alias(parsed.text)
     scoped_name = _owner_pattern(memory, owner) if owner and (refs or named or parsed.has_coreference) else None
+    weights: dict[str, float] = {}
     scores: dict[str, float] = {}
     seen: dict[str, RawEvent] = {}
     # Bounded probes keep a long user turn from spawning hundreds of FTS calls.
     depth = min(limit, 32)
+    first_person = re.search(
+        r"\b(?:did|do|does|am|is|was|are|were|have|had|has) (?:i|my|we|our)\b|"
+        r"\b(?:i|we) (?:have|had|said|told|mentioned|prefer|use|own|got|used)\b|"
+        r"我的|我们|我(?:说|提|用|买|上次|之前|喜欢|记得|当时|想起)",
+        parsed.text,
+        re.I,
+    )
+    asks_assistant = re.search(
+        r"\byou (?:suggested|said|mentioned|told|recommended|wrote|gave|created|advised|listed|explained)\b"
+        r"|你(?:上次|之前|当时)?(?:推荐|提到|建议|说|写|列出|生成)",
+        parsed.text,
+        re.I,
+    )
     # Exact probes always run first. Use spare slots only for sparse
     # multiword queries. A derived spelling contributes less than a literal.
     probes = OrderedDict.fromkeys(terms if refs else _raw_terms(terms, topic), 1.0)
@@ -431,6 +452,8 @@ def _per_token_raw_search(
                     probes[alt] = 0.7
                     remaining -= 1
         weight = boost * math.log1p(depth / (1 + len(events)))
+        if events:
+            weights[token] = weight
         for rank, event in enumerate(events):
             if is_runtime_error(event) or event.payload.get("manual_document_evidence"):
                 continue
@@ -438,7 +461,17 @@ def _per_token_raw_search(
                 continue
             seen[event.id] = event
             scores[event.id] = scores.get(event.id, 0) + weight / (10 + rank)
-    return [seen[key] for key in sorted(seen, key=lambda key: -scores[key])[:limit]]
+    # Speaker and length are soft priors. An incidental word in a long
+    # transcript is weaker evidence than a direct statement.
+    preferred = "assistant_message" if asks_assistant else "user_message" if first_person else None
+    for key, row in seen.items():
+        if row.event_type == preferred:
+            scores[key] *= 1.35
+        length = len(raw_search_text(row.content))
+        if length > 480:
+            scores[key] /= 1 + 0.25 * math.log(length / 480)
+    events = [seen[key] for key in sorted(seen, key=lambda key: -scores[key])[:limit]]
+    return events, weights, scoped_name
 
 
 def _gather_page_headlines(

@@ -88,8 +88,10 @@ def interact(service: MemoryService, recall_ids: Callable[[str, str, dict], list
             guided = [
                 "上次 Atlas 联调分支定的是哪个？",
                 "它的部署端口呢？",
+                "/search 它的部署端口呢？",
                 "切到 Beacon，PR #271 改了什么？",
                 "它的部署端口呢？",
+                "/search 它的部署端口呢？",
                 "Beacon 和 Atlas 的部署端口分别是多少？",
             ]
             continue
@@ -134,7 +136,7 @@ def interact(service: MemoryService, recall_ids: Callable[[str, str, dict], list
             ids = [node.atom_id] if node.atom_id else []
             print("已在本次试用中保存。")
         elif command == "/search" and value:
-            hits = service.search(value, corpus="memory")["hits"]
+            hits = service.search(value, thread_id=f"demo-{turn}", corpus="memory")["hits"]
             ids = [hit["source_id"] for hit in hits if hit["layer"] == "atom"]
             print("主动查证  ·  原始记录可能早于更正")
             for hit in hits:

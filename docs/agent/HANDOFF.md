@@ -6,13 +6,36 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Long-turn evidence and host search (local on 115a2d3, unreleased).**
+⚠️ Recall/write path change. A long event could exceed the result budget or leave the first 200 characters
+unrelated to the question. See ADR-052, `pipeline/recall/passage.py`, `parser.py` and `multi_source.py`.
+Tool searches now return a bounded excerpt while retaining original path reads. Automatic injection stays
+Atom-only. No capture, persistent format, public signature, budget or production model change.
+The interactive `/search` now follows the conversation. Companion Harness work on `9afff4f` forwards the
+runtime thread to compatible searches. Without that change two projects can still appear for one pronoun.
+
+The [test matrix](TEST_MATRIX.md) covers verification. The 58 focused SQLite and PostgreSQL tests passed.
+With the local Harness change, 209 selected Harness and 82 Octop cases passed. A scripted LangChain Agent
+passed all eight thread, history, preview and readback checks on each backend. `make all` passed with
+dedicated PostgreSQL (1,935 passed, 19 skipped). The 18 optional cases passed in their own environments.
+One descriptor test requires Linux `/proc`. No installed host or live data was changed.
+
+Compared with 115a2d3, the four evidence diagnostics gained 47 positives and lost 22 at five.
+On all 500 LongMemEval-S questions with local Qwen3 4B, 470 answerable cases saw session hits increase from
+442 to 444, complete session sets from 338 to 353 and normalized exact replies from 80 to 97.
+Exact replies went from 10 to 12 on the earlier 60 positives and from 70 to 85 on the other 410.
+Explicit refusals on the same 30 unanswerable cases went from 28 to 29. Cutoffs (1 to 0)
+counted as failures. The paired run used the prior reader with a prefix-checked continuation wrapper.
+The updated CLI implements recovery directly. Start a fresh output when the reader hash changes.
+Assess unsupported aggregate answers, paraphrases, role coverage and official grading separately.
+
 **Interactive trial (local, unreleased).** Run `PYTHONPATH=src python -m evals.recall.workflow --interactive`
 in a checkout and enter `/demo`. The optional `--harness` path reads actual prompt candidates.
 The trial shows evidence without model calls. Explicit saves and edits affect only temporary SQLite.
 Standalone and Harness smoke tests covered switching, correction, original quote readback and independent
 threads. See the [test matrix](TEST_MATRIX.md) for reproduction. No production behavior changed.
 
-**Project recall, prompt attribution and evidence lookup (local on develop `4024005`, unreleased).**
+**Earlier project recall work (through cc6e487 on develop `4024005`, unreleased).**
 ⚠️ Recall/write path change. An identical follow-up could keep the previous project after a switch.
 An unfamiliar project could match a different project's ticket. Two facts could be indistinguishable
 in a comparison. A headline could lead to a nonexistent Atom and a repeated lookup could miss an edit.
