@@ -23,6 +23,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Fixed
 
+- Aggregate questions give distinct supporting records priority. A deployment port alone no longer answers a request for elapsed minutes. Explicit raw search identifies known speakers in `role_hint`. Try `/history` and `/open 1` in the local trial.
+
 - Explicit search can return a passage from a long raw turn that would exceed the result budget. It prioritizes the requested speaker and checks nearby evidence for supported personal questions. Read the source by its original path. The interactive trial keeps project focus for `/search`.
 
 - Follow-up questions use the current project in the same thread. Ambiguous switches stop reusing the previous project. Prompt labels distinguish similar facts across explicitly named projects. Common project fields such as deployment ports require supporting facts. A leading `Use only this message` skips fresh automatic recall.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -45,6 +46,8 @@ HELP = """
                 切到 Beacon，PR #271 改了什么？
                 Beacon 和 Atlas 的部署端口分别是多少？
   /demo         一键演示项目切换和追问
+  /history      演示跨会话查证，区分实际用时和助手预估
+  /open 1       打开最近一次查证的第 1 条原始记录
   /why 1        查第 1 条事实的来源和原话
   /save 项目 | 事实    例如 /save Cedar | 部署端口是 7601。
   /edit 1 新事实       例如 /edit 1 部署端口改为 7602。
@@ -65,6 +68,8 @@ def interact(service: MemoryService, recall_ids: Callable[[str, str, dict], list
     turn = 1
     ids: list[str] = []
     guided: list[str] = []
+    sources: list[str] = []
+    history_loaded = False
     while True:
         try:
             if guided:
@@ -95,7 +100,33 @@ def interact(service: MemoryService, recall_ids: Callable[[str, str, dict], list
                 "Beacon 和 Atlas 的部署端口分别是多少？",
             ]
             continue
+        if command == "/history":
+            if not history_loaded:
+                for day, role, note in (
+                    (2, "assistant_message", "编译和部署预计合计 90 分钟。"),
+                    (3, "user_message", "编译实际用了 16 分钟。"),
+                    (4, "user_message", "部署实际耗时 8 分钟。"),
+                ):
+                    memory.add_raw(
+                        note,
+                        event_type=role,
+                        timestamp=datetime(2026, 4, day, 9, tzinfo=UTC),
+                        session_id=f"build-{day}",
+                    )
+                history_loaded = True
+            print("示例记录  ·  两次实测，一次预估。输入 /open 1 核对原话。")
+            guided = ["/search 编译和部署一共用了多少分钟？"]
+            continue
+        if command == "/open":
+            if not (value.isascii() and value.isdigit() and len(value) <= 3 and 1 <= int(value) <= len(sources)):
+                print("请用最近一次查证的来源编号。")
+                continue
+            path = sources[int(value) - 1]
+            print("原始记录", path)
+            print(service.get(path)["excerpt"])
+            continue
         if command == "/new":
+            sources.clear()
             turn += 1
             ids = []
             print("新对话已就绪，请先提到项目名。")
@@ -139,8 +170,13 @@ def interact(service: MemoryService, recall_ids: Callable[[str, str, dict], list
             hits = service.search(value, thread_id=f"demo-{turn}", corpus="memory")["hits"]
             ids = [hit["source_id"] for hit in hits if hit["layer"] == "atom"]
             print("主动查证  ·  原始记录可能早于更正")
+            sources.clear()
             for hit in hits:
-                if hit["layer"] != "atom":
+                if hit["layer"] == "raw":
+                    sources.append(hit["path"])
+                    role = {"user": "用户", "assistant": "助手", "tool": "工具"}.get(hit["role_hint"], "原话")
+                    print(f"  来源 {len(sources)}  {role} · {hit['occurred_at'][:10]}  {hit['snippet']}")
+                elif hit["layer"] != "atom":
                     print("  ", hit["path"], hit["snippet"])
             if not hits:
                 print("没有匹配的证据。")

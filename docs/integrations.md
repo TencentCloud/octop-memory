@@ -58,6 +58,8 @@ Pass the same trusted runtime `thread_id` to `service.search(query, thread_id=th
 
 Raw search snippets use up to 480 characters of projected text and try to show matches within the first 200 for compact host tools. An ellipsis indicates a clipped edge. Read the returned path to inspect the full source. Keyword searches remain available when a personal question lacks supporting details in the same sentence.
 
+For raw hits, the multi-source recall path sets `role_hint` to `user`, `assistant` or `tool` from a recognized event type. Other or older records can still report `raw`. Keep `layer="raw"` and the returned path for routing. Display the speaker separately from `snippet`. `occurred_at` dates the record and may use a different UTC offset across backends. It need not be the time of the event described. Never infer the speaker from free text. For totals check that each requested item is evidenced, distinguish estimates from actual values and avoid counting repeated mentions twice.
+
 ## Atom embeddings
 
 Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL). Set the named environment variable to the endpoint's key, or a placeholder for a local endpoint accepting unauthenticated requests. Enabling the feature sends the Atom assertion and search query to that endpoint. Supply the model's actual output dimension. This example uses a multilingual model served on a local OpenAI-compatible endpoint.

@@ -25,6 +25,13 @@ from typing import TYPE_CHECKING
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import is_runtime_error
+from octop_memory.pipeline.recall.aggregate import (
+    AggregateQuery,
+    aggregate_query,
+    split_subjects,
+    spread_evidence,
+    term_weight,
+)
 from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
 from octop_memory.pipeline.recall.names import project_hint
 from octop_memory.pipeline.recall.parser import ParsedQuery, reference_terms, references, tokenize_text, topic_terms
@@ -66,6 +73,7 @@ def gather_candidates(
     entity_anchor_ids: Sequence[str] = (),
     manual_context: dict[str, str] | None = None,
     min_token_coverage: float = 0.0,
+    raw_scope: frozenset[str] = frozenset(),
 ) -> list[RerankCandidate]:
     """Run each enabled source, collect ``RerankCandidate``s.
 
@@ -92,6 +100,7 @@ def gather_candidates(
     raw_seen_ids: set[str] = set(manual_policy.get("demoted_raw_ids", []))
     seen_atom_ids: set[str] = set()
     refs = set(references(parsed.topic if parsed.topic is not None else parsed.text))
+    aggregate = None if refs else aggregate_query(parsed.text)
     query_terms = frozenset(tokenize_text(parsed.text)) if min_token_coverage > 0 else frozenset()
     # For one resolved owner, the router already matched its name or alias.
     # Its facts still need to match the rest of the question. Raw and
@@ -108,6 +117,8 @@ def gather_candidates(
     def admit(candidate: RerankCandidate, *, semantic: bool = False) -> bool:
         # Search terms and the original quote can outlive a user correction.
         # Require the reference in the text the host will actually display.
+        if aggregate and aggregate.unrelated_setting(candidate.text):
+            return False
         if required_name and not required_name.search(normalize_alias(candidate.text)):
             return False
         if refs and refs.isdisjoint(references(candidate.text)):
@@ -160,7 +171,15 @@ def gather_candidates(
             raw_budget = min(DEFAULT_RAW_BUDGET_MS, max(1, stopwatch.remaining_ms))
             try:
                 events, weights, scoped_name = with_deadline(
-                    lambda: _per_token_raw_search(memory, parsed, limit=per_source_limit * 2, owner=owner),
+                    lambda: _per_token_raw_search(
+                        memory,
+                        parsed,
+                        limit=per_source_limit * 2,
+                        owner=owner,
+                        scope=raw_scope,
+                        hidden=raw_seen_ids,
+                        aggregate=aggregate,
+                    ),
                     stage="raw",
                     budget_ms=raw_budget,
                 )
@@ -405,6 +424,9 @@ def _per_token_raw_search(
     parsed: ParsedQuery,
     *,
     limit: int,
+    aggregate: AggregateQuery | None,
+    scope: frozenset[str],
+    hidden: set[str],
     owner: str | None = None,
 ) -> tuple[list[RawEvent], dict[str, float], re.Pattern[str] | None]:
     """Fuse independent term rankings so generic leading words cannot exhaust the pool."""
@@ -417,6 +439,12 @@ def _per_token_raw_search(
         terms = topic_terms(replace(parsed, topic=None)) or (parsed.text,)
     named = parsed.topic is not None and parsed.topic != normalize_alias(parsed.text)
     scoped_name = _owner_pattern(memory, owner) if owner and (refs or named or parsed.has_coreference) else None
+    if aggregate:
+        split = split_subjects(topic)
+        focused = topic_terms(replace(parsed, topic=split))
+        if focused:
+            terms, topic = focused, split
+    matched: dict[str, list[str]] = {}
     weights: dict[str, float] = {}
     scores: dict[str, float] = {}
     seen: dict[str, RawEvent] = {}
@@ -429,15 +457,22 @@ def _per_token_raw_search(
         parsed.text,
         re.I,
     )
-    asks_assistant = re.search(
-        r"\byou (?:suggested|said|mentioned|told|recommended|wrote|gave|created|advised|listed|explained)\b"
-        r"|你(?:上次|之前|当时)?(?:推荐|提到|建议|说|写|列出|生成)",
-        parsed.text,
-        re.I,
+    asks_assistant = bool(
+        re.search(
+            r"\byou (?:suggested|said|mentioned|told|recommended|wrote|gave|created|advised|listed|explained)\b"
+            r"|你(?:上次|之前|当时)?(?:推荐|提到|建议|说|写|列出|生成)",
+            parsed.text,
+            re.I,
+        )
     )
+    if aggregate and re.search(
+        r"\b(?:did|would|have) you (?:recommend|suggest|estimate|quote|budget)\b", parsed.text, re.I
+    ):
+        asks_assistant = True
     # Exact probes always run first. Use spare slots only for sparse
     # multiword queries. A derived spelling contributes less than a literal.
     probes = OrderedDict.fromkeys(terms if refs else _raw_terms(terms, topic), 1.0)
+    stems: dict[str, str] = {}
     remaining = max(0, 16 - len(probes))
     while probes:
         token, boost = probes.popitem(last=False)
@@ -446,12 +481,25 @@ def _per_token_raw_search(
         except DRIVER_ERRORS as exc:
             _log.warning("recall raw search failed for token %r: %s", token, exc, exc_info=True)
             continue
-        if not refs and boost == 1.0 and len(events) < 4 and len(terms) > 1:
-            for alt in _inflections(token):
+        if aggregate and (scope or hidden):
+            # Ineligible rows must not displace other sessions in the diversity pass.
+            events = [
+                e for e in events if e.id not in hidden and e.session_id not in scope and e.thread_id not in scope
+            ]
+        # A frequent plural in advice can hide individual reports using the singular.
+        plural = aggregate and token.endswith("s") and term_weight(token) == 1.0
+        if not refs and boost == 1.0 and (len(events) < 4 or plural) and len(terms) > 1:
+            alternatives = _inflections(token)
+            if aggregate and "-" in token:
+                alternatives = tuple(part for part in token.split("-") if len(part) > 2)
+            for alt in alternatives:
                 if remaining > 0 and alt not in terms and alt not in probes:
                     probes[alt] = 0.7
+                    stems[alt] = token
                     remaining -= 1
         weight = boost * math.log1p(depth / (1 + len(events)))
+        if aggregate:
+            weight *= term_weight(token)
         if events:
             weights[token] = weight
         for rank, event in enumerate(events):
@@ -460,6 +508,14 @@ def _per_token_raw_search(
             if scoped_name and not scoped_name.search(normalize_alias(raw_search_text(event.content))):
                 continue
             seen[event.id] = event
+            if aggregate:
+                stem = stems.get(token, token)
+                # A spelling variant is not a new aspect of the question.
+                if stem not in weights:
+                    weights[stem] = weight
+                if stem in matched.setdefault(event.id, []):
+                    continue
+                matched[event.id].append(stem)
             scores[event.id] = scores.get(event.id, 0) + weight / (10 + rank)
     # Speaker and length are soft priors. An incidental word in a long
     # transcript is weaker evidence than a direct statement.
@@ -467,10 +523,17 @@ def _per_token_raw_search(
     for key, row in seen.items():
         if row.event_type == preferred:
             scores[key] *= 1.35
-        length = len(raw_search_text(row.content))
+        text = raw_search_text(row.content)
+        if aggregate and not asks_assistant:
+            if row.event_type == "user_message":
+                scores[key] *= 1.6
+            scores[key] *= aggregate.evidence_weight(text)
+        length = len(text)
         if length > 480:
             scores[key] /= 1 + 0.25 * math.log(length / 480)
     events = [seen[key] for key in sorted(seen, key=lambda key: -scores[key])[:limit]]
+    if aggregate:
+        events = spread_evidence(events, scores, matched, weights)
     return events, weights, scoped_name
 
 

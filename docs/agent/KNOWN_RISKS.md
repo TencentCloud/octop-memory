@@ -102,11 +102,13 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Retrieval quality and validation
 
+- Distinct sessions can describe the same event. A single session can contain several valid items. Coverage reranking never certifies a total, and a unit can refer to a different clause. Dates are record times. A host should verify each component and avoid using an estimate or an incomplete list as the actual total. Older clients may display `raw` without the speaker. The local model replay fixes tool selection and cannot establish how often a deployed agent will choose it.
+
 - A passage can omit a qualifier or second event outside the preview. Multiple participants may share a sentence. The supported personal question patterns use lexical proximity and can miss paraphrases and cross-sentence references. Speaker and length weights can demote a useful long explanation. Review gained and lost hits separately and open the original path. A thread ID helps resolve context but is not an access-control mechanism.
 
 - Pronoun, unfamiliar project and field detection use lexical cues. Unrecognized names or sentence structures can evade filtering, and shorthand without a labelled value can miss. A thread ID must be stable and isolated per conversation. A leading local-only instruction stops new automatic recall. It cannot remove earlier messages or their saved snapshots from the host.
 - LongMemEval-S short answers use normalized exact matching. This misses valid paraphrases and does not grade preference compliance. A matching source session may contain many turns, and the snippet given to the reader may omit the answer. Check raw results and the official judge separately. The earlier personal-event failures
-  `f4f1d8a4_abs` and `a96c20ee_abs` now produce UNKNOWN. Inspect `6456829e_abs` for unsupported replies.
+  `f4f1d8a4_abs` and `a96c20ee_abs` now produce UNKNOWN. The later aggregate replay also refused `6456829e_abs`. Monitor all three when changing the reader.
   The 410 questions outside the earlier sample contain no new abstention cases.
 - The local answer replay tests synthetic explicit saves and short answers with one model. A correct reply can still have distracting injected facts, e.g. an unrelated codename. Inspect the hit list separately. The replay does not measure automatic extraction, real customer workflows or public end-to-end rankings.
 

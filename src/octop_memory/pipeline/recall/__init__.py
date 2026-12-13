@@ -508,6 +508,7 @@ def _recall_for_prompt_impl(
         entity_anchor_ids=decision.resolved_entity_ids,
         manual_context=manual_context,
         min_token_coverage=floor,
+        raw_scope=_session_scope_keys(thread_id=thread_id, session_id=session_id),
     )
     candidates = _filter_prompt_raw(
         candidates,
@@ -565,7 +566,7 @@ def _recall_for_prompt_impl(
             RecallSnippet(
                 source_id=c.entity_id if c.layer == "page_headline" and c.entity_id else c.source_id,
                 timestamp_iso=c.occurred_at.isoformat(),
-                role_hint=_role_for_layer(c.layer, importance=c.importance),
+                role_hint=_role_for_layer(c),
                 text=text,
                 layer=layer,
             )
@@ -589,12 +590,20 @@ def _recall_for_prompt_impl(
     return result
 
 
-def _role_for_layer(layer: str, *, importance: str) -> str:
-    """Keep the page discriminator for tools that project virtual paths."""
-    if layer == "page_headline":
+def _role_for_layer(candidate: RerankCandidate) -> str:
+    """Use the recorded event type, never role labels in raw content or payloads."""
+    if candidate.layer == "page_headline":
         return "page"
-    if layer == "atom":
-        return f"atom:{importance}"
+    if candidate.layer == "atom":
+        return f"atom:{candidate.importance}"
+    event = candidate.raw_payload
+    if candidate.layer == "raw" and isinstance(event, RawEvent):
+        return {
+            "user_message": "user",
+            "assistant_message": "assistant",
+            "tool_call": "tool",
+            "tool_result": "tool",
+        }.get(event.event_type, "raw")
     return "raw"
 
 

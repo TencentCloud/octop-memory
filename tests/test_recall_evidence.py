@@ -235,3 +235,18 @@ def test_long_answer_resume_checks_provenance_and_counts_cutoffs(monkeypatch, tm
     output.write_text(output.read_text() + "{}\n")
     with pytest.raises(ValueError, match="trailing"):
         run_sample(*args, flaky, resume=True)
+
+
+def test_interactive_history_distinguishes_sources_and_resets_numbers():
+    mode = ("evals.recall.workflow", "--interactive")
+    steps = ["/history", "/open 1", "/history", "/open 0", "/new", "/open 1", "/exit"]
+    output = run_eval(*mode, stdin="\n".join(steps)).stdout
+    first, second = output.split("新对话已就绪")
+    assert first.count("用户 · 2026-04-03") == 2
+    assert first.count("用户 · 2026-04-04") == 2
+    assert first.count("助手 · 2026-04-02") == 2
+    assert "原始记录 raw/" in first and "实际" in first.split("原始记录 raw/", 1)[1]
+    assert "请用最近一次查证的来源编号" in first and "请用最近一次查证的来源编号" in second
+    assert "原始记录 raw/" not in second
+    fresh = run_eval(*mode, stdin="/search 编译和部署一共用了多少分钟？\n/exit\n").stdout
+    assert "用户 · 2026-04-03" not in fresh

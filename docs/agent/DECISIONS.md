@@ -390,3 +390,9 @@ For strong pronouns without a unique subject, avoid adding new automatic context
 ## ADR-052: Budget a contiguous passage of a raw turn (Local, unreleased)
 
 A full turn can exceed the context budget. Its first 200 characters can also be unrelated to the question. Select one passage of projected text before budgeting. Keep the source ID, mark omitted edges and validate scoped names and references on the visible evidence. Combining distant sentences could imply a relationship the speaker never stated. For supported personal questions, require a nearby detail in the same sentence. Keep role and length as ranking signals and preserve ordinary keyword inspection. No model, persisted summary or schema migration is needed.
+
+## ADR-053: Favor complementary evidence for measured totals (Local, unreleased)
+
+Repeated discussions can crowd out another part of a comparison. Count each spelling family once per event, then discount repeated terms, particularly within the same session. Use a soft discount because two unrelated costs may be reported together. Do not generate sums, combine quotes or change the caller's limit. A recognized port or version without measurement evidence should not suppress raw fallback for an explicit measured total. Preserve the configured raw policy and Atom-only automatic injection.
+
+Expose known speakers in the existing multi-source `role_hint` field from the event type. A role embedded in a message or arbitrary payload cannot establish its source. Keep the timestamp, raw layer and original path intact. This lets the host distinguish a proposal from a report, while leaving their interpretation to the reader.

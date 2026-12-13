@@ -6,60 +6,41 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**Long-turn evidence and host search (local on 115a2d3, unreleased).**
-⚠️ Recall/write path change. A long event could exceed the result budget or leave the first 200 characters
-unrelated to the question. See ADR-052, `pipeline/recall/passage.py`, `parser.py` and `multi_source.py`.
-Tool searches now return a bounded excerpt while retaining original path reads. Automatic injection stays
-Atom-only. No capture, persistent format, public signature, budget or production model change.
-The interactive `/search` now follows the conversation. Companion Harness work on `9afff4f` forwards the
-runtime thread to compatible searches. Without that change two projects can still appear for one pronoun.
+**Project recall, cross-session evidence and host search (local on develop `4024005`, unreleased).**
+⚠️ Recall/write path change. Repeated mentions could displace other costs. Deployment ports could
+suppress elapsed-time evidence, and hosts could not distinguish user records from assistant proposals.
+See ADR-050 through ADR-053, `pipeline/recall/{aggregate,multi_source,passage}.py`, the multi-source
+renderer in `pipeline/recall/__init__.py` and the [test matrix](TEST_MATRIX.md). Automatic recall
+stays Atom-only. No changes to capture, persistent data, public signatures, model calls or default budgets.
 
-The [test matrix](TEST_MATRIX.md) covers verification. The 58 focused SQLite and PostgreSQL tests passed.
-With the local Harness change, 209 selected Harness and 82 Octop cases passed. A scripted LangChain Agent
-passed all eight thread, history, preview and readback checks on each backend. `make all` passed with
-dedicated PostgreSQL (1,935 passed, 19 skipped). The 18 optional cases passed in their own environments.
-One descriptor test requires Linux `/proc`. No installed host or live data was changed.
+The companion local Harness patch on `9afff4f` passes runtime thread IDs, shows the speaker and
+recording time and flags missing literal matches in supported two-item totals. An absent preview
+does not prove the source is absent. Neither checkout is installed in the running host. In a checkout
+run `PYTHONPATH=src python -m evals.recall.workflow --interactive` and try `/demo`, `/history`, then
+`/open 1`. The optional `--harness` path exercises actual prompt snapshots. Only temporary data is used.
 
-Compared with 115a2d3, the four evidence diagnostics gained 47 positives and lost 22 at five.
-On all 500 LongMemEval-S questions with local Qwen3 4B, 470 answerable cases saw session hits increase from
-442 to 444, complete session sets from 338 to 353 and normalized exact replies from 80 to 97.
-Exact replies went from 10 to 12 on the earlier 60 positives and from 70 to 85 on the other 410.
-Explicit refusals on the same 30 unanswerable cases went from 28 to 29. Cutoffs (1 to 0)
-counted as failures. The paired run used the prior reader with a prefix-checked continuation wrapper.
-The updated CLI implements recovery directly. Start a fresh output when the reader hash changes.
-Assess unsupported aggregate answers, paraphrases, role coverage and official grading separately.
+`make all` passed with dedicated PostgreSQL (1,956 passed, 19 skipped). The 18 optional tests passed
+in separate environments. One descriptor test requires Linux `/proc`. Both backends passed the 78
+focused cases combined and eight scripted Agent checks each. With local Memory on the import path,
+213 Harness and 82 Octop consumer cases passed. Harness also passed `make all` against its released
+dependency (2,361 passed, 36 skipped).
 
-**Interactive trial (local, unreleased).** Run `PYTHONPATH=src python -m evals.recall.workflow --interactive`
-in a checkout and enter `/demo`. The optional `--harness` path reads actual prompt candidates.
-The trial shows evidence without model calls. Explicit saves and edits affect only temporary SQLite.
-Standalone and Harness smoke tests covered switching, correction, original quote readback and independent
-threads. See the [test matrix](TEST_MATRIX.md) for reproduction. No production behavior changed.
+Compared with d429d8e, four evidence replays gained 10 positives and lost three at five. LoCoMo
+all-evidence hits decreased by one. LongMemEval-S and BEAM showed higher observed p95 latency under
+concurrent local inference. Recheck latency in isolation. Among 121 answerable multi-session questions,
+117 to 118 had a relevant session and 63 to 75 had all labeled sessions. Local Qwen3 4B exact
+answers increased from 3 to 5. Correct refusals increased from 29 to 30 on the same 30 unanswerable
+questions. The 58 positives outside the development split improved from 30 to 35 complete session sets
+and from one to two exact replies. These counts use a fixed reader, not the official judge. Do not
+extrapolate them to all 500 answers.
 
-**Earlier project recall work (through cc6e487 on develop `4024005`, unreleased).**
-⚠️ Recall/write path change. An identical follow-up could keep the previous project after a switch.
-An unfamiliar project could match a different project's ticket. Two facts could be indistinguishable
-in a comparison. A headline could lead to a nonexistent Atom and a repeated lookup could miss an edit.
-See ADR-050 and ADR-051, `pipeline/recall/`, `core.py`, `application/runtime.py` and
-`storage/backends/postgres.py`. Automatic injection remains Atom-only. Capture, persistent formats,
-production model calls, public signatures and defaults are unchanged.
-
-The [test matrix](TEST_MATRIX.md) covers reproduction. The 38 work-recall cases passed on SQLite and
-dedicated PostgreSQL combined. The 115-atom replay returned all 26 answers in the first five, 25 at rank one,
-with no false injections. The bilingual regression including [#85](https://github.com/TencentCloud/octop-memory/issues/85)
-passed 12 negatives and 6 positives. Harness 1.0.15 workflow replay passed 7 positives and 6 negatives.
-Harness source `9afff4f` passed 164 consumer tests and Octop `8ad85932` passed 82 selected tests with
-this checkout on the import path. The installed applications were unchanged.
-
-In 46 synthetic graph turns, local `qwen3:4b` returned 18 exact answers without recall, 31 with develop,
-28 with `d401917` and 45 with this change. It still copied a port from a previous answer after switching to
-an unknown project, despite an empty current snapshot. One control received irrelevant codenames.
-Investigate those host and retrieval cases separately. The four raw-only tool replays improved SQLite
-Hit@5 overall, with 27 lost positives and nonempty results on all 200 unanswerable queries.
-The LongMemEval-S local sample hit 56/60 answer sessions (develop 9/60). Short exact matches rose from
-0 to 10. Explicit abstentions fell from 30/30 to 28/30. This is a reader diagnostic with no official judge.
-Check missing evidence, open-ended replies, large PostgreSQL namespaces and extraction separately.
-`make all` passed with dedicated PostgreSQL (1,913 passed, 19 skipped). All 18 optional Harness and
-Chroma cases passed in their own environments. The remaining descriptor test requires Linux `/proc`.
+With scripted tool selection and a real local reader, 16 synthetic numerical tasks improved from
+7 to 11 strict answers. Three correct equations still failed the prescribed output format. The model
+combined two prices for one service and reported a subtotal when an item was missing. Another 16 tasks
+isolating the host warning improved from 9 to 11, with one lost refusal. Keep investigating coverage,
+unverified totals, preferences and previous-turn contamination. Earlier synthetic project-switch
+replays still showed an old port copied from prior messages for an unknown project. An empty current
+snapshot cannot remove prior replies. Official grading, matched competitor runs and deployed use remain open.
 
 The current code baseline is **1.0.8**, as declared in `pyproject.toml`. The following work is merged and no longer
 awaiting review or release. Inclusion in the baseline does not mean the current environment has revalidated
