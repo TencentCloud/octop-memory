@@ -6,21 +6,22 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**Search latency and parity (local, unreleased).** See ADR-054 and the strict evidence diagnostic
-in [TEST_MATRIX](TEST_MATRIX.md). Compared with e3a2544, serial SQLite replay preserved the full
-ordered responses on 3,406 queries and all 500 LongMemEval-S reader inputs. No model was called
-for this parity check. Pooling two runs in opposite orders, search p95 fell from 17.37 to 11.46 ms on
-LongMemEval-S, 18.44 to 12.38 ms on its 223 questions with aggregate cues, and 24.55 to 17.72 ms
-on BEAM. Existing timeouts and prompt budgets remain in force.
+**Concurrent explicit search (local, unreleased).** ⚠️ Recall/write path change.
+A late term used to discard all raw evidence. See ADR-055, `pipeline/recall/{multi_source,timeout}.py`,
+`recall_with_status` and `application/runtime.py`. Preserve completed probes, mark incomplete tool
+results, and never cache a partial answer. Automatic injection stays Atom-only. No new settings,
+stored fields, schema or public method parameters. Running driver calls may still hold locks.
+This does not settle the generic timeout review in [PR #104](https://github.com/TencentCloud/octop-memory/pull/104).
 
-Under uncontrolled overlap with both test suites the two reader runs differed on 17 inputs. One
-search returned no snippets where the other returned five (13 empty only on the old revision,
-four only on the new one). One PostgreSQL cross-entity search also returned nothing in the first
-full gate. The isolated case passed three times per backend per revision. No trace exists for
-that failure. In a separate four-thread reproduction with independent SQLite
-stores, 179 of 204 explicit searches on the 17 selected questions timed out at the raw stage (188
-at e3a2544). Serial checks on the same sample had zero and three timeouts respectively. These
-stress cases were selected for earlier discrepancies. Distinguish incomplete searches from true misses.
+Against 249ed07, the strict serial evidence replay matched all 3,406 responses. In a separate
+four-worker SQLite diagnostic, the first 17 questions were selected for earlier discrepancies.
+Each worker ran three repetitions per question. Relevant session hits increased from 20 to 181
+of 192 answerable requests. On another 40 questions selected by hashed ID, hits increased from
+174 to 379 of 444 and all-session hits from 151 to 291. All 306 raw timeouts among those 480
+requests had warnings. Raw timeouts rose from 256, p95 rose from 86 to 99 ms, and unanswerable
+requests with snippets rose from 21 to 24 of 36. Two of 480 sequential checks on that sample
+also timed out. Check abstentions with a real reader and reduce contention. Repeated requests
+are not independent questions. No model scoring, production throughput or competitor ranking.
 
 **Project recall, cross-session evidence and host search (local on develop `4024005`, unreleased).**
 ⚠️ Recall/write path change. Repeated mentions could displace other costs. Deployment ports could
@@ -35,9 +36,9 @@ does not prove the source is absent. Neither checkout is installed in the runnin
 run `PYTHONPATH=src python -m evals.recall.workflow --interactive` and try `/demo`, `/history`, then
 `/open 1`. The optional `--harness` path exercises actual prompt snapshots. Only temporary data is used.
 
-`make all` passed with dedicated PostgreSQL (1,970 passed, 19 skipped). The 18 optional tests passed
-in separate environments. One descriptor test requires Linux `/proc`. Both backends passed the 78
-focused cases combined and eight scripted Agent checks each. With local Memory on the import path,
+`make all` passed with dedicated PostgreSQL (1,986 passed, 19 skipped). The 18 optional tests passed
+in separate environments. One descriptor test requires Linux `/proc`. Both backends passed the 88
+focused cases combined and 18 scripted Agent checks each. With local Memory on the import path,
 213 Harness and 82 Octop consumer cases passed. Harness also passed `make all` against its released
 dependency (2,361 passed, 36 skipped).
 

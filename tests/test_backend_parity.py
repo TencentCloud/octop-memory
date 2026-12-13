@@ -3470,3 +3470,125 @@ class TestRawEvidence:
         service.save(setting + " " + report, topic="Atlas")
         assert [s.text for s in service.recall(question).snippets] == [setting + " " + report]
         assert [h["layer"] for h in service.search(question)["hits"]] == ["atom"]
+
+
+class TestIncompleteSearch:
+    @pytest.fixture
+    def service(self, backend: Any):
+        from octop_memory import MemoryService
+
+        return MemoryService(Memory(namespace="timeouts", backend=backend))
+
+    def test_slow_term_preserves_only_finished_evidence(self, service, monkeypatch):
+        from octop_memory.pipeline.recall import multi_source
+
+        memory = service.memory
+        kept = memory.add_raw("orchid hosting cost 14 dollars", event_type="user_message", session_id="older")
+        memory.add_raw("orchid hosting cost 99 dollars", event_type="user_message", session_id="here")
+        memory.add_raw("orchid private file", event_type="user_message", payload={"manual_document_evidence": True})
+        late = memory.add_raw("storage cost 26 dollars", event_type="user_message", session_id="other")
+        read = memory.search_raw
+        entered, release, finished = (threading.Event() for _ in range(3))
+        calls = []
+
+        def slow(token, *, limit):
+            calls.append(token)
+            if len(calls) == 1:
+                return read(token, limit=limit)
+            entered.set()
+            try:
+                assert release.wait(5)
+                return [late]
+            finally:
+                finished.set()
+
+        # Leave time for a real PG query before stalling the second one.
+        monkeypatch.setattr(multi_source, "DEFAULT_RAW_BUDGET_MS", 140)
+        monkeypatch.setattr(memory, "search_raw", slow)
+        try:
+            result = service.search("orchid storage", thread_id="here")
+            assert entered.is_set() and not finished.is_set()
+            assert result["empty_reason"] is None and result["total"] == 1
+            assert "incomplete" in result["warning"]
+            (hit,) = result["hits"]
+            assert hit["source_id"] == kept.id and hit["role_hint"] == "user"
+            assert hit["snippet"] == kept.content and kept.content in service.get(hit["path"])["excerpt"]
+        finally:
+            release.set()
+            assert finished.wait(5)
+        assert len(calls) == 2 and result["total"] == 1
+        monkeypatch.setattr(memory, "search_raw", read)
+        fresh = service.search("orchid storage", thread_id="here")
+        assert "warning" not in fresh
+        assert {h["source_id"] for h in fresh["hits"]} == {kept.id, late.id}
+
+    def test_incomplete_lookup_does_not_fill_cache(self, service, monkeypatch):
+        from octop_memory.pipeline.recall import multi_source, recall_for_prompt
+        from octop_memory.pipeline.recall.cache import RecallCache
+
+        memory = service.memory
+        first = memory.add_raw("orchid hosting", event_type="user_message")
+        second = memory.add_raw("storage backup", event_type="user_message")
+        cache = RecallCache()
+        count = 0
+
+        def probes(it, **kwargs):
+            nonlocal count
+            count += 1
+            if count == 1:
+                return [next(it)], False
+            return list(it), True
+
+        monkeypatch.setattr(multi_source, "collect_raw", probes)
+
+        def ids():
+            result = recall_for_prompt(memory, "orchid storage", atom_only=False, thread_id="read", cache=cache)
+            return {s.source_id for s in result.snippets}
+
+        assert ids() == {first.id}
+        assert ids() == ids() == {first.id, second.id}
+        assert count == 2
+
+    def test_incomplete_probe_applies_admission_and_fallback(self, service, monkeypatch):
+        from octop_memory.pipeline.recall import multi_source, recall_for_prompt
+
+        memory = service.memory
+        memory.add_raw("orchid hosting", event_type="user_message")
+        monkeypatch.setattr(multi_source, "collect_raw", lambda it, **_: ([next(it)], False))
+        assert not service.recall("orchid storage").snippets
+        assert not recall_for_prompt(memory, "orchid storage", atom_only=False, min_token_coverage=1).snippets
+        assert not recall_for_prompt(memory, "orchid storage", atom_only=False, raw_policy="never").snippets
+        node = service.save("orchid uses green pots")
+        result = service.search("orchid storage")
+        assert [hit["source_id"] for hit in result["hits"]] == [node.atom_id]
+        assert result["warning"] and result["empty_reason"] is None
+
+    def test_unfinished_empty_search_and_concurrent_miss_are_distinct(self, service, monkeypatch):
+        from octop_memory.pipeline.recall import multi_source
+
+        local = threading.local()
+        both = threading.Barrier(2, timeout=5)
+
+        def collect(probes, **kwargs):
+            both.wait()
+            return [], local.complete
+
+        def request(complete):
+            local.complete = complete
+            return service.search("unrecorded")
+
+        monkeypatch.setattr(multi_source, "collect_raw", collect)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            partial, empty = pool.map(request, [False, True])
+        assert partial["hits"] == [] and partial["total"] == 0
+        assert "timed out" in partial["empty_reason"] == partial["warning"]
+        assert empty == {"hits": [], "total": 0, "empty_reason": "no_matches"}
+
+    def test_expired_stage_preserves_upgrade_hint(self, service, monkeypatch):
+        from octop_memory.pipeline.recall import multi_source
+
+        monkeypatch.setattr(service.memory, "raw_search_index_ready", lambda: False)
+        monkeypatch.setattr(multi_source.Stopwatch, "expired", property(lambda _: True))
+        result = service.search("unrecorded")
+        assert "timed out" in result["warning"]
+        assert "db upgrade-index" in result["warning"] == result["empty_reason"]

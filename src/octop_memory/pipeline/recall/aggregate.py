@@ -44,16 +44,20 @@ _ESTIMATE_WORDS = (
     "forecasts",
     "set aside",
 )
-_ESTIMATE = re.compile(r"估计|预估|预计|估算|建议|计划|\b(?:" + "|".join(_ESTIMATE_WORDS) + r")\b", re.I)
+_ESTIMATE_HAN = ("估计", "预估", "预计", "估算", "建议", "计划")
+_ESTIMATE = re.compile(r"\b(?:" + "|".join(_ESTIMATE_WORDS) + r")\b", re.I)
 
 
 def _has_estimate(text: str) -> bool:
-    # Rule out long ASCII transcripts with no possible match before the
-    # word-boundary checks. Non-ASCII text needs full Unicode case matching.
-    if text.isascii():
-        lower = text.lower()
-        return any(word in lower for word in _ESTIMATE_WORDS) and bool(_ESTIMATE.search(text))
-    return bool(_ESTIMATE.search(text))
+    if not text.isascii():
+        if any(word in text for word in _ESTIMATE_HAN):
+            return True
+        # Unicode IGNORECASE includes non-ASCII equivalents of ASCII
+        # letters. A plain lowercase substring filter could miss them.
+        if "\u0130" in text or "\u0131" in text or "\u017f" in text or "\u212a" in text:
+            return bool(_ESTIMATE.search(text))
+    lower = text.lower()
+    return any(word in lower for word in _ESTIMATE_WORDS) and bool(_ESTIMATE.search(text))
 
 
 def split_subjects(topic: str) -> str:
@@ -99,7 +103,7 @@ def aggregate_query(query: str) -> AggregateQuery | None:
         return None
     units = ((_COST, _MONEY), (_DISTANCE, _LENGTH), (_DURATION, _INTERVAL))
     return AggregateQuery(
-        estimates=bool(_ESTIMATE.search(query)),
+        estimates=_has_estimate(query),
         units=tuple(unit for cue, unit in units if cue.search(query)),
     )
 

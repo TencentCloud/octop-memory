@@ -5,11 +5,10 @@ and returns a flat ``list[RerankCandidate]`` ready for the reranker.
 Per D39-A this is **synchronous sequential** in the router-provided
 source order.
 
-Each source call is wrapped in :func:`octop_memory.pipeline.recall.timeout.with_deadline`
-so a stuck SQLite call can't drag the whole pipeline past the global
-hard deadline. Per-source timeouts are taken from D43-A defaults but
-clamped to the remaining global budget so we don't spend 50ms on
-atom when only 30ms is left overall.
+Each source has a deadline within the remaining recall budget. Raw
+queries publish completed term lists for fusion before snippet selection.
+Vector and raw workers use separate pools. A timeout can leave only part
+of the requested evidence available.
 """
 
 from __future__ import annotations
@@ -17,9 +16,10 @@ from __future__ import annotations
 import logging
 import math
 import re
+import time
 from collections import OrderedDict
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
@@ -49,6 +49,7 @@ from octop_memory.pipeline.recall.timeout import (
     DEFAULT_RAW_BUDGET_MS,
     Stopwatch,
     TimeoutExceededError,
+    collect_raw,
     vector_with_deadline,
     with_deadline,
 )
@@ -147,6 +148,7 @@ def gather_candidates(
 
     for source in sources:
         if stopwatch.expired:
+            stopwatch.split("total_timeout")
             break
 
         if source == "atom":
@@ -168,27 +170,33 @@ def gather_candidates(
             continue
 
         if source == "raw":
-            raw_budget = min(DEFAULT_RAW_BUDGET_MS, max(1, stopwatch.remaining_ms))
+            deadline = time.monotonic() + min(DEFAULT_RAW_BUDGET_MS, stopwatch.remaining_ms) / 1000
             try:
-                events, weights, scoped_name = with_deadline(
-                    lambda: _per_token_raw_search(
+                batches, complete = collect_raw(
+                    _raw_probes(
                         memory,
                         parsed,
                         limit=per_source_limit * 2,
                         owner=owner,
                         scope=raw_scope,
-                        hidden=raw_seen_ids,
+                        hidden=frozenset(raw_seen_ids),
+                        deadline=deadline,
                         aggregate=aggregate,
                     ),
-                    stage="raw",
-                    budget_ms=raw_budget,
+                    deadline=deadline,
                 )
-            except TimeoutExceededError:
-                stopwatch.split("raw_timeout")
-                continue
             except DRIVER_ERRORS:
                 _log.warning("recall raw gather failed", exc_info=True)
                 continue
+            if not complete:
+                stopwatch.split("raw_timeout")
+            if stopwatch.expired:
+                stopwatch.split("total_timeout")
+                break
+            if not batches:
+                continue
+            events, weights = _rank_raw_probes(batches, parsed, aggregate, limit=per_source_limit * 2)
+            scoped_name = batches[0].scoped_name
             kept = 0
             pattern = None if refs else passage_pattern(weights)
             relation = personal_question(parsed.text, topic_terms(parsed)) if not refs else None
@@ -394,9 +402,11 @@ def _inflections(word: str) -> tuple[str, ...]:
     return (word + "s", word + "ed", word + "ing")
 
 
-def _owner_pattern(memory: Memory, owner: str) -> re.Pattern[str]:
+def _owner_pattern(memory: Memory, owner: str, deadline: float) -> re.Pattern[str]:
     """Raw events have no owner FK. Require an explicit name in the projected evidence."""
     entity = memory.get_entity(owner)
+    if time.monotonic() >= deadline:
+        raise TimeoutError
     names = {normalize_alias(a.alias) for a in memory.list_aliases(entity_id=owner)}
     if entity:
         names.add(normalize_alias(entity.canonical_name))
@@ -420,17 +430,27 @@ def _raw_terms(terms: tuple[str, ...], topic: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys((*words, *pairs, *terms)))[:24]
 
 
-def _per_token_raw_search(
+@dataclass(frozen=True, slots=True)
+class _RawProbe:
+    token: str
+    stem: str
+    weight: float
+    events: list[RawEvent]
+    scoped_name: re.Pattern[str] | None
+
+
+def _raw_probes(
     memory: Memory,
     parsed: ParsedQuery,
     *,
     limit: int,
     aggregate: AggregateQuery | None,
     scope: frozenset[str],
-    hidden: set[str],
+    hidden: frozenset[str],
+    deadline: float,
     owner: str | None = None,
-) -> tuple[list[RawEvent], dict[str, float], re.Pattern[str] | None]:
-    """Fuse independent term rankings so generic leading words cannot exhaust the pool."""
+) -> Iterator[_RawProbe]:
+    """Publish one whole result list per probe, after owner resolution."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
     refs = references(topic)
     # Search the requested subject first. A project name alone must not
@@ -439,46 +459,30 @@ def _per_token_raw_search(
     if not terms:
         terms = topic_terms(replace(parsed, topic=None)) or (parsed.text,)
     named = parsed.topic is not None and parsed.topic != normalize_alias(parsed.text)
-    scoped_name = _owner_pattern(memory, owner) if owner and (refs or named or parsed.has_coreference) else None
+    scoped_name = (
+        _owner_pattern(memory, owner, deadline) if owner and (refs or named or parsed.has_coreference) else None
+    )
     if aggregate:
         split = split_subjects(topic)
         focused = topic_terms(replace(parsed, topic=split))
         if focused:
             terms, topic = focused, split
-    matched: dict[str, list[str]] = {}
-    weights: dict[str, float] = {}
-    scores: dict[str, float] = {}
-    seen: dict[str, RawEvent] = {}
     # Bounded probes keep a long user turn from spawning hundreds of FTS calls.
     depth = min(limit, 32)
-    first_person = re.search(
-        r"\b(?:did|do|does|am|is|was|are|were|have|had|has) (?:i|my|we|our)\b|"
-        r"\b(?:i|we) (?:have|had|said|told|mentioned|prefer|use|own|got|used)\b|"
-        r"我的|我们|我(?:说|提|用|买|上次|之前|喜欢|记得|当时|想起)",
-        parsed.text,
-        re.I,
-    )
-    asks_assistant = bool(
-        re.search(
-            r"\byou (?:suggested|said|mentioned|told|recommended|wrote|gave|created|advised|listed|explained)\b"
-            r"|你(?:上次|之前|当时)?(?:推荐|提到|建议|说|写|列出|生成)",
-            parsed.text,
-            re.I,
-        )
-    )
-    if aggregate and re.search(
-        r"\b(?:did|would|have) you (?:recommend|suggest|estimate|quote|budget)\b", parsed.text, re.I
-    ):
-        asks_assistant = True
     # Exact probes always run first. Use spare slots only for sparse
     # multiword queries. A derived spelling contributes less than a literal.
     probes = OrderedDict.fromkeys(terms if refs else _raw_terms(terms, topic), 1.0)
     stems: dict[str, str] = {}
     remaining = max(0, 16 - len(probes))
     while probes:
+        # Owner resolution and a failed driver call can also consume the budget.
+        if time.monotonic() >= deadline:
+            return
         token, boost = probes.popitem(last=False)
         try:
             events = memory.search_raw(token, limit=depth)
+        except TimeoutError:
+            raise
         except DRIVER_ERRORS as exc:
             _log.warning("recall raw search failed for token %r: %s", token, exc, exc_info=True)
             continue
@@ -501,8 +505,40 @@ def _per_token_raw_search(
         weight = boost * math.log1p(depth / (1 + len(events)))
         if aggregate:
             weight *= term_weight(token)
+        yield _RawProbe(token, stems.get(token, token), weight, events, scoped_name)
+
+
+def _rank_raw_probes(
+    batches: list[_RawProbe], parsed: ParsedQuery, aggregate: AggregateQuery | None, *, limit: int
+) -> tuple[list[RawEvent], dict[str, float]]:
+    """Use exactly the same fusion and admission path for complete and partial lookups."""
+    matched: dict[str, list[str]] = {}
+    weights: dict[str, float] = {}
+    scores: dict[str, float] = {}
+    seen: dict[str, RawEvent] = {}
+    first_person = re.search(
+        r"\b(?:did|do|does|am|is|was|are|were|have|had|has) (?:i|my|we|our)\b|"
+        r"\b(?:i|we) (?:have|had|said|told|mentioned|prefer|use|own|got|used)\b|"
+        r"我的|我们|我(?:说|提|用|买|上次|之前|喜欢|记得|当时|想起)",
+        parsed.text,
+        re.I,
+    )
+    asks_assistant = bool(
+        re.search(
+            r"\byou (?:suggested|said|mentioned|told|recommended|wrote|gave|created|advised|listed|explained)\b"
+            r"|你(?:上次|之前|当时)?(?:推荐|提到|建议|说|写|列出|生成)",
+            parsed.text,
+            re.I,
+        )
+    )
+    if aggregate and re.search(
+        r"\b(?:did|would|have) you (?:recommend|suggest|estimate|quote|budget)\b", parsed.text, re.I
+    ):
+        asks_assistant = True
+    for batch in batches:
+        events, weight, scoped_name = batch.events, batch.weight, batch.scoped_name
         if events:
-            weights[token] = weight
+            weights[batch.token] = weight
         for rank, event in enumerate(events):
             if is_runtime_error(event) or event.payload.get("manual_document_evidence"):
                 continue
@@ -510,7 +546,7 @@ def _per_token_raw_search(
                 continue
             seen[event.id] = event
             if aggregate:
-                stem = stems.get(token, token)
+                stem = batch.stem
                 # A spelling variant is not a new aspect of the question.
                 if stem not in weights:
                     weights[stem] = weight
@@ -535,7 +571,7 @@ def _per_token_raw_search(
     events = [seen[key] for key in sorted(seen, key=lambda key: -scores[key])[:limit]]
     if aggregate:
         events = spread_evidence(events, scores, matched, weights)
-    return events, weights, scoped_name
+    return events, weights
 
 
 def _gather_page_headlines(

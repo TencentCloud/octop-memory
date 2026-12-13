@@ -357,6 +357,13 @@ PostgreSQL 每个数据库执行一次，所有命名空间共用。建索引期
 显式 `memory_search` 会返回其他来源的可用结果，并在 `warning` 中提示升级命令。没有命中时，`empty_reason` 也会提示升级。
 升级一旦提交，下次搜索就能查到历史配文和漏迁期间新写入的文字。
 
+### 查证未完成
+
+显式调用 `memory_search` 或 `MemoryService.search()` 时，即使有命中，也要向用户或模型展示可选的 `warning`。
+部分来源超时后，已查到的证据仍可通过路径回读。需要计算合计时，先单独查证缺少的项目。
+没有命中且出现警告时，`empty_reason` 携带相同的提示。正常查完且没有匹配时仍返回 `no_matches`。
+超时和索引升级提示可同时出现。请直接展示警告，无需解析文案。自动 Atom-only 预取不会向提示词注入这段警告。
+
 ## 修改适配器
 
 共用业务逻辑放 `application/`；宿主层只转换 hook/tool contract。现有 OpenClaw/Hermes 适配暴露

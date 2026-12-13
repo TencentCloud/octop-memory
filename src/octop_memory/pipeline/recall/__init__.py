@@ -35,6 +35,7 @@ from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import MANUAL_DOCUMENTS_RECALL_KEY, is_runtime_error
 from octop_memory.pipeline.recall.rerank import RerankCandidate
 from octop_memory.pipeline.recall.suppress import manual_recall_policy
+from octop_memory.pipeline.recall.timeout import Stopwatch
 from octop_memory.storage.driver_errors import DRIVER_ERRORS
 from octop_memory.types import AtomCard, RawEvent
 
@@ -371,11 +372,53 @@ def recall_for_prompt(
     by ``limit`` AND the token budget. Empty query → empty result, no
     side effects, no cache pollution.
     """
+    result, _ = recall_with_status(
+        memory,
+        query,
+        thread_id=thread_id,
+        session_id=session_id,
+        limit=limit,
+        weights=weights,
+        per_entity_cap=per_entity_cap,
+        suppress_threshold=suppress_threshold,
+        min_token_coverage=min_token_coverage,
+        total_budget_tokens=total_budget_tokens,
+        total_budget_ms=total_budget_ms,
+        cache=cache,
+        now=now,
+        raw_policy=raw_policy,
+        atom_only=atom_only,
+        manual_context=manual_context,
+    )
+    return result
+
+
+def recall_with_status(
+    memory: Memory,
+    query: str,
+    *,
+    thread_id: str | None,
+    limit: int,
+    raw_policy: str,
+    atom_only: bool,
+    total_budget_ms: int,
+    min_token_coverage: float,
+    session_id: str | None = None,
+    weights: tuple[float, float, float, float, float] | None = None,
+    per_entity_cap: int = 3,
+    suppress_threshold: float = 0.85,
+    total_budget_tokens: int = 1500,
+    cache: object | None = None,
+    now: datetime | None = None,
+    manual_context: dict[str, str] | None = None,
+) -> tuple[RecallResult, bool]:
+    """Return the current call's result and whether any source ran out of time."""
+    sw = Stopwatch(total_budget_ms=total_budget_ms)
     if not query or not query.strip():
-        return RecallResult(snippets=[], rendered="")
+        return RecallResult(snippets=[], rendered=""), False
 
     try:
-        return _recall_for_prompt_impl(
+        result = _recall_for_prompt_impl(
             memory,
             query,
             thread_id=thread_id,
@@ -386,7 +429,7 @@ def recall_for_prompt(
             suppress_threshold=suppress_threshold,
             min_token_coverage=min_token_coverage,
             total_budget_tokens=total_budget_tokens,
-            total_budget_ms=total_budget_ms,
+            sw=sw,
             cache=cache,
             now=now,
             raw_policy=raw_policy,
@@ -395,7 +438,8 @@ def recall_for_prompt(
         )
     except DRIVER_ERRORS:
         _log.warning("recall_for_prompt failed; degrading to empty recall", exc_info=True)
-        return RecallResult(snippets=[], rendered="")
+        result = RecallResult(snippets=[], rendered="")
+    return result, sw.incomplete
 
 
 def _recall_for_prompt_impl(
@@ -410,7 +454,7 @@ def _recall_for_prompt_impl(
     suppress_threshold: float,
     min_token_coverage: float,
     total_budget_tokens: int,
-    total_budget_ms: int,
+    sw: Stopwatch,
     cache: object | None,
     now: datetime | None,
     raw_policy: str,
@@ -432,11 +476,8 @@ def _recall_for_prompt_impl(
     from octop_memory.pipeline.recall.router import route
     from octop_memory.pipeline.recall.suppress import suppress_duplicates
     from octop_memory.pipeline.recall.thread_state import push_query_mentions, push_recall_hits
-    from octop_memory.pipeline.recall.timeout import Stopwatch
 
     pin = now or datetime.now(UTC)
-
-    sw = Stopwatch(total_budget_ms=total_budget_ms)
 
     # 1-2. Parse + route -----------------------------------------------
     parsed = parse_query(query, now=pin)
@@ -585,7 +626,7 @@ def _recall_for_prompt_impl(
         return RecallResult(snippets=[], rendered="")
 
     result = RecallResult(snippets=accepted, rendered=_render(accepted, query, topics=topics))
-    if typed_cache is not None and cache_thread is not None:
+    if typed_cache is not None and cache_thread is not None and not sw.incomplete:
         typed_cache.set(thread_id=cache_thread, query=query, value=result)
     return result
 

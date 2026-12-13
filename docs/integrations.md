@@ -365,6 +365,15 @@ returns available hits with a `warning` containing the upgrade command. With zer
 also carries the hint. After the upgrade commits, the next search can use captured turns, including those
 written while the upgrade was pending.
 
+### Incomplete searches
+
+For explicit `memory_search` and `MemoryService.search()`, forward the optional `warning` with
+or without hits. A source that runs out of time can leave useful results. Display their citations,
+but verify missing items separately before stating a total. With zero hits, `empty_reason` carries
+the same warning. A completed search with no matches keeps `no_matches`. The index upgrade hint
+can appear alongside a timeout. Treat the warning as display text. Automatic Atom-only prefetch
+does not insert this message into a prompt.
+
 ## Modifying adapters
 
 Put shared behavior in `application/`; host adapters only translate hook/tool contracts.

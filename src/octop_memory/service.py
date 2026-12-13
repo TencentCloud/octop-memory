@@ -171,6 +171,9 @@ class MemoryService:
             {"hits": [{"path", "score", "snippet", "layer", "role_hint",
                        "occurred_at", "source_id"}, ...],
              "total": int, "empty_reason": str | None}
+
+        Check the optional ``warning`` even when hits are present. An
+        unfinished search or pending raw index can omit relevant evidence.
         """
         return self._runtime.memory_search(
             {"query": query, "maxResults": max_results, "corpus": corpus, "thread_id": thread_id}

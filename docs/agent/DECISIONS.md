@@ -402,3 +402,16 @@ Expose known speakers in the existing multi-source `role_hint` field from the ev
 A correct source can survive a hit-rate comparison while the supporting passage, order, timestamp or speaker changes. Hash the public response after stopping the search timer. Compare the ordered hits and all other fields, including responses to unlabelled and unanswerable queries. Keep strict comparison opt-in since retrieval experiments intentionally change results. Existing reports remain usable for hit-rate comparisons.
 
 Restrict reuse to one query. Never cache a past search to improve a repeated-query timing. Bound Jaccard by the ratio of set sizes and prune only when strictly below the caller's threshold. Preserve the Unicode fallback for estimate cues and the same rounding of Han and other characters.
+
+## ADR-055: Keep completed raw probes on timeout (Local, unreleased)
+
+Discarding the entire raw source because of one slow term can turn known evidence into a false miss.
+Publish complete per-term results up to the existing FTS deadline. Do not stream individual rows,
+reissue a slow query, or mix partial lists from different requests. Keep the worker slot reserved
+until a running driver call exits. Use a separate bounded pool so a slow history lookup does not
+take an embedding worker. Rank and filter the snapshot in the caller, including hidden event,
+thread and owner checks. This can cost more than returning an empty answer.
+
+Expose an incomplete lookup only through the existing optional warning and empty-result reason.
+Preserve any index maintenance hint. Keep incomplete answers out of the recall cache. A partial
+lookup cannot establish that a fact is absent or that every operand has been found.

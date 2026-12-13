@@ -126,7 +126,7 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   uses lexical overlap. A low floor can admit a wrong port on a shared word, and a high floor can miss a
   paraphrase. Independent durable-value checks and workload-specific negative-query evaluation remain follow-up work.
 - Hermes captures raw without automatic extraction; its prefetch stays empty until canonical atoms exist through save or promotion.
-- Machine load affects recall wall-clock budgets. A raw-stage timeout under concurrent load can look like a genuine miss. The single-use executor also joins its worker on exit. Record stage splits separately from wall time before attributing delays to the storage backend.
+- Machine load affects recall wall-clock budgets. A late raw read can still hold a connection lock and a worker slot. A ninth concurrent request may exhaust its budget waiting for a slot. The raw deadline covers acquisition and term reads. Caller-side scoring, formatting and the generic single-use executor joining on exit can extend wall time. A caller ignoring tool warnings can mistake partial evidence for a complete result. Measure stage and end-to-end latency separately.
 - Managed local Chroma has a real-service synthetic evaluation for SQLite and PostgreSQL. One process owns
   a writable Chroma directory. The cosine floor needs calibration for each deployed model. Pending work after
   an outage can be retried with `db sync-embeddings`. The Qdrant adapter still has mock-level coverage.

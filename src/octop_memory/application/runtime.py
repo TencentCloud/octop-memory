@@ -37,7 +37,7 @@ from octop_memory.pipeline.extractor import CandidateExtractor
 from octop_memory.pipeline.page.regenerator import regenerate_dirty
 from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
-from octop_memory.pipeline.recall import recall_for_prompt
+from octop_memory.pipeline.recall import recall_with_status
 from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
@@ -260,7 +260,8 @@ class MemoryRuntime:
                 ...
               ],
               total: int,
-              empty_reason: str | null
+              empty_reason: str | null,
+              warning?: str
             }
         """
         query = params.get("query")
@@ -294,6 +295,7 @@ class MemoryRuntime:
         raw_policy = recall_cfg["raw_policy"]
 
         upgrade_hint = None
+        incomplete = False
 
         # Layer 1: SQLite-backed atom / raw recall. Skipped when
         # the agent explicitly asks for sessions/host files, or when the
@@ -308,7 +310,7 @@ class MemoryRuntime:
             managed = self._memory.managed_embedding
             if managed is not None and (active_search or not atom_only):
                 budget_ms += managed.query_budget_ms
-            result = recall_for_prompt(
+            result, incomplete = recall_with_status(
                 self._memory,
                 query,
                 thread_id=thread_id,
@@ -367,11 +369,18 @@ class MemoryRuntime:
         if len(hits) > max_results:
             hits = hits[:max_results]
 
+        warning = upgrade_hint
+        if incomplete and not atom_only:
+            timeout = (
+                "Memory search timed out. Results may be incomplete. "
+                "Check missing items separately before giving a total or concluding nothing was saved."
+            )
+            warning = f"{upgrade_hint} {timeout}" if upgrade_hint else timeout
         return {
             "hits": hits,
             "total": len(hits),
-            "empty_reason": None if hits else (upgrade_hint or "no_matches"),
-            **({"warning": upgrade_hint} if upgrade_hint else {}),
+            "empty_reason": None if hits else (warning or "no_matches"),
+            **({"warning": warning} if warning else {}),
         }
 
     def memory_get(self, params: dict[str, Any]) -> dict[str, Any]:

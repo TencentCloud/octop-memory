@@ -262,3 +262,24 @@ def test_interactive_history_distinguishes_sources_and_resets_numbers():
     assert "原始记录 raw/" not in second
     fresh = run_eval(*mode, stdin="/search 编译和部署一共用了多少分钟？\n/exit\n").stdout
     assert "用户 · 2026-04-03" not in fresh
+
+
+def test_interactive_partial_search_clears_old_sources(monkeypatch, capsys):
+    import tempfile
+
+    from evals.recall.workflow import interact
+    from octop_memory import Memory, MemoryService
+
+    with tempfile.TemporaryDirectory() as directory:
+        memory = Memory(namespace="trial", backend_config={"db_path": str(Path(directory) / "trial.db")})
+        try:
+            service = MemoryService(memory)
+            monkeypatch.setattr(service, "search", lambda *args, **kwargs: {"hits": [], "warning": "timed out"})
+            commands = iter(["/search orchid", "/open 1", "/exit"])
+            monkeypatch.setattr("builtins.input", lambda *_: next(commands))
+            interact(service, lambda *_: [])
+            out = capsys.readouterr().out
+            assert "查证未完成" in out and "没有匹配的证据" not in out
+            assert "请用最近一次查证的来源编号" in out
+        finally:
+            memory.close()

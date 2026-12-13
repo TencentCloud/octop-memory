@@ -167,10 +167,16 @@ def interact(service: MemoryService, recall_ids: Callable[[str, str, dict], list
             ids = [node.atom_id] if node.atom_id else []
             print("已在本次试用中保存。")
         elif command == "/search" and value:
-            hits = service.search(value, thread_id=f"demo-{turn}", corpus="memory")["hits"]
+            result = service.search(value, thread_id=f"demo-{turn}", corpus="memory")
+            hits = result["hits"]
             ids = [hit["source_id"] for hit in hits if hit["layer"] == "atom"]
             print("主动查证  ·  原始记录可能早于更正")
             sources.clear()
+            if warning := result.get("warning"):
+                if warning.startswith("Memory search timed out."):
+                    print("查证未完成，部分记录可能缺失。请用 /search 分别查找每一项，再核对总数。")
+                else:
+                    print("查证未完成，暂时无法确认是否找齐。", warning)
             for hit in hits:
                 if hit["layer"] == "raw":
                     sources.append(hit["path"])
@@ -178,7 +184,7 @@ def interact(service: MemoryService, recall_ids: Callable[[str, str, dict], list
                     print(f"  来源 {len(sources)}  {role} · {hit['occurred_at'][:10]}  {hit['snippet']}")
                 elif hit["layer"] != "atom":
                     print("  ", hit["path"], hit["snippet"])
-            if not hits:
+            if not hits and not warning:
                 print("没有匹配的证据。")
         elif line.startswith("/"):
             print(HELP)
@@ -228,9 +234,11 @@ def evaluate(service: MemoryService, *, harness: bool, question: str | None = No
             return {}
         if question is not None:
             keys = recall(question, "trial", {})
-            hits = service.search(question, thread_id="trial", corpus="memory")["hits"]
+            result = service.search(question, thread_id="trial", corpus="memory")
+            hits = result["hits"]
             return {
                 "query": question,
+                **({"warning": result["warning"]} if result.get("warning") else {}),
                 "prompt_facts": [FACTS[key][1] for key in keys],
                 "search": [{"path": hit["path"], "snippet": hit["snippet"]} for hit in hits],
             }
