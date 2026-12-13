@@ -6,23 +6,31 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**Project follow-ups and evidence lookup (local on develop `4024005`, unreleased).**
-⚠️ Recall/write path change. A generic word or project name could surface another decision, a headline could
-lead to a nonexistent Atom, and a second tool lookup could miss a correction. See ADR-050, `pipeline/recall/`,
-`application/runtime.py` and `storage/backends/postgres.py`. Automatic injection remains Atom-only.
-No changes to capture, persistent formats, model calls or configuration defaults.
+**Project recall, prompt attribution and evidence lookup (local on develop `4024005`, unreleased).**
+⚠️ Recall/write path change. An identical follow-up could keep the previous project after a switch.
+An unfamiliar project could match a different project's ticket. Two facts could be indistinguishable
+in a comparison. A headline could lead to a nonexistent Atom and a repeated lookup could miss an edit.
+See ADR-050 and ADR-051, `pipeline/recall/`, `core.py`, `application/runtime.py` and
+`storage/backends/postgres.py`. Automatic injection remains Atom-only. Capture, persistent formats,
+production model calls, public signatures and defaults are unchanged.
 
-The [test matrix](TEST_MATRIX.md) covers the reproduction. All 20 work-recall cases passed on SQLite and
-dedicated PostgreSQL combined. The bilingual negatives including [#85](https://github.com/TencentCloud/octop-memory/issues/85)
-abstained in 12/12 cases. The workflow replay with Harness 1.0.15 returned only the expected fact on 7/7
-positive cases and stayed empty on 6/6 negatives. Harness source `9afff4f` passed 164 integration and tool tests.
-Octop `8ad85932` passed 82 selected tests with this source tree on the import path. The local full gate
-uses `make all` with dedicated PostgreSQL. Optional Harness and Chroma cases pass in separate host environments.
-The Linux file-descriptor test requires `/proc`.
+The [test matrix](TEST_MATRIX.md) covers reproduction. The 38 work-recall cases passed on SQLite and
+dedicated PostgreSQL combined. The 115-atom replay returned all 26 answers in the first five, 25 at rank one,
+with no false injections. The bilingual regression including [#85](https://github.com/TencentCloud/octop-memory/issues/85)
+passed 12 negatives and 6 positives. Harness 1.0.15 workflow replay passed 7 positives and 6 negatives.
+Harness source `9afff4f` passed 164 consumer tests and Octop `8ad85932` passed 82 selected tests with
+this checkout on the import path. The installed applications were unchanged.
 
-Per-question SQLite tool replays improved Hit@5 on prepared LoCoMo, LongMemEval-S, TimlMemBench and BEAM.
-Some questions lost hits and manual search still returns candidates for abstention cases. Next check answer
-quality, abstention and large PostgreSQL namespaces before release or product-level comparisons.
+In 46 synthetic graph turns, local `qwen3:4b` returned 18 exact answers without recall, 31 with develop,
+28 with `d401917` and 45 with this change. It still copied a port from a previous answer after switching to
+an unknown project, despite an empty current snapshot. One control received irrelevant codenames.
+Investigate those host and retrieval cases separately. The four raw-only tool replays improved SQLite
+Hit@5 overall, with 27 lost positives and nonempty results on all 200 unanswerable queries.
+The LongMemEval-S local sample hit 56/60 answer sessions (develop 9/60). Short exact matches rose from
+0 to 10. Explicit abstentions fell from 30/30 to 28/30. This is a reader diagnostic with no official judge.
+Check missing evidence, open-ended replies, large PostgreSQL namespaces and extraction separately.
+`make all` passed with dedicated PostgreSQL (1,913 passed, 19 skipped). All 18 optional Harness and
+Chroma cases passed in their own environments. The remaining descriptor test requires Linux `/proc`.
 
 The current code baseline is **1.0.8**, as declared in `pyproject.toml`. The following work is merged and no longer
 awaiting review or release. Inclusion in the baseline does not mean the current environment has revalidated

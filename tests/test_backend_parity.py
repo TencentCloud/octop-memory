@@ -3172,3 +3172,124 @@ class TestWorkRecall:
         assert [row.id for row in service.memory.search_raw("灰度清单")] == [target.id]
         query = "接着讨论几个大家之前提过但还没确定能不能做的事情，灰度清单呢？"
         assert [hit["source_id"] for hit in service.search(query)["hits"]] == [target.id]
+
+    def test_scoped_follow_up_and_switch(self, service) -> None:
+        a = service.save("服务端口是 3913。", topic="Aurora")
+        b = service.save("The service port is 7482.", topic="Lyra")
+        service.save("服务版本发布完毕。", topic="Lyra")
+        service.save("部署镜像标签用 cloud-12。", topic="Aurora")
+        service.save("发布负责人是小邓。", topic="Aurora")
+        service.save("部署说明见文档。", topic="Lyra")
+
+        def ids(q, thread="left"):
+            return [s.source_id for s in service.recall(q, thread_id=thread).snippets]
+
+        ids("Aurora 进度")
+        ids("Lyra 进度", "right")
+        assert ids("它的部署端口呢？") == [a.atom_id]
+        assert ids("What is its service port?", "right") == [b.atom_id]
+        assert not ids("那发布负责人呢？", "right")
+        assert not ids("它的服务端口是多少？", "new")
+        assert ids("切换到 Lyra，它的端口是多少？") == [b.atom_id]
+        assert ids("它的服务端口是多少？") == [b.atom_id]
+        assert not ids("它的部署镜像标签是什么？")
+        assert not ids("Lyra 的发布预算是多少？")
+        assert ids("Aurora 的负责人是谁？")
+
+    def test_no_owner_guess_for_unfamiliar_project(self, service) -> None:
+        service.save("联调分支为 dev-one。", topic="Aurora")
+        service.save("PR #941 tracks deployment.", topic="Aurora")
+        service.save("The build runner is copper-7.", topic="Aurora")
+        for q in ("Solstice 的联调分支呢？", "Solstice PR #941", "Which build runner for Solstice?"):
+            assert not service.recall(q).snippets
+            assert not service.search(q)["hits"]
+        named = service.save("Solstice PR #941 postponed.", topic="Journal")
+        assert [s.source_id for s in service.recall("Solstice PR #941").snippets] == [named.atom_id]
+        assert service.recall("PR #941").snippets
+        assert service.recall("Review PR #941").snippets
+
+    def test_incomplete_subject_and_explicit_local_instruction(self, service) -> None:
+        service.save("评审说明的语言为中文。", topic="Aurora")
+        service.save("PR #90 有三位评审。", topic="Aurora")
+        good = service.save("PR 标题使用英文。", topic="Lyra")
+        assert not service.recall("Aurora 的 PR 标题语言是什么？").snippets
+        assert [s.source_id for s in service.recall("Lyra 的 PR 标题用什么语言？").snippets] == [good.atom_id]
+        assert not service.recall("仅根据当前消息回答，Lyra 的 PR 标题语言是法语吗？").snippets
+        assert service.search("Lyra PR 标题")["hits"]
+
+    def test_follow_up_with_tied_entities_and_cache(self, service) -> None:
+        from octop_memory.pipeline.recall import recall_for_prompt
+        from octop_memory.pipeline.recall.cache import RecallCache
+
+        left = service.save("端口 2048", topic="North")
+        right = service.save("端口 4096", topic="South")
+        cache = RecallCache()
+
+        def hits(query):
+            return [s.source_id for s in recall_for_prompt(service.memory, query, thread_id="t", cache=cache).snippets]
+
+        hits("North")
+        assert hits("它的端口呢？") == [left.atom_id]
+        hits("South")
+        assert hits("它的端口呢？") == [right.atom_id]
+        assert set(hits("North 和 South 的端口分别是多少？")) == {left.atom_id, right.atom_id}
+        assert not hits("它的端口呢？")
+
+    def test_follow_up_explicit_search_also_scopes_raw(self, service) -> None:
+        service.save("初始化完成", topic="Aurora")
+        service.memory.add_raw("Aurora 回滚方式是手动切流", event_type="user_message")
+        service.memory.add_raw("Lyra 回滚方式是恢复备份", event_type="user_message")
+        service.recall("Aurora", thread_id="same")
+        hits = service.search("它的回滚方式呢？", thread_id="same")["hits"]
+        assert [h["snippet"] for h in hits] == ["Aurora 回滚方式是手动切流"]
+
+    def test_several_properties_and_unrelated_numbers(self, service) -> None:
+        port = service.save("接口端口是 7012。", topic="Shore")
+        owner = service.save("负责人是小安。", topic="Shore")
+        service.save("2026 年启动端口升级。", topic="Shore")
+        query = "Shore 的端口和负责人分别是什么？"
+        actual = service.recall(query).snippets
+        assert {hit.source_id for hit in actual} == {port.atom_id, owner.atom_id}
+        branch = service.save("联调分支用 willow。", topic="Shore")
+        mixed = service.recall("Shore 的分支名和端口是什么？").snippets
+        assert {hit.source_id for hit in mixed} == {port.atom_id, branch.atom_id}
+
+    def test_switch_to_unknown_project_invalidates_only_this_subject(self, service) -> None:
+        old = service.save("服务端口为 4069。", topic="Aurora")
+        service.save("Solstice PR #941 postponed.", topic="Journal")
+        service.save("端口为 4753。", topic="Journal")
+        for thread in ("left", "right"):
+            service.recall("Aurora", thread_id=thread)
+        assert not service.recall("Cedar 的联调分支？", thread_id="left").snippets
+        assert not service.recall("它的端口呢？", thread_id="left").snippets
+        assert [h.source_id for h in service.recall("它的端口呢？", thread_id="right").snippets] == [old.atom_id]
+        assert service.recall("Solstice PR #941", thread_id="right").snippets
+        assert not service.recall("它的端口呢？", thread_id="right").snippets
+        assert not service.recall("它的端口呢？").snippets
+        assert service.recall("Aurora 的端口呢？", thread_id="left").snippets
+
+    def test_named_comparison_preserves_ownership_and_unchanged_text(self, service) -> None:
+        north = service.save("端口号是 7402。", topic="North")
+        south = service.save("端口号是 5130。", topic="South")
+        query = "先说 South 再说 North，它们的端口号分别是多少？"
+        result = service.recall(query, thread_id="projects")
+        assert {r.source_id: r.text for r in result.snippets} == {
+            north.atom_id: "端口号是 7402。",
+            south.atom_id: "端口号是 5130。",
+        }
+        assert '[topic="south"] 端口号是 5130。' in result.rendered
+        assert '[topic="north"] 端口号是 7402。' in result.rendered
+        assert not service.recall("它的端口是多少？", thread_id="projects").snippets
+        from octop_memory.pipeline.recall import recall_for_prompt
+
+        assert not recall_for_prompt(service.memory, query, total_budget_tokens=10).snippets
+        assert "[topic=" not in service.search(query)["hits"][0]["snippet"]
+
+    def test_multi_project_same_field_value_preserves_both_attributions(self, service) -> None:
+        for project in ("East", "West"):
+            service.save("镜像标签用 sky-55。", topic=project)
+        ask = "What are the image tags for East and West?"
+        result = service.recall(ask)
+        assert len(result.snippets) == 2
+        assert '[topic="east"] 镜像标签用 sky-55。' in result.rendered
+        assert '[topic="west"] 镜像标签用 sky-55。' in result.rendered

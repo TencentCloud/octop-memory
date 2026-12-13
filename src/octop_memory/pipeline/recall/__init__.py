@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -230,7 +231,7 @@ def recall_multi_source(
     return RecallResult(snippets=snippets, rendered=_render(snippets, query))
 
 
-def _render(snippets: list[RecallSnippet], query: str) -> str:
+def _render(snippets: list[RecallSnippet], query: str, *, topics: dict[str, str] | None = None) -> str:
     """Render snippets as a markdown block. Stable, ASCII-friendly.
 
     Each snippet line is prefixed by its layer in brackets so a quick
@@ -240,7 +241,8 @@ def _render(snippets: list[RecallSnippet], query: str) -> str:
         "[memory] Earlier in this workspace, related to your question:",
     ]
     for s in snippets:
-        lines.append(f"- [{s.layer}] ({s.role_hint} @ {s.timestamp_iso}) {s.text}")
+        prefix = topics.get(s.source_id, "") if topics else ""
+        lines.append(f"- [{s.layer}] ({s.role_hint} @ {s.timestamp_iso}) {prefix}{s.text}")
     footer = "[/memory] (recalled by FTS query: "
     preview = query[:QUERY_PREVIEW_LEN] + "…" if len(query) > QUERY_PREVIEW_LEN else query
     lines.append(footer + preview + ")")
@@ -349,10 +351,10 @@ def recall_for_prompt(
 
     Stages:
 
-    1. cache lookup (if ``cache`` provided and ``thread_id`` set)
-    2. parse query → entity / time / co-reference hints
-    3. route → pick sources, resolve co-reference from active stack
-    4. push query mentions to active stack (D41a-C)
+    1. parse query → entity / time / co-reference hints
+    2. route → pick sources, resolve co-reference from active stack
+    3. update the thread subject (D41a-C)
+    4. check the optional cache scoped to the resolved entities
     5. gather candidates from each source under per-source timeouts.
        Apply the optional coverage floor before deduplication and fallback.
     5b. apply ``raw_policy`` and drop raw from the current session
@@ -425,7 +427,7 @@ def _recall_for_prompt_impl(
     from octop_memory.pipeline.recall.cache import RecallCache
     from octop_memory.pipeline.recall.diversify import diversify
     from octop_memory.pipeline.recall.multi_source import gather_candidates
-    from octop_memory.pipeline.recall.parser import parse_query
+    from octop_memory.pipeline.recall.parser import local_only, needs_subject, parse_query
     from octop_memory.pipeline.recall.rerank import DEFAULT_WEIGHTS, rerank
     from octop_memory.pipeline.recall.router import route
     from octop_memory.pipeline.recall.suppress import suppress_duplicates
@@ -434,7 +436,39 @@ def _recall_for_prompt_impl(
 
     pin = now or datetime.now(UTC)
 
-    # 1. Cache lookup --------------------------------------------------
+    sw = Stopwatch(total_budget_ms=total_budget_ms)
+
+    # 1-2. Parse + route -----------------------------------------------
+    parsed = parse_query(query, now=pin)
+    if atom_only and local_only(parsed.text):
+        return RecallResult(snippets=[], rendered="")
+    decision = route(memory, parsed, thread_id=thread_id)
+    if decision.unresolved_subject and thread_id:
+        # Invalidate only the transient focus of this thread. Even if a
+        # journal cites the new project, the journal is not the subject.
+        memory._clear_active_entities(thread_id)
+    elif atom_only and not thread_id and not decision.resolved_entity_ids and needs_subject(parsed.text):
+        return RecallResult(snippets=[], rendered="")
+    sources = tuple(
+        s
+        for s in decision.sources
+        if (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
+    )
+    parsed = replace(parsed, topic=decision.topic)
+
+    if not sources:
+        return RecallResult(snippets=[], rendered="")
+
+    # 3. Push query mentions -------------------------------------------
+    if thread_id is not None and decision.resolved_entity_ids:
+        push_query_mentions(
+            memory,
+            thread_id,
+            entity_ids=decision.resolved_entity_ids,
+            when=pin,
+        )
+
+    # 4. Cache lookup after resolving the subject and recording explicit switches.
     typed_cache: RecallCache | None = (
         cache if isinstance(cache, RecallCache) and memory.managed_embedding is None else None
     )
@@ -443,6 +477,7 @@ def _recall_for_prompt_impl(
     if typed_cache is not None and thread_id is not None:
         cache_revision = json.dumps(
             {
+                "anchors": decision.resolved_entity_ids,
                 "atom_only": atom_only,
                 "raw_policy": raw_policy,
                 "min_token_coverage": floor,
@@ -459,30 +494,6 @@ def _recall_for_prompt_impl(
         hit = typed_cache.get(thread_id=cache_thread, query=query)
         if hit is not None:
             return hit
-
-    sw = Stopwatch(total_budget_ms=total_budget_ms)
-
-    # 2-3. Parse + route -----------------------------------------------
-    parsed = parse_query(query, now=pin)
-    decision = route(memory, parsed, thread_id=thread_id)
-    sources = tuple(
-        s
-        for s in decision.sources
-        if (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
-    )
-    parsed = replace(parsed, topic=decision.topic)
-
-    if not sources:
-        return RecallResult(snippets=[], rendered="")
-
-    # 4. Push query mentions -------------------------------------------
-    if thread_id is not None and decision.resolved_entity_ids:
-        push_query_mentions(
-            memory,
-            thread_id,
-            entity_ids=decision.resolved_entity_ids,
-            when=pin,
-        )
 
     # 5. Gather --------------------------------------------------------
     # Pull a wider candidate pool than the final limit so rerank /
@@ -515,11 +526,19 @@ def _recall_for_prompt_impl(
     diversified = diversify(ranked, cap=per_entity_cap, limit=None)
 
     # 8. Suppress ------------------------------------------------------
-    suppressed = suppress_duplicates(diversified, threshold=suppress_threshold)
+    # Use only bounded names the user just supplied. Do not disclose a
+    # hidden canonical name for an alias or trust markup from a topic.
+    labels = {
+        eid: f'[topic="{name}"] '
+        for eid, name in decision.labels.items()
+        if atom_only and re.fullmatch(r"[\w. -]{1,64}", name)
+    }
+    suppressed = suppress_duplicates(diversified, threshold=suppress_threshold, distinct_owners=frozenset(labels))
 
     # 9. Budget enforcement -------------------------------------------
     budget = make_budget_state(total_tokens=total_budget_tokens or DEFAULT_TOTAL_TOKENS)
     accepted: list[RecallSnippet] = []
+    topics: dict[str, str] = {}
     hit_entity_ids: list[str] = []
     for ranked_snippet in suppressed.kept:
         if len(accepted) >= limit:
@@ -536,9 +555,12 @@ def _recall_for_prompt_impl(
         else:
             layer = "raw"
         bucket: str = "page_headline" if layer == "page" else layer
-        tokens_needed = estimate_tokens(text)
+        prefix = labels.get(c.entity_id or "", "") if layer == "atom" else ""
+        tokens_needed = estimate_tokens(prefix + text)
         if not budget.try_charge(bucket, tokens_needed):  # type: ignore[arg-type]
             continue
+        if prefix:
+            topics[c.source_id] = prefix
         accepted.append(
             RecallSnippet(
                 source_id=c.entity_id if c.layer == "page_headline" and c.entity_id else c.source_id,
@@ -548,18 +570,20 @@ def _recall_for_prompt_impl(
                 layer=layer,
             )
         )
-        if c.entity_id:
+        # A cross-owner fact about a project should not switch a
+        # subsequent pronoun to the author of that fact.
+        if c.entity_id and (not decision.resolved_entity_ids or c.entity_id in decision.resolved_entity_ids):
             hit_entity_ids.append(c.entity_id)
 
     # 10. Push recall hits --------------------------------------------
-    if thread_id is not None and hit_entity_ids:
+    if thread_id is not None and hit_entity_ids and not decision.unresolved_subject:
         push_recall_hits(memory, thread_id, entity_ids=hit_entity_ids, when=pin)
 
     # 11. Render + cache ----------------------------------------------
     if not accepted:
         return RecallResult(snippets=[], rendered="")
 
-    result = RecallResult(snippets=accepted, rendered=_render(accepted, query))
+    result = RecallResult(snippets=accepted, rendered=_render(accepted, query, topics=topics))
     if typed_cache is not None and cache_thread is not None:
         typed_cache.set(thread_id=cache_thread, query=query, value=result)
     return result

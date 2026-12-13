@@ -1392,6 +1392,10 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         self._backend.upsert_active_entity(record)
         self._backend.evict_active_entities(thread_id, keep=keep)
 
+    def _clear_active_entities(self, thread_id: str) -> None:
+        """Forget the thread's pronoun targets without touching any facts."""
+        self._backend.evict_active_entities(thread_id, keep=0)
+
     def list_active_entities(
         self,
         thread_id: str,

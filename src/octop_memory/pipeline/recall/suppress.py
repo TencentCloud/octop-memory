@@ -114,6 +114,7 @@ def suppress_duplicates(
     ranked: Iterable[RankedSnippet],
     *,
     threshold: float = DEFAULT_JACCARD_THRESHOLD,
+    distinct_owners: frozenset[str] = frozenset(),
 ) -> SuppressionResult:
     """Greedy pass: keep highest-scored, drop later snippets too similar.
 
@@ -129,6 +130,10 @@ def suppress_duplicates(
         loser_for: RankedSnippet | None = None
         tokens = _tokenize(snippet.candidate.text)
         for prior, prior_tokens in zip(kept, kept_tokens, strict=True):
+            # Identical values can answer separate parts of a comparison.
+            left, right = snippet.candidate.entity_id, prior.candidate.entity_id
+            if left != right and left in distinct_owners and right in distinct_owners:
+                continue
             if _similarity(tokens, prior_tokens) >= threshold:
                 loser_for = prior
                 break

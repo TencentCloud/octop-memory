@@ -102,6 +102,10 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Retrieval quality and validation
 
+- Pronoun, unfamiliar project and field detection use lexical cues. Unrecognized names or sentence structures can evade filtering, and shorthand without a labelled value can miss. A thread ID must be stable and isolated per conversation. A leading local-only instruction stops new automatic recall. It cannot remove earlier messages or their saved snapshots from the host.
+- LongMemEval-S short answers use normalized exact matching. This misses valid paraphrases and does not grade preference compliance. A matching source session may contain many turns, and the snippet given to the reader may omit the answer. Check raw results and the official judge separately.
+- The local answer replay tests synthetic explicit saves and short answers with one model. A correct reply can still have distracting injected facts, e.g. an unrelated codename. Inspect the hit list separately. The replay does not measure automatic extraction, real customer workflows or public end-to-end rankings.
+
 - Recognized references include explicit ticket numbers and three-part releases. Several requested IDs use any-match semantics. An unrecognized spelling, an omitted project name in raw evidence, or a match outside a bounded probe can lose relevant material. A displayed identifier alone cannot prove a decision is current. English spelling variants are heuristic.
 - A manual search may return context for an unanswerable question. The offline evidence replay measures raw-only tool retrieval on SQLite. It cannot establish answer quality, automatic injection, concurrent latency or comparison with other systems. Direct raw-only APIs that bypass the prompt pipeline retain their own FTS behavior.
 - Bypassing the Runtime result cache trades repeated-query cost for visibility of edits from other sessions. A caller passing a low-level cache remains responsible for invalidation.

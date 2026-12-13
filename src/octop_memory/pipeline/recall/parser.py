@@ -97,10 +97,32 @@ _COREFERENCE_MARKERS_EN_RE = re.compile(
 )
 
 
+# Explicitly dependent questions need a unique current subject. A generic
+# "it" in an English sentence remains a weaker, optional cue.
+_FOLLOW_UP = re.compile(
+    r"它的|其(?:端口|分支|负责人)|同一(?:个)?项目|^那(?!个).{1,48}呢[？?。!\uff01]*$"
+    r"|\b(?:its|the same project|that project's)\b",
+    re.I,
+)
+_LOCAL_ONLY = re.compile(
+    r"^(?:请)?(?:只看|只根据|仅根据|仅用|只用)(?:当前|这条|本条|本次)(?:消息|输入|问题|提供的内容)"
+    r"|^(?:please )?(?:use|consider) only (?:this|the current) (?:message|input)\b",
+    re.I,
+)
+
+
+def needs_subject(query: str) -> bool:
+    return bool(_FOLLOW_UP.search(query))
+
+
+def local_only(query: str) -> bool:
+    return bool(_LOCAL_ONLY.search(query))
+
+
 def _has_coreference(query: str) -> bool:
     if any(marker in query for marker in _COREFERENCE_MARKERS_CJK):
         return True
-    return _COREFERENCE_MARKERS_EN_RE.search(query) is not None
+    return needs_subject(query) or _COREFERENCE_MARKERS_EN_RE.search(query) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -262,11 +284,11 @@ def _entity_hints(query: str) -> tuple[str, ...]:
 # Common question scaffolding and broad overview requests carry no subject
 # evidence. Dates are handled by the structured time window.
 _SCAFFOLD = re.compile(
-    r"那个项目|这个项目|前面那个|上次聊的|进度怎么样|进度\s*$|最近怎么样|现在怎么样|怎么样|什么时候|为什么|"
+    r"那个项目|这个项目|同一个项目|同一项目|它的|前面那个|上次聊的|进度怎么样|进度\s*$|最近怎么样|现在怎么样|怎么样|什么时候|为什么|"
     r"是什么|是多少|什么|哪个|怎么|多少|多久|是否|了吗|聊过|我们|最近|上个月|上星期|上周|"
     r"昨天|今天|本周|这周|上次|刚才|进展如何|的|呢|吗|谁|"
     r"(?<![-_])\b(?:that project|this project|that one|this one|the one|last week|last month|"
-    r"yesterday|today|what|which|when|who|how|was|were|is|are|the|it|about|for|of|to|in|on|at|by|from|with|"
+    r"its|yesterday|today|what|which|when|who|how|was|were|is|are|the|it|about|for|of|to|in|on|at|by|from|with|"
     r"did|do|does|has|have|had|my|your|his|her|their|our|and|or|can|could|would|should|will|please|an)\b(?![-_])",
     re.I,
 )

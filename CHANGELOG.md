@@ -23,6 +23,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Fixed
 
+- Follow-up questions use the current project in the same thread. Ambiguous switches stop reusing the previous project. Prompt labels distinguish similar facts across explicitly named projects. Common project fields such as deployment ports require supporting facts. A leading `Use only this message` skips fresh automatic recall.
 - Recall checks ticket numbers and release identifiers in the displayed fact, and topical requests about the last conversation can reach older decisions. PostgreSQL can find Chinese phrases inside longer archived sentences. Tool search combines terms across archived turns, refreshes after edits, and returns readable `page/<entity_id>.md` paths for matching headlines.
 
 - SQLite threads with task-scoped subgraphs can now materialize the latest root checkpoint as an independent message snapshot before pruning older root ancestors and completed task subgraphs. Completion checks replay non-list message channels instead of treating `_DeltaSnapshot` or pending deltas as unfinished. Added `read_checkpoint_messages` (raising `CheckpointMessageError` on broken/cyclic ancestry or undecodable payloads) and `CHECKPOINT_RETENTION_CAPABILITY = 2`.

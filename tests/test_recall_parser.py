@@ -108,3 +108,14 @@ def test_unspecified_last_time_keeps_recent_window() -> None:
     window = parse_query("上次聊的那个项目怎么样？", now=_NOW).time_window
     assert window and window.label == "recent"
     assert parse_query("上次的联调分支", now=_NOW).time_window is None
+
+
+def test_project_hints_do_not_treat_places_dates_or_recipients_as_projects() -> None:
+    from octop_memory.pipeline.recall.names import project_hint
+
+    assert not project_hint("How many days in June?")
+    assert not project_hint("What did I buy for Zoe?")
+    assert not project_hint("What is the capital of France?")
+    assert not project_hint("那个项目的回滚方案呢？")
+    assert project_hint("What is the build runner for Evergreen?") == "evergreen"
+    assert project_hint("青蓝项目的评审人是谁？") == "青蓝"

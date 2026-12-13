@@ -26,6 +26,7 @@ from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import is_runtime_error
 from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
+from octop_memory.pipeline.recall.names import project_hint
 from octop_memory.pipeline.recall.parser import ParsedQuery, reference_terms, references, tokenize_text, topic_terms
 from octop_memory.pipeline.recall.rerank import (
     RerankCandidate,
@@ -95,6 +96,8 @@ def gather_candidates(
     # Its facts still need to match the rest of the question. Raw and
     # cross-owner candidates must match against the full query.
     owner = entity_anchor_ids[0] if len(entity_anchor_ids) == 1 else None
+    hint = project_hint(parsed.text) if not entity_anchor_ids else None
+    required_name = re.compile(r"(?<![a-z0-9_-])" + re.escape(hint) + r"(?![a-z0-9_-])") if hint else None
     owner_terms = (
         frozenset(tokenize_text(parsed.topic))
         if query_terms and owner is not None and parsed.topic is not None
@@ -104,6 +107,8 @@ def gather_candidates(
     def admit(candidate: RerankCandidate, *, semantic: bool = False) -> bool:
         # Search terms and the original quote can outlive a user correction.
         # Require the reference in the text the host will actually display.
+        if required_name and not required_name.search(normalize_alias(candidate.text)):
+            return False
         if refs and refs.isdisjoint(references(candidate.text)):
             return False
         if min_token_coverage > 0 and not semantic:
@@ -278,7 +283,7 @@ def _gather_atoms(
 ) -> list[AtomCard]:
     """Score topical matches before truncating the entity and global pools."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
-    lookup = field_lookup(topic)
+    lookup = field_lookup(topic, scoped=bool(anchor_ids))
     refs = references(topic)
     terms = reference_terms(refs) if refs else topic_terms(parsed)
     if lookup and not refs:
@@ -404,7 +409,7 @@ def _per_token_raw_search(
     if not terms:
         terms = topic_terms(replace(parsed, topic=None)) or (parsed.text,)
     named = parsed.topic is not None and parsed.topic != normalize_alias(parsed.text)
-    scoped_name = _owner_pattern(memory, owner) if owner and (refs or named) else None
+    scoped_name = _owner_pattern(memory, owner) if owner and (refs or named or parsed.has_coreference) else None
     scores: dict[str, float] = {}
     seen: dict[str, RawEvent] = {}
     # Bounded probes keep a long user turn from spawning hundreds of FTS calls.
@@ -542,7 +547,7 @@ def _gather_vector_atoms(
         except DRIVER_ERRORS:
             _log.warning("recall vector atom fetch failed for %r", atom_id, exc_info=True)
             continue
-    lookup = field_lookup(parsed.topic if parsed.topic is not None else parsed.text)
+    lookup = field_lookup(parsed.topic if parsed.topic is not None else parsed.text, scoped=bool(anchor_ids))
     if lookup and atoms:
         if not anchor_ids:
             return [atom for atom in atoms if lookup.evidence(atom.assertion)]
