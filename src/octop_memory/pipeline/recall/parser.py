@@ -139,7 +139,10 @@ def _parse_time_window(query: str, *, now: datetime) -> TimeWindow | None:
     if "last month" in lc or "上个月" in query or "上月" in query:
         return TimeWindow(start=now - timedelta(days=30), end=now, label="last_month")
 
-    if "上次" in query or "前几天" in query or "刚才" in query or "刚刚" in query:
+    # "Last time" can be days or weeks ago. Retain the recency score
+    # without imposing a 24-hour cutoff on a named task.
+    bare_recent = "上次" in query and not topic_terms(ParsedQuery(text=query))
+    if bare_recent or "前几天" in query or "刚才" in query or "刚刚" in query:
         # Loose "recent" window: last 24h covers most recent-reference usages.
         return TimeWindow(start=now - timedelta(days=1), end=now, label="recent")
 
@@ -259,13 +262,33 @@ def _entity_hints(query: str) -> tuple[str, ...]:
 # Common question scaffolding and broad overview requests carry no subject
 # evidence. Dates are handled by the structured time window.
 _SCAFFOLD = re.compile(
-    r"那个项目|这个项目|前面那个|进度怎么样|进度\s*$|最近怎么样|现在怎么样|怎么样|什么时候|为什么|"
+    r"那个项目|这个项目|前面那个|上次聊的|进度怎么样|进度\s*$|最近怎么样|现在怎么样|怎么样|什么时候|为什么|"
     r"是什么|是多少|什么|哪个|怎么|多少|多久|是否|了吗|聊过|我们|最近|上个月|上星期|上周|"
     r"昨天|今天|本周|这周|上次|刚才|进展如何|的|呢|吗|谁|"
-    r"\b(?:that project|this project|that one|this one|the one|last week|last month|"
-    r"yesterday|today|what|which|when|who|how|was|were|is|are|the|it|about)\b",
+    r"(?<![-_])\b(?:that project|this project|that one|this one|the one|last week|last month|"
+    r"yesterday|today|what|which|when|who|how|was|were|is|are|the|it|about|for|of|to|in|on|at|by|from|with|"
+    r"did|do|does|has|have|had|my|your|his|her|their|our|and|or|can|could|would|should|will|please|an)\b(?![-_])",
     re.I,
 )
+
+
+# Keep numeric references intact across Han/Latin boundaries. A bare number
+# can be a count or date and must not constrain a general query.
+_REFERENCE = re.compile(
+    r"(?:#\s*|(?<![a-z0-9_])(?:pr|issue)\s+)([0-9]+)(?![a-z0-9_]|\.[0-9])"
+    r"|(?<![a-z0-9_.])v?([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?)(?![a-z0-9_-]|\.[0-9])",
+    re.I,
+)
+
+
+def references(text: str) -> tuple[str, ...]:
+    """Explicit tickets and three-part releases. A v prefix is optional."""
+    return tuple(dict.fromkeys(ticket or version for ticket, version in _REFERENCE.findall(normalize_alias(text))))
+
+
+def reference_terms(refs: tuple[str, ...]) -> tuple[str, ...]:
+    """Probe literal identifiers before generic words can fill a bounded FTS pool."""
+    return tuple(term for ref in refs[:16] for term in ((ref, "v" + ref) if "." in ref else (ref,)))
 
 
 def topic_terms(parsed: ParsedQuery) -> tuple[str, ...]:
@@ -273,7 +296,7 @@ def topic_terms(parsed: ParsedQuery) -> tuple[str, ...]:
     if parsed.time_window:
         text = _ISO_DATE_RE.sub(" ", text)
     text = _SCAFFOLD.sub(" ", text)
-    return tuple(dict.fromkeys((*_word_tokens(text), *re.findall(r"(?<!\w)\d+(?!\w)", text))))[:96]
+    return tokenize_text(text)[:96]
 
 
 def parse_query(query: str, *, now: datetime | None = None) -> ParsedQuery:

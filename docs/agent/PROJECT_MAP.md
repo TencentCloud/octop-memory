@@ -124,7 +124,7 @@ higher threshold can discard useful paraphrases.
 | Entry point | Where the threshold or limit comes from | When it takes effect |
 |---|---|---|
 | Standalone MCP `memory_search` | Set `recall.min_token_coverage` in the server JSON. The registry shares it across served spaces. Accepted range is `0.0`–`1.0` inclusive. Missing, invalid, or out-of-range runtime values use `0.0`. | Restart the memory service. The default `atom` search uses the floor. Explicit `raw` searches use a separate raw-event lookup. |
-| Python `MemoryService.search()` / bridge `memory_search` | Set `recall.min_token_coverage` in the configuration passed to the service or runtime. | Applies to that instance's recall pipeline. The thread cache distinguishes the effective threshold and result limit. |
+| Python `MemoryService.search()` / bridge `memory_search` | Set `recall.min_token_coverage` in the configuration passed to the service or runtime. | Applies to that instance's recall pipeline. Runtime evaluates each search against current memory, including repeated queries in the same thread. |
 | Python `MemoryService.recall()` | Pass `min_token_coverage=0.05` on the call. Omitting it uses `0.0` even when a service search threshold is configured. | That call only. |
 | Result count | Standalone MCP defaults to `max_results=8`. The Codex prompt hook requests `corpus="atom"` and reads `OCTOP_RECALL_MAX_RESULTS` from its environment, default `5`. Both counts are positive integers. | Per request. A higher cap allows more hits that qualify. |
 
@@ -367,11 +367,15 @@ No atom match returns empty; raw, page_headline, and episode cannot fill the pro
 Runtime `memory_search` explicitly passes `atom_only=False` for ordinary tools and preserves configurable raw fallback and host Markdown.
 OpenClaw hybrid prefetch sends `atomOnly: true`; Runtime then skips non-atom sources and host files. The plugin also filters
 host-prefetched/returned results and prompt rendering to canonical atom paths. Explicit tools keep existing sources.
-Cache scope includes the result limit, coverage floor, atom-only mode, raw policy, current session, and manual-document snapshots.
+The optional caller-owned pipeline cache distinguishes the result limit, coverage floor, atom-only mode, raw policy, current session, and manual-document snapshots.
+Runtime does not reuse complete results across calls. Thread IDs still disambiguate references.
+`parser.py` preserves an unspecified last-time window for bare follow-ups but removes the one-day cutoff when a subject is supplied. Explicit dates still apply.
+`multi_source.py` probes ticket and release IDs before generic terms. Candidates including vector hits must contain a requested ID in the displayed text. A named project's raw evidence needs an explicit owner name or alias. Page headlines must match a residual topic or reference. They render as `page/<entity_id>.md` with layer `page` and keep the headline budget.
+Ordinary raw search probes at most 16 terms, with spare slots for lower-weight English variants on sparse multiword queries. Han questions use up to 24 probes, covering short words across the input before overlapping long phrases. Identifier search probes up to 16 references including both version spellings. Each probe takes at most 32 events. Fuse by event ID using reciprocal rank weighted by the size of each returned list before the usual rerank. Duplicate suppression reuses token sets within one request.
 With multi-source retrieval, raw fallback excludes raw when durable results exist rather than topping up the count;
 current session/thread scope excludes that conversation's raw.
 Both recall pipelines use the raw text projection for candidates and snippets. SQLite FTS5 and PostgreSQL GIN index
-that projection before matching, ranking, and limiting. Image-only events contribute no search text, and SQLite excludes
+that projection before matching, ranking, and limiting. For contiguous Han literals of at least two characters, PostgreSQL checks the projected substring within the namespace and orders by newest timestamp then ID. Its simple dictionary can index an entire sentence as one lexeme. Image-only events contribute no search text, and SQLite excludes
 them from BM25 statistics. Fresh stores install empty current indexes. `db upgrade-index` calls `Memory.upgrade_search_index()` for historical
 rows. Explicit tool search checks SQLite version markers or the versioned PostgreSQL index's validity, skips
 pending raw search and reports an upgrade hint alongside other hits. Low-level raw search raises

@@ -1352,14 +1352,26 @@ class PostgresMemoryBackend:
         with self._cursor() as cur:
             if not any(self._raw_search_indexes(cur).values()):
                 raise SearchIndexUpgradeRequired()
-            cur.execute(
-                f"""SELECT * FROM raw_events
-                    WHERE namespace = %s
-                      AND {_RAW_SEARCH_VECTOR} @@ plainto_tsquery('simple', %s)
-                    ORDER BY ts_rank({_RAW_SEARCH_VECTOR}, plainto_tsquery('simple', %s)) DESC
-                    LIMIT %s""",
-                (self._ns, query, query, limit),
-            )
+            # The simple dictionary keeps continuous Han text as one lexeme.
+            # For literal Han phrases, check the same projection as the index.
+            # The cheap prefilter avoids decoding unrelated image payloads.
+            if re.fullmatch(r"[㐀-鿿]{2,}", query):
+                cur.execute(
+                    f"""SELECT * FROM raw_events
+                        WHERE namespace = %s AND strpos(content, %s) > 0
+                          AND strpos({_RAW_SEARCH_FUNCTION}(content), %s) > 0
+                        ORDER BY timestamp DESC, id DESC LIMIT %s""",
+                    (self._ns, query, query, limit),
+                )
+            else:
+                cur.execute(
+                    f"""SELECT * FROM raw_events
+                        WHERE namespace = %s
+                          AND {_RAW_SEARCH_VECTOR} @@ plainto_tsquery('simple', %s)
+                        ORDER BY ts_rank({_RAW_SEARCH_VECTOR}, plainto_tsquery('simple', %s)) DESC
+                        LIMIT %s""",
+                    (self._ns, query, query, limit),
+                )
             rows = cur.fetchall()
         return [self._row_to_raw(r) for r in rows]
 

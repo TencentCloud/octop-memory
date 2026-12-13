@@ -3061,3 +3061,114 @@ def test_postgres_gc_isolates_namespaces(postgres_dsn: str) -> None:
         be_b.purge_namespace()
         be_a.close()
         be_b.close()
+
+
+@pytest.mark.usefixtures("deterministic_recall")
+class TestWorkRecall:
+    @pytest.fixture
+    def service(self, backend: Any):
+        from octop_memory import MemoryService
+
+        return MemoryService(Memory(namespace="work", backend=backend))
+
+    def test_ticket_scope_and_overflow(self, service) -> None:
+        wanted = service.save("Publish from the staging branch for PR #731.", topic="Atlas")
+        for i in range(30):
+            service.save(f"Atlas PR #{800 + i} publish.", topic="Atlas")
+        service.save("Boreal PR #731 publish.", topic="Boreal")
+        service.save("Boreal PR #999 publish.", topic="Boreal")
+        for query in ("Atlas PR #731", "Atlas #731合入了吗？", "Atlas PR 731", "Atlas\uff03\uff17\uff13\uff11"):
+            assert [s.source_id for s in service.recall(query).snippets] == [wanted.atom_id]
+            assert [h["source_id"] for h in service.search(query)["hits"]] == [wanted.atom_id]
+        for query in ("Atlas PR #999", "Atlas #73", "Atlas Issue 999"):
+            assert not service.recall(query).snippets
+            assert not service.search(query)["hits"]
+
+    def test_release_lookup(self, service) -> None:
+        good = service.save("Deploy 2.3.4 to staging", topic="Orion")
+        service.save("Deploy 2.3.41 to production", topic="Orion")
+        service.save("Deploy 2.3.4-rc1 to canary", topic="Orion")
+        service.save("Bind 10.2.3.4", topic="Orion")
+        assert [s.source_id for s in service.recall("Orion v2.3.4 发布").snippets] == [good.atom_id]
+        assert not service.recall("Orion 2.3.5").snippets
+
+    def test_same_thread_rechecks_writes(self, service) -> None:
+        old = service.save("Use blue for rollout", topic="Atlas")
+
+        def hits():
+            return [h["source_id"] for h in service.search("Atlas rollout", thread_id="same")["hits"]]
+
+        assert hits() == [old.atom_id]
+        new = service.memory.replace_atom(old.atom_id, assertion="Use green for rollout")
+        assert hits() == [new.id]
+        next_step = service.save("After rollout check health", topic="Atlas")
+        assert set(hits()) == {new.id, next_step.atom_id}
+
+    def test_page_path_round_trip(self, service) -> None:
+        _, owner, _ = service.memory.create_atom("Ledger.", entity_name="Atlas")
+        service.memory.upsert_entity_page(
+            EntityPage(
+                id="distinct-row",
+                entity_id=owner.id,
+                summary_markdown="The signoff requires two people.",
+                headline="Atlas signoff",
+                topics=[],
+                dirty=False,
+                regen_attempt_count=0,
+                summary_version=1,
+                created_at=_now(),
+                updated_at=_now(),
+            )
+        )
+        assert not service.recall("Atlas signoff").snippets
+        (hit,) = service.search("Atlas signoff")["hits"]
+        assert hit["layer"] == "page"
+        assert hit["path"] == f"page/{owner.id}.md"
+        assert "two people" in service.get(hit["path"])["excerpt"]
+
+    def test_cross_session_evidence(self, service) -> None:
+        memory = service.memory
+        for i in range(20):
+            memory.add_raw(f"What is the default shipping schedule for order {i}?", event_type="user_message")
+        good = memory.add_raw("The release needs a zinnia approval.", session_id="a", event_type="user_message")
+        memory.add_raw("The release needs a zinnia approval today.", session_id="b", event_type="user_message")
+        query = "What is the approval for the zinnia release?"
+        assert not service.recall(query).snippets
+        hits = service.search(query, thread_id="b")["hits"]
+        assert [h["source_id"] for h in hits] == [good.id]
+        assert good.content in service.get(hits[0]["path"])["excerpt"]
+
+    def test_weekend_resume_is_not_limited_to_one_day(self, service) -> None:
+        from octop_memory.pipeline.recall import recall_for_prompt
+
+        atom, _, _ = service.memory.create_atom("联调分支用 staging", entity_name="Atlas")
+        later = atom.occurred_at + timedelta(days=4)
+        result = recall_for_prompt(service.memory, "上次 Atlas 的联调分支是哪个？", now=later)
+        assert [s.source_id for s in result.snippets] == [atom.id]
+        assert not recall_for_prompt(service.memory, "昨天 Atlas 的联调分支是哪个？", now=later).snippets
+
+    def test_ticket_raw_requires_matching_project(self, service) -> None:
+        service.save("Atlas kickoff", topic="Atlas")
+        service.memory.add_raw("Boreal PR #781 fixed login", event_type="user_message")
+        good = service.memory.add_raw("Atlas PR #781 fixed storage", event_type="user_message")
+        assert [h["source_id"] for h in service.search("Atlas #781")["hits"]] == [good.id]
+
+    def test_unrelated_overview_does_not_hide_evidence(self, service) -> None:
+        _, owner, _ = service.memory.create_atom("Project kickoff", entity_name="Atlas")
+        service.memory.upsert_entity_page(_make_page(entity_id=owner.id, headline="Atlas kickoff", dirty=False))
+        service.memory.add_raw("Beacon deployment uses canary", event_type="user_message")
+        good = service.memory.add_raw("Atlas deployment uses blue-green", event_type="user_message")
+        assert [h["source_id"] for h in service.search("Atlas deployment")["hits"]] == [good.id]
+        assert not service.search("Atlas budget")["hits"]
+
+    def test_sparse_raw_word_forms(self, service) -> None:
+        good = service.memory.add_raw("Published the archive.", event_type="user_message")
+        assert [h["source_id"] for h in service.search("When did we publish?")["hits"]] == [good.id]
+
+    def test_chinese_raw_phrases_and_late_subject(self, service) -> None:
+        image = json.dumps({"type": "image", "workspace_path": "灰度清单.png"}, ensure_ascii=False)
+        service.memory.add_raw(image, event_type="user_message")
+        target = service.memory.add_raw("部署前必须更新灰度清单和负责人", event_type="user_message")
+        assert [row.id for row in service.memory.search_raw("灰度清单")] == [target.id]
+        query = "接着讨论几个大家之前提过但还没确定能不能做的事情，灰度清单呢？"
+        assert [hit["source_id"] for hit in service.search(query)["hits"]] == [target.id]

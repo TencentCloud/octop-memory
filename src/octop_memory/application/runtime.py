@@ -38,7 +38,6 @@ from octop_memory.pipeline.page.regenerator import regenerate_dirty
 from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
 from octop_memory.pipeline.recall import recall_for_prompt
-from octop_memory.pipeline.recall.cache import RecallCache
 from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
@@ -121,9 +120,6 @@ class MemoryRuntime:
         # session_id → ids of raw events already fed to the extractor.
         # See _MAX_TRACKED_SESSIONS for why this exists.
         self._extracted_ids: OrderedDict[str, set[str]] = OrderedDict()
-        # Per-runtime recall cache; only consulted when the caller
-        # supplies a thread_id (cache keys are (thread_id, query)).
-        self._recall_cache = RecallCache()
 
     @property
     def llm(self) -> LLMClient:
@@ -251,8 +247,7 @@ class MemoryRuntime:
               thread_id?: string, atomOnly?: boolean }
 
         ``thread_id`` enables the M4 thread features: co-reference
-        resolution against the active-entity stack ("那个项目怎么样")
-        and the per-thread recall cache. The TS shell passes the
+        resolution against the active-entity stack ("那个项目怎么样"). The TS shell passes the
         session key it received at tool-registration time.
 
         Automatic prefetch sets ``atomOnly=True`` to restrict retrieval to
@@ -318,7 +313,9 @@ class MemoryRuntime:
                 query,
                 thread_id=thread_id,
                 limit=max_results * 3,
-                cache=self._recall_cache,
+                # Another session or process can edit the same namespace.
+                # Explicit lookups must see the current evidence.
+                cache=None,
                 total_budget_ms=budget_ms,
                 raw_policy=raw_policy,
                 atom_only=atom_only,
@@ -1234,20 +1231,12 @@ def _hit_layer(hit: dict[str, Any]) -> str:
 
 
 def _project_snippet_path(snip: Any) -> str:
-    """Project a ``RecallSnippet`` onto a virtual path string.
-
-    M4's :class:`RecallSnippet` only carries ``layer`` + ``source_id`` +
-    ``timestamp_iso``. We use those to build the same path strings as
-    :mod:`path_projection` produces from full rows. For atom snippets the
-    path is ``atom/<source_id>.md``; for raw snippets we synthesize the
-    date from ``timestamp_iso`` (matching :func:`raw_to_path`).
-    """
+    """Project atoms by atom ID, pages by entity ID and events by date and ID."""
     layer = getattr(snip, "layer", "raw")
     source_id = getattr(snip, "source_id", "")
     timestamp_iso = getattr(snip, "timestamp_iso", "")
-    if layer == "atom":
-        return f"atom/{source_id}.md"
-    # The current runtime recall path emits atom/raw snippets.
+    if layer in {"atom", "page"}:
+        return f"{layer}/{source_id}.md"
     date = (timestamp_iso[:_ISO_DATE_LEN]) if len(timestamp_iso) >= _ISO_DATE_LEN else "unknown"
     return f"raw/{date}/{source_id}.md"
 

@@ -6,6 +6,24 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Project follow-ups and evidence lookup (local on develop `4024005`, unreleased).**
+⚠️ Recall/write path change. A generic word or project name could surface another decision, a headline could
+lead to a nonexistent Atom, and a second tool lookup could miss a correction. See ADR-050, `pipeline/recall/`,
+`application/runtime.py` and `storage/backends/postgres.py`. Automatic injection remains Atom-only.
+No changes to capture, persistent formats, model calls or configuration defaults.
+
+The [test matrix](TEST_MATRIX.md) covers the reproduction. All 20 work-recall cases passed on SQLite and
+dedicated PostgreSQL combined. The bilingual negatives including [#85](https://github.com/TencentCloud/octop-memory/issues/85)
+abstained in 12/12 cases. The workflow replay with Harness 1.0.15 returned only the expected fact on 7/7
+positive cases and stayed empty on 6/6 negatives. Harness source `9afff4f` passed 164 integration and tool tests.
+Octop `8ad85932` passed 82 selected tests with this source tree on the import path. The local full gate
+uses `make all` with dedicated PostgreSQL. Optional Harness and Chroma cases pass in separate host environments.
+The Linux file-descriptor test requires `/proc`.
+
+Per-question SQLite tool replays improved Hit@5 on prepared LoCoMo, LongMemEval-S, TimlMemBench and BEAM.
+Some questions lost hits and manual search still returns candidates for abstention cases. Next check answer
+quality, abstention and large PostgreSQL namespaces before release or product-level comparisons.
+
 The current code baseline is **1.0.8**, as declared in `pyproject.toml`. The following work is merged and no longer
 awaiting review or release. Inclusion in the baseline does not mean the current environment has revalidated
 PostgreSQL, real hosts, or release artifacts.
@@ -24,7 +42,6 @@ baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
 
-<<<<<<< HEAD
 ### Antigravity installer and semantic readback
 
 The embedding branch includes develop `506b2af`. In a temporary project, Antigravity CLI 1.5.22 used the installed stdio registration and a read-only space token to call `memory_search` and then `memory_get` on the returned Atom path. Real BGE-M3 with persistent Chroma found the Chinese meeting-time paraphrase; the same query had zero lexical hits. Server-side requests and the returned text confirmed both calls. Global discovery and native HTTP readback were checked separately. The CLI rejects plugin discovery references outside the workspace, so project registration uses a private stdio relay. See the [integration guide](../integrations.md) and [test matrix](TEST_MATRIX.md) for setup and validation.

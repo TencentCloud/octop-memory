@@ -15,12 +15,18 @@ atom when only 30ms is left overall.
 from __future__ import annotations
 
 import logging
+import math
+import re
+from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import is_runtime_error
 from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
-from octop_memory.pipeline.recall.parser import ParsedQuery, tokenize_text, topic_terms
+from octop_memory.pipeline.recall.parser import ParsedQuery, reference_terms, references, tokenize_text, topic_terms
 from octop_memory.pipeline.recall.rerank import (
     RerankCandidate,
     from_atom,
@@ -83,6 +89,7 @@ def gather_candidates(
     manual_policy = manual_recall_policy(memory)
     raw_seen_ids: set[str] = set(manual_policy.get("demoted_raw_ids", []))
     seen_atom_ids: set[str] = set()
+    refs = set(references(parsed.topic if parsed.topic is not None else parsed.text))
     query_terms = frozenset(tokenize_text(parsed.text)) if min_token_coverage > 0 else frozenset()
     # For one resolved owner, the router already matched its name or alias.
     # Its facts still need to match the rest of the question. Raw and
@@ -95,6 +102,10 @@ def gather_candidates(
     )
 
     def admit(candidate: RerankCandidate, *, semantic: bool = False) -> bool:
+        # Search terms and the original quote can outlive a user correction.
+        # Require the reference in the text the host will actually display.
+        if refs and refs.isdisjoint(references(candidate.text)):
+            return False
         if min_token_coverage > 0 and not semantic:
             terms = owner_terms if owner is not None and candidate.entity_id == owner else query_terms
             if not candidate.text.strip():
@@ -143,7 +154,7 @@ def gather_candidates(
             raw_budget = min(DEFAULT_RAW_BUDGET_MS, max(1, stopwatch.remaining_ms))
             try:
                 events = with_deadline(
-                    lambda: _per_token_raw_search(memory, parsed, limit=per_source_limit * 2),
+                    lambda: _per_token_raw_search(memory, parsed, limit=per_source_limit * 2, owner=owner),
                     stage="raw",
                     budget_ms=raw_budget,
                 )
@@ -189,6 +200,10 @@ def gather_candidates(
                     continue
                 if page.entity_id in {c.entity_id for c in out}:
                     continue  # entity already represented by an atom hit
+                # An unrelated overview would suppress relevant raw evidence.
+                topic = topic_terms(parsed) if parsed.topic is not None and not refs else ()
+                if topic and set(topic).isdisjoint(tokenize_text(page.headline)):
+                    continue
                 admit(from_page_headline(page, rank_index=idx))
             stopwatch.split("page_headline")
             continue
@@ -264,8 +279,9 @@ def _gather_atoms(
     """Score topical matches before truncating the entity and global pools."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
     lookup = field_lookup(topic)
-    terms = topic_terms(parsed)
-    if lookup:
+    refs = references(topic)
+    terms = reference_terms(refs) if refs else topic_terms(parsed)
+    if lookup and not refs:
         terms = lookup.expand(topic, terms)
     start = parsed.time_window.start if parsed.time_window else None
     end = parsed.time_window.end if parsed.time_window else None
@@ -297,7 +313,6 @@ def _scoped_atom_ids(
     anchor_ids: Sequence[str],
     lookup: FieldLookup | None,
 ) -> set[str]:
-    from octop_memory.domain.alias import normalize_alias
     from octop_memory.pipeline.recall.names import mention_owners, mentions
 
     allowed: set[str] = set()
@@ -329,30 +344,96 @@ def _scoped_atom_ids(
     return allowed
 
 
+def _inflections(word: str) -> tuple[str, ...]:
+    """Common English spelling variants for sparse natural-language searches."""
+    if len(word) < 4 or not word.isascii() or not word.isalpha():
+        return ()
+    if word.endswith("ies"):
+        return (word[:-3] + "y",)
+    if word.endswith("ing") or word.endswith("ed"):
+        stem = word[:-3] if word.endswith("ing") else word[:-2]
+        return (stem, stem + "e") if len(stem) >= 3 else ()
+    if word.endswith("s"):
+        return (word[:-1],) if not word.endswith(("ss", "us", "is")) else ()
+    if word.endswith("y") and word[-2] not in "aeiou":
+        return (word[:-1] + "ies", word[:-1] + "ied")
+    if word.endswith("e"):
+        return (word + "s", word + "d", word[:-1] + "ing")
+    return (word + "s", word + "ed", word + "ing")
+
+
+def _owner_pattern(memory: Memory, owner: str) -> re.Pattern[str]:
+    """Raw events have no owner FK. Require an explicit name in the projected evidence."""
+    entity = memory.get_entity(owner)
+    names = {normalize_alias(a.alias) for a in memory.list_aliases(entity_id=owner)}
+    if entity:
+        names.add(normalize_alias(entity.canonical_name))
+        names.update(normalize_alias(name) for name in entity.aliases)
+    alternatives = "|".join(re.escape(name) for name in names if name)
+    if not alternatives:
+        return re.compile(r"(?!)")
+    return re.compile(r"(?<![a-z0-9_-])(?:" + alternatives + r")(?![a-z0-9_-])")
+
+
+def _raw_terms(terms: tuple[str, ...], topic: str) -> tuple[str, ...]:
+    """Probe short phrases across the question before overlapping longer Han phrases."""
+    # Preserve word boundaries lost by stripping scaffolding, e.g. the
+    # single-character noun after a possessive particle.
+    pairs = re.findall(r"(?=([㐀-鿿]{2}))", topic)
+    if not pairs:
+        return terms[:16]
+    words = [term for term in terms if term.isascii() or len(term) == 2]
+    if len(words) > 24:
+        return tuple(words[round(i * (len(words) - 1) / 23)] for i in range(24))
+    return tuple(dict.fromkeys((*words, *pairs, *terms)))[:24]
+
+
 def _per_token_raw_search(
     memory: Memory,
     parsed: ParsedQuery,
     *,
     limit: int,
+    owner: str | None = None,
 ) -> list[RawEvent]:
-    """Merge per-token raw-event hits in query order and deduplicate by event ID."""
-    seen: dict[str, tuple[int, int, RawEvent]] = {}
-    tokens = parsed.raw_tokens or (parsed.text,)
-    for token_idx, token in enumerate(tokens):
-        if not token.strip():
-            continue
+    """Fuse independent term rankings so generic leading words cannot exhaust the pool."""
+    topic = parsed.topic if parsed.topic is not None else parsed.text
+    refs = references(topic)
+    # Search the requested subject first. A project name alone must not
+    # displace a more specific term just because it occurs in every turn.
+    terms = reference_terms(refs) if refs else topic_terms(parsed)
+    if not terms:
+        terms = topic_terms(replace(parsed, topic=None)) or (parsed.text,)
+    named = parsed.topic is not None and parsed.topic != normalize_alias(parsed.text)
+    scoped_name = _owner_pattern(memory, owner) if owner and (refs or named) else None
+    scores: dict[str, float] = {}
+    seen: dict[str, RawEvent] = {}
+    # Bounded probes keep a long user turn from spawning hundreds of FTS calls.
+    depth = min(limit, 32)
+    # Exact probes always run first. Use spare slots only for sparse
+    # multiword queries. A derived spelling contributes less than a literal.
+    probes = OrderedDict.fromkeys(terms if refs else _raw_terms(terms, topic), 1.0)
+    remaining = max(0, 16 - len(probes))
+    while probes:
+        token, boost = probes.popitem(last=False)
         try:
-            events = memory.search_raw(token, limit=limit * 2)
+            events = memory.search_raw(token, limit=depth)
         except DRIVER_ERRORS as exc:
             _log.warning("recall raw search failed for token %r: %s", token, exc, exc_info=True)
             continue
-        for evt_idx, event in enumerate(events):
-            if is_runtime_error(event):
+        if not refs and boost == 1.0 and len(events) < 4 and len(terms) > 1:
+            for alt in _inflections(token):
+                if remaining > 0 and alt not in terms and alt not in probes:
+                    probes[alt] = 0.7
+                    remaining -= 1
+        weight = boost * math.log1p(depth / (1 + len(events)))
+        for rank, event in enumerate(events):
+            if is_runtime_error(event) or event.payload.get("manual_document_evidence"):
                 continue
-            if event.id not in seen:
-                seen[event.id] = (token_idx, evt_idx, event)
-    ranked = sorted(seen.values(), key=lambda kv: (kv[0], kv[1]))
-    return [item[2] for item in ranked[:limit]]
+            if scoped_name and not scoped_name.search(normalize_alias(raw_search_text(event.content))):
+                continue
+            seen[event.id] = event
+            scores[event.id] = scores.get(event.id, 0) + weight / (10 + rank)
+    return [seen[key] for key in sorted(seen, key=lambda key: -scores[key])[:limit]]
 
 
 def _gather_page_headlines(

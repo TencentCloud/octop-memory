@@ -374,3 +374,9 @@ Advisory locks are cooperative; old hosts, direct saver calls and external scrip
 Each participating saver operation also holds a shared transaction-level guard and validates the activity session
 before its SQL. A lost session therefore fences later graph reads/writes; loss after validation is covered until
 the saver transaction commits. Never silently reconnect while active scopes would be unprotected.
+
+## ADR-050: Check references in visible evidence and refresh tool reads (Local, unreleased)
+
+A project can have many similar decisions. Probe explicit identifiers early and verify them in the text being returned. Topic overlap, stale search phrases and vector proximity alone cannot substitute for a requested identifier. A topical reference to the previous conversation has no implicit one-day deadline.
+
+For explicit multi-source searches, combine bounded term rankings before truncation. This keeps frequent introductory words from exhausting the candidate pool and leaves the existing raw policy, duplicate threshold and prompt budgets intact. Use two-character phrases across long Chinese questions so a prefix cannot consume every probe. For contiguous Han terms PostgreSQL checks literal projected raw text inside the namespace, since a whole sentence can map to one lexeme. This trades scan cost for recall without a migration. Use the entity ID for page readback. Keep thread-based disambiguation but bypass Runtime result caching because another writer can correct the shared space without notifying this process. Low-level explicit caches remain available. No index rebuild, new model calls or schema changes are required.

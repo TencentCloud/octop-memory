@@ -23,6 +23,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Fixed
 
+- Recall checks ticket numbers and release identifiers in the displayed fact, and topical requests about the last conversation can reach older decisions. PostgreSQL can find Chinese phrases inside longer archived sentences. Tool search combines terms across archived turns, refreshes after edits, and returns readable `page/<entity_id>.md` paths for matching headlines.
+
 - SQLite threads with task-scoped subgraphs can now materialize the latest root checkpoint as an independent message snapshot before pruning older root ancestors and completed task subgraphs. Completion checks replay non-list message channels instead of treating `_DeltaSnapshot` or pending deltas as unfinished. Added `read_checkpoint_messages` (raising `CheckpointMessageError` on broken/cyclic ancestry or undecodable payloads) and `CHECKPOINT_RETENTION_CAPABILITY = 2`.
 - PostgreSQL checkpoint forks from retained history points now use native versions instead of sharing integer blob keys across messages and file state. Backup, check, and VACUUM locate checkpoint tables using the saver's connection configuration. SQLite pruning preserves persistent and unrecognized subgraphs, and both backends recognize snapshotted DeltaChannel final replies.
 

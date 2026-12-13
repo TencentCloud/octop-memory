@@ -52,6 +52,8 @@ Explicit reconciliation uses `reconcile_manual_documents()`; `manual_context` is
 The public background-review entry point is available from 1.0.3; see
 [manual document governance](agent/PROJECT_MAP.md#manual-document-governance) for statuses/version checks.
 
+For a follow-up in the same thread, keep the thread ID for entity resolution. Runtime searches read current data after a save or correction. A matching entity headline has `layer="page"` and `path="page/<entity_id>.md"`. Pass the path through unchanged, including for atom and raw hits. Automatic recall still injects only atoms. In a source checkout with Octop Harness installed, `PYTHONPATH=src python -m evals.recall.workflow --harness` checks tool readback and the message snapshot in a temporary memory space.
+
 ## Atom embeddings
 
 Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL). Set the named environment variable to the endpoint's key, or a placeholder for a local endpoint accepting unauthenticated requests. Enabling the feature sends the Atom assertion and search query to that endpoint. Supply the model's actual output dimension. This example uses a multilingual model served on a local OpenAI-compatible endpoint.

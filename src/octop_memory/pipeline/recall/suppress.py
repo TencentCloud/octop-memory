@@ -99,11 +99,14 @@ def jaccard(a: str, b: str) -> float:
     Empty inputs always score 0 — empty == empty makes no sense to
     return 1.0 since "no information" can't duplicate "no information".
     """
-    ta, tb = _tokenize(a), _tokenize(b)
+    return _similarity(_tokenize(a), _tokenize(b))
+
+
+def _similarity(ta: set[str], tb: set[str]) -> float:
     if not ta or not tb:
         return 0.0
     inter = len(ta & tb)
-    union = len(ta | tb)
+    union = len(ta) + len(tb) - inter
     return inter / union if union else 0.0
 
 
@@ -120,15 +123,18 @@ def suppress_duplicates(
     n is small (≤ recall limit, typically 5-20) so this is cheap.
     """
     kept: list[RankedSnippet] = []
+    kept_tokens: list[set[str]] = []
     dropped: list[tuple[RankedSnippet, RankedSnippet]] = []
     for snippet in ranked:
         loser_for: RankedSnippet | None = None
-        for prior in kept:
-            if jaccard(snippet.candidate.text, prior.candidate.text) >= threshold:
+        tokens = _tokenize(snippet.candidate.text)
+        for prior, prior_tokens in zip(kept, kept_tokens, strict=True):
+            if _similarity(tokens, prior_tokens) >= threshold:
                 loser_for = prior
                 break
         if loser_for is None:
             kept.append(snippet)
+            kept_tokens.append(tokens)
         else:
             dropped.append((snippet, loser_for))
     return SuppressionResult(kept=kept, dropped=dropped)

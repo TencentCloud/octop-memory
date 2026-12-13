@@ -39,7 +39,7 @@ from octop_memory.types import AtomCard, RawEvent
 
 _log = logging.getLogger(__name__)
 
-RecallLayer = Literal["atom", "raw"]
+RecallLayer = Literal["atom", "raw", "page"]
 """Which storage layer a snippet came from. Used by adapters / debug trace."""
 
 
@@ -76,7 +76,7 @@ class RecallResult:
 # real token budget allocation; here we just use char count as a proxy.
 _DEFAULT_PER_SNIPPET_CHARS = 200
 _DEFAULT_TOTAL_CHARS = 1500
-_DEFAULT_SOURCES: tuple[RecallLayer, ...] = ("atom", "raw")
+_DEFAULT_SOURCES: tuple[Literal["atom", "raw"], ...] = ("atom", "raw")
 """Default recall composition: atom-first, raw fallback.
 
 For raw-only recall explicitly: ``sources=("raw",)``.
@@ -135,7 +135,7 @@ def recall_multi_source(
     query: str,
     *,
     limit: int = 5,
-    sources: Sequence[RecallLayer] = _DEFAULT_SOURCES,
+    sources: Sequence[Literal["atom", "raw"]] = _DEFAULT_SOURCES,
     per_snippet_chars: int = _DEFAULT_PER_SNIPPET_CHARS,
     total_chars: int = _DEFAULT_TOTAL_CHARS,
 ) -> RecallResult:
@@ -438,10 +438,9 @@ def _recall_for_prompt_impl(
     typed_cache: RecallCache | None = (
         cache if isinstance(cache, RecallCache) and memory.managed_embedding is None else None
     )
-    manual_policy = memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY)
     floor = min_token_coverage if min_token_coverage > 0 else 0.0
     cache_thread = thread_id
-    if thread_id is not None:
+    if typed_cache is not None and thread_id is not None:
         cache_revision = json.dumps(
             {
                 "atom_only": atom_only,
@@ -449,7 +448,7 @@ def _recall_for_prompt_impl(
                 "min_token_coverage": floor,
                 "limit": limit,
                 "session_id": session_id or thread_id,
-                "manual_policy": manual_policy,
+                "manual_policy": memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY),
                 "manual_context": manual_context,
             },
             sort_keys=True,
@@ -529,23 +528,24 @@ def _recall_for_prompt_impl(
         text = c.text.strip()
         if not text:
             continue
-        bucket: str
+        layer: RecallLayer
         if c.layer == "atom":
-            bucket = "atom"
+            layer = "atom"
         elif c.layer == "page_headline":
-            bucket = "page_headline"
+            layer = "page"
         else:
-            bucket = "raw"
+            layer = "raw"
+        bucket: str = "page_headline" if layer == "page" else layer
         tokens_needed = estimate_tokens(text)
         if not budget.try_charge(bucket, tokens_needed):  # type: ignore[arg-type]
             continue
         accepted.append(
             RecallSnippet(
-                source_id=c.source_id,
+                source_id=c.entity_id if c.layer == "page_headline" and c.entity_id else c.source_id,
                 timestamp_iso=c.occurred_at.isoformat(),
                 role_hint=_role_for_layer(c.layer, importance=c.importance),
                 text=text,
-                layer="atom" if c.layer in ("atom", "page_headline") else "raw",
+                layer=layer,
             )
         )
         if c.entity_id:
@@ -566,13 +566,10 @@ def _recall_for_prompt_impl(
 
 
 def _role_for_layer(layer: str, *, importance: str) -> str:
-    """Render ``role_hint`` for one recall layer.
-
-    Render ``role_hint`` so the existing recall renderer keeps its
-    layer prefix. Atoms use ``atom:<importance>``; the reserved
-    ``page_headline`` layer uses the same rendering role if a caller
-    supplies one. Events fall back to ``raw``."""
-    if layer in ("atom", "page_headline"):
+    """Keep the page discriminator for tools that project virtual paths."""
+    if layer == "page_headline":
+        return "page"
+    if layer == "atom":
         return f"atom:{importance}"
     return "raw"
 

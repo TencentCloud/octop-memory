@@ -102,11 +102,15 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Retrieval quality and validation
 
+- Recognized references include explicit ticket numbers and three-part releases. Several requested IDs use any-match semantics. An unrecognized spelling, an omitted project name in raw evidence, or a match outside a bounded probe can lose relevant material. A displayed identifier alone cannot prove a decision is current. English spelling variants are heuristic.
+- A manual search may return context for an unanswerable question. The offline evidence replay measures raw-only tool retrieval on SQLite. It cannot establish answer quality, automatic injection, concurrent latency or comparison with other systems. Direct raw-only APIs that bypass the prompt pipeline retain their own FTS behavior.
+- Bypassing the Runtime result cache trades repeated-query cost for visibility of edits from other sessions. A caller passing a low-level cache remains responsible for invalidation.
+
 - An unseen spelling can leave only a global topic match. Short overlapping terms may match the correct project but the wrong property. Widely paraphrased questions can still return no answer. The checked-in entity replay measures these separately.
 
 - Field rules cover file size limits, log/backup retention, weekly/monthly document formats, phone numbers and email addresses. Unrecognized fields use topical recall. Supported fields may abstain on unusual units, roles or values appearing only in a quote. Generated search phrases are optional indexing hints. Their quality depends on the extractor. The frozen replay uses legacy atoms and is a development regression set. Large concurrent workloads and real-world paraphrase coverage remain unmeasured.
 - Background entity review compares up to 32 same-type names sharing the initial normalized character for each owner reviewed. It can miss other spellings or owners with no live atoms. Findings cite evidence and require human resolution. An old assertion with internally consistent but incorrect source labels can escape detection.
-- PostgreSQL also matches Chinese substrings in legacy unsegmented atom text. The synthetic replay exercises this path but does not measure large-namespace latency under concurrent load.
+- PostgreSQL checks Chinese substrings in legacy unsegmented atom text and projected raw text. Literal raw Han probes can scan a namespace. They retain the index readiness check and favor recent matches, while SQLite uses FTS phrase rank. The synthetic replay exercises this path but does not measure large-namespace latency under concurrent load.
 
 - Atom-only injection can return off-topic atoms. The optional [coverage floor](PROJECT_MAP.md#recall-threshold-and-result-limits)
   uses lexical overlap. A low floor can admit a wrong port on a shared word, and a high floor can miss a
