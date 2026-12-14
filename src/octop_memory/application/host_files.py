@@ -267,7 +267,7 @@ class HostFilesIndex:
     def search(self, query: str, *, limit: int = 10, snippet_chars: int = 200) -> list[HostFileHit]:
         """Run an FTS5 query and return ranked hits.
 
-        ``snippet_chars`` clips each body to a leading window so the
+        ``snippet_chars`` bounds the excerpt around the first literal match so the
         bridge can include hits in a recall response without blowing
         token budget. The agent can pull the full body via
         ``memory_get(path=...)``.
@@ -293,10 +293,20 @@ class HostFilesIndex:
                 (match_expr, limit),
             ).fetchall()
 
+        pattern = re.compile("|".join(map(re.escape, tokens)), re.IGNORECASE)
         out: list[HostFileHit] = []
         for r in rows:
             body = r["content"]
-            snippet = body if len(body) <= snippet_chars else body[: snippet_chars - 1] + "…"
+            snippet = body
+            if len(body) > snippet_chars:
+                match = pattern.search(body)
+                start = 0
+                if match and match.end() >= snippet_chars:
+                    context = max(0, (snippet_chars - 2 - len(match[0])) // 2)
+                    start = max(0, match.start() - context)
+                snippet = ("…" if start else "") + body[start : start + snippet_chars]
+                if len(snippet) > snippet_chars or start + snippet_chars < len(body):
+                    snippet = snippet[: snippet_chars - 1] + "…"
             out.append(
                 HostFileHit(
                     path=r["path"],

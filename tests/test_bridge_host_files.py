@@ -181,6 +181,15 @@ class TestSearch:
         hits = index.search("Hermes adapter")
         assert len(hits) == 1
 
+    def test_snippet_shows_late_match(self, index: HostFilesIndex, workspace: Path) -> None:
+        body = "课程目录\n" * 100 + "向量检索 HNSW 参数说明" + "\n参考资料" * 100
+        (workspace / "MEMORY.md").write_text(body, encoding="utf-8")
+        index.scan_once(workspace)
+        for query in ("向量检索", "hnsw"):
+            hit = index.search(query, snippet_chars=48)[0]
+            assert "向量检索 HNSW" in hit.snippet
+            assert len(hit.snippet) <= 48
+
     def test_snippet_truncated(self, index: HostFilesIndex, workspace: Path) -> None:
         long_body = "Hermes " + ("X" * 1000)
         (workspace / "MEMORY.md").write_text(long_body, encoding="utf-8")

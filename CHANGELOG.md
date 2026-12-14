@@ -19,6 +19,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
+- Host-file search excerpts now show the first literal query match when it falls beyond the opening preview.
 - Added cooperative checkpoint guards (`Memory.checkpoint_activity(thread_id)`, `acheckpoint_activity(thread_id)`, and `checkpoint_maintenance(thread_id)`). PostgreSQL uses advisory locks; SQLite uses an in-process shared/exclusive lease plus a sidecar file lock for cooperating processes sharing the database file. Guards span from the first restore read through accepted background saver I/O, and maintenance skips busy threads. `backup_postgres_checkpoints(..., thread_id=...)` exports a single verified thread. Async activity scopes drain accepted saver I/O on cancellation and reject late writes from ended scopes on both backends.
 
 ### Fixed
