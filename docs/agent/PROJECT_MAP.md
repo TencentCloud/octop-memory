@@ -65,7 +65,8 @@ The review prompt asks the model to end with an empty final response for both su
 The continued Stop sends a completion receipt through `memory_capture`. Overview reads
 `last_codex_review` from eligible user events, the matching receipt and submitted quote candidates.
 `last_extract_run` continues to describe server extraction.
-`tests/` contains behavior tests, `evals/recall/` synthetic evaluation, and `examples/basic_usage.py` a public-API
+[octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval) owns the reusable recall benchmarks, competitor evidence comparisons, reports and local reader trial.
+In this repository, `tests/` contains behavior tests, `evals/recall/` the bilingual regression fixture, and `examples/basic_usage.py` a public-API
 example of temporary-database writes, trees, and prompt recall. The [decision walkthrough](../../examples/decision_conflict_walkthrough.py)
 traces an explicit `replace_atom()` correction through recall, the original RawEvent, and the edit Journal. `scripts/` contains builds, deployments,
 real-host E2E, and maintenance launchers; deployments are not substitutes for unit tests.
@@ -214,7 +215,7 @@ Octop Python paths are relative to `src/octop/`; `dashboard/` starts at the Octo
 | Management protocol/results and virtual paths | memory | `application/dashboard_data.py`, `application/path_projection.py`, `adapters/bridge/handlers.py`; Octop owns HTTP/frontend consumption |
 | Agent switches, field serialization, Runtime assembly/reuse | Harness | `config/__init__.py`, `memory/runtime.py`, `memory/store.py` |
 | Turn capture, recall injection/replay, extraction timers, background maintenance | Harness | `middleware/memory.py`, `middleware/memory_recall.py`; graph/session-end/checkpointer assembly in `agent.py` |
-| Model-visible memory_search/get/save tools and result adaptation | Harness | `builtin/tools/memory_tools.py` delegates to Service and formats citations and coverage notes. The optional `evals/recall/tool_answers.py` exercises only the read-only search tool through a temporary agent graph. |
+| Model-visible memory_search/get/save tools and result adaptation | Harness | `builtin/tools/memory_tools.py` delegates to Service and formats citations and coverage notes. The evaluation repository’s optional `evals/recall/tool_answers.py` exercises only the read-only search tool through a temporary agent graph. |
 | Octop auxiliary models, provider calls, retries, timeouts | Harness | `memory/llm_client.py`; generic protocol and standalone bridge client belong to memory |
 | USER.md/MEMORY.md session snapshots, runtime instructions, agent write protection | Harness | `agent.py`, `memory/policy.py`, `middleware/filesystem_guard.py`, `backends/workspace.py` |
 | Product settings, capability detection, namespace/DB paths, Harness configuration mapping | Octop | `_memory_extract_settings` / `_build_harness_config` in `infra/agents/manager.py`, plus `infra/agents/memory/backend.py` |

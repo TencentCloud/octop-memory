@@ -47,7 +47,7 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 `reconcile_manual_documents()`；`manual_context` 则是实际聊天快照，两者不可互相替代。
 公共后台入口从 1.0.3 可用，详细状态与版本校验见 [手动文档治理](agent/PROJECT_MAP.md#manual-document-governance)。
 
-在同一对话追问时，保留线程 ID 以便解析指代。保存或更正后，Runtime 再次搜索会读取当前数据。命中实体页标题时返回 `layer="page"` 和 `path="page/<entity_id>.md"`。页面、Atom 和原始证据都直接按返回的路径读取。自动召回仍只注入 Atom。已安装 Octop Harness 时，在源码目录运行 `PYTHONPATH=src python -m evals.recall.workflow --harness`，可在临时记忆空间核对工具回读和消息快照。
+在同一对话追问时，保留线程 ID 以便解析指代。保存或更正后，Runtime 再次搜索会读取当前数据。命中实体页标题时返回 `layer="page"` 和 `path="page/<entity_id>.md"`。页面、Atom 和原始证据都直接按返回的路径读取。自动召回仍只注入 Atom。已安装 Octop Harness 时，在 [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) 根目录运行 `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --harness`，可在临时记忆空间核对工具回读和消息快照。
 
 将运行配置中的同一 `thread_id` 传给 `service.recall` 和 `service.search(query, thread_id=thread_id)`，无需让模型填写。它用于解析指代并排除本对话原始消息。不同租户仍需使用独立的 namespace。请按安装版本核对宿主是否传递该参数，配套的 Harness 修改目前仅在本地验证。
 

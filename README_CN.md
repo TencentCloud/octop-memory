@@ -229,7 +229,7 @@ src/octop_memory/
 └── operations/           # 导入导出、迁移、portable package
 plugins/                  # 外部 Agent 适配（harness、openclaw、hermes）
 examples/                 # 公共 API 示例
-tests/ / evals/           # 行为测试 / 合成召回评测
+tests/ / evals/           # 行为测试 / 本地回归用例
 docs/agent/               # 项目地图、架构决策、测试矩阵与交接文档
 ```
 
@@ -258,8 +258,8 @@ Candidate 不代表每条都需要人工审批：promotion 会按价值、证据
 - **模块依赖边界：** 依赖由 `adapters` 向 `application` 和 `pipeline`/`core`/`storage` 流动。`MemoryService` 与 `Bridge` 复用 `MemoryRuntime`；pipeline/storage 不反向依赖 adapter，backend-specific SQL 留在 `storage`（源码 dashboard 的直接 SQLite 访问为现有例外）。Hermes 当前在进程内调用 `Bridge`，OpenClaw 使用 bridge 子进程；`MemoryService.recall()` 也会直接调用 recall pipeline。
 - **自动召回仅取 Atom：** 自动 prompt 召回只使用 `atom` 事实，可选向量检索也只返回 Atom；无匹配时返回空，不再回退注入原始对话或页面摘要。主动 `MemoryService.search()` / `memory_search` 保留多源检索及可配置 raw 策略；底层调用方可用 `recall_for_prompt(..., atom_only=False)` 显式启用，仍排除当前会话 raw。
 - **查证超时时怎么办。** 主动搜索会保留已查到的证据，并在 `warning` 中说明结果可能不全。你仍可打开原文。比如只找到编译用时，就单独查「部署耗时」，核实两项后再合计。
-- **先试一轮。** 在已装依赖的源码目录运行 `PYTHONPATH=src python -m evals.recall.workflow --interactive`。输入 `/demo` 看两个项目之间的切换，也可以直接提问。依次试试 `/save Cedar | 部署端口是 4711。`、`/edit 1 部署端口改为 4712。`、`/why 1`。`/search Cedar` 主动查证，`/new` 开新会话，`/exit` 退出并清理临时库。试用只显示实际命中的证据，不调用模型。已安装 Octop Harness 时可加 `--harness`。
-- **跨会话接着做。** 用项目名保存决定，例如 `service.save("PR #271 需要灰度验证", topic="Atlas")`。下次直接问「Atlas PR 271」或「上次 Atlas v1.3.4 改了什么」。自动召回核对事实正文里的编号，区分预发布版和正式版。要查证据，调用 `service.search("Atlas #271")`，再把返回的路径交给 `service.get(path)`。在源码目录运行 `PYTHONPATH=src python -m evals.recall.workflow --query "Atlas #271"` 可[离线体验](evals/recall/workflow.py)。
+- **先试一轮。** 在已装依赖的 [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) 仓库根目录运行 `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --interactive`。输入 `/demo` 看两个项目之间的切换，也可以直接提问。依次试试 `/save Cedar | 部署端口是 4711。`、`/edit 1 部署端口改为 4712。`、`/why 1`。`/search Cedar` 主动查证，`/new` 开新会话，`/exit` 退出并清理临时库。试用只显示实际命中的证据，不调用模型。已安装 Octop Harness 时可加 `--harness`。
+- **跨会话接着做。** 用项目名保存决定，例如 `service.save("PR #271 需要灰度验证", topic="Atlas")`。下次直接问「Atlas PR 271」或「上次 Atlas v1.3.4 改了什么」。自动召回核对事实正文里的编号，区分预发布版和正式版。要查证据，调用 `service.search("Atlas #271")`，再把返回的路径交给 `service.get(path)`。在 [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) 根目录运行 `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --query "Atlas #271"` 可离线体验。
 - **同一对话里直接追问。** 先保存 `service.save("部署端口是 4019。", topic="Atlas")`。调用 `service.recall("Atlas PR #271", thread_id="demo")` 后，直接问 `service.recall("它的部署端口呢？", thread_id="demo")`。不同对话请用不同的 `thread_id`。同时比较两个项目时，提示词会给匹配的事实标上对应项目名。刚比较完两个项目时，请点名要问哪一个。以「只看当前消息」开头，可跳过本轮新增的自动召回。
 - **找回当时的原话。** 用 `service.search("Atlas PR #271", thread_id="demo")` 直接查证。长消息会优先展示命中附近的原文，省略处用「…」标记。用 `service.get(hit["path"])` 回读来源。询问某人做了什么却没有命中时，可改用关键词扩大查找范围。
 - **跨对话核对用时。** 在试用入口输入 `/history`，再用 `/open 1` 打开第一条来源。两条用户实测记录和一条助手预估会分开显示。查合计时优先展示不同来源的相关证据，能确认说话人时会标明。计算前请先核对是否缺项，Memory 只提供证据。

@@ -6,9 +6,23 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Evaluation ownership.** [Evaluation PR #2](https://github.com/Bosheng0422/octop-memory-eval/pull/2)
+moves the reusable recall benchmarks, local trial, reader diagnostics, reporting and their tests
+to the evaluation checkout. The bilingual negative-case fixture and the dual-backend behavior
+tests remain local. No production code, setting, storage or dependency change in the move.
+Review the two PRs together and land the evaluation entry points first.
+
+On the same Memory source, all 3,406 ordered response fingerprints and question metrics
+matched in a fresh paired replay across four datasets. One TiMLMemBench result differed against
+a prior-day archive. Both runners reproduced the current result under three hash seeds.
+The cause remains unconfirmed. Evaluation revision `5572522` passed 46 unit
+tests and 23 diagnostic tests with the paired checkouts. Memory 1.0.8 with Harness passed
+18 diagnostic tests and skipped five requiring newer capabilities. The comparison can score
+external ranked evidence. Hosted competitor runs and official grading remain separate work.
+
 **Local reader check with [Octop Harness #385](https://github.com/TencentCloud/octop-harness/pull/385).**
 A user charge and an assistant quote could be added together. A missing item could produce a
-confident subtotal. The optional `evals/recall/tool_answers.py` compares one fixed search with
+confident subtotal. The external evaluation repository’s `evals/recall/tool_answers.py` compares one fixed search with
 a constrained model choosing up to two searches. Only synthetic histories enter the temporary
 agent. No production inference, search scope, capture, storage or policy change in this diagnostic.
 
@@ -47,8 +61,8 @@ stays Atom-only. No changes to capture, persistent data, public signatures, mode
 
 The companion Harness PR based on `9afff4f` passes runtime thread IDs, shows the speaker and
 recording time and flags missing terms, assistant-only mentions and repeated previews in supported two-item totals. An absent preview
-does not prove the source is absent. Neither checkout is installed in the running host. In a checkout
-run `PYTHONPATH=src python -m evals.recall.workflow --interactive` and try `/demo`, `/history`, then
+does not prove the source is absent. Neither checkout is installed in the running host. In a checkout of [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval)
+run `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --interactive` and try `/demo`, `/history`, then
 `/open 1`. The optional `--harness` path exercises actual prompt snapshots. Only temporary data is used.
 
 At `678f842`, `make all` passed with dedicated PostgreSQL (1,986 passed, 19 skipped). The 18 optional tests passed
@@ -208,7 +222,7 @@ The frozen 115-atom replay contains 26 answerable and six unanswerable questions
 
 The full library gate passed with real PostgreSQL (1,638 passed, 12 skipped). The three Harness service, middleware and prompt replay suites passed all 96 cases against the local memory source with the dedicated PostgreSQL database. The ten-project same-field control retained 10/10 first hits before and after on SQLite.
 
-Reproduce per-question results with `python -m evals.recall.entity_cases` and the PostgreSQL variant in [TEST_MATRIX](TEST_MATRIX.md#validation-by-change-scope).
+In [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval), reproduce per-question results with `python -m evals.recall.entity_cases` and the PostgreSQL variant in [TEST_MATRIX](TEST_MATRIX.md#validation-by-change-scope).
 
 ### Paraphrases and answer-field evidence
 
