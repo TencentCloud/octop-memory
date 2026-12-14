@@ -243,6 +243,19 @@ def replay(
         middleware.shutdown()
 
 
+def local_digest(port: int, model: str) -> str:
+    conn = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", "/api/tags")
+        models = json.load(conn.getresponse())["models"]
+    finally:
+        conn.close()
+    digest = next((m["digest"] for m in models if m["name"] == model and not m.get("remote_host")), None)
+    if not digest or model.endswith((":cloud", "-cloud")):
+        raise ValueError("choose an installed local model including its tag")
+    return digest
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--without-memory", action="store_true")
@@ -254,15 +267,10 @@ def main() -> None:
     os.environ["LANGCHAIN_TRACING_V2"] = os.environ["LANGSMITH_TRACING"] = "false"
     if args.out.exists():
         parser.error("choose a new output path")
-    conn = HTTPConnection("127.0.0.1", args.port, timeout=10)
     try:
-        conn.request("GET", "/api/tags")
-        models = json.load(conn.getresponse())["models"]
-    finally:
-        conn.close()
-    digest = next((m["digest"] for m in models if m["name"] == args.model and not m.get("remote_host")), None)
-    if not digest or args.model.endswith((":cloud", "-cloud")):
-        parser.error("choose an installed local model including its tag")
+        digest = local_digest(args.port, args.model)
+    except ValueError as exc:
+        parser.error(str(exc))
     with tempfile.TemporaryDirectory() as tmp:
         memory = Memory(namespace="answers", backend_config={"db_path": str(Path(tmp) / "test.sqlite")})
         try:

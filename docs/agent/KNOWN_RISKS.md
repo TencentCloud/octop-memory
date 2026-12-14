@@ -102,7 +102,7 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Retrieval quality and validation
 
-- Distinct sessions can describe the same event. A single session can contain several valid items. Coverage reranking never certifies a total, and a unit can refer to a different clause. Dates are record times. A host should verify each component and avoid using an estimate or an incomplete list as the actual total. Older clients may display `raw` without the speaker. The local model replay fixes tool selection and cannot establish how often a deployed agent will choose it.
+- Distinct sessions can describe the same event. A single session can contain several valid items. Coverage reranking never certifies a total, and a unit can refer to a different clause. Dates are record times. A host should verify each component and avoid using an estimate or an incomplete list as the actual total. Older clients may display `raw` without the speaker. The tool replay compares a fixed lookup with a constrained local model choosing up to two searches. It cannot establish how often a deployed agent will choose the tool. Repeated queries can reproduce the same incomplete evidence. The first-probe interruption simulates lost coverage and does not measure latency.
 
 - A passage can omit a qualifier or second event outside the preview. Multiple participants may share a sentence. The supported personal question patterns use lexical proximity and can miss paraphrases and cross-sentence references. Speaker and length weights can demote a useful long explanation. Review gained and lost hits separately and open the original path. A thread ID helps resolve context but is not an access-control mechanism.
 

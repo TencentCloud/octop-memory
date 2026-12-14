@@ -214,7 +214,7 @@ Octop Python paths are relative to `src/octop/`; `dashboard/` starts at the Octo
 | Management protocol/results and virtual paths | memory | `application/dashboard_data.py`, `application/path_projection.py`, `adapters/bridge/handlers.py`; Octop owns HTTP/frontend consumption |
 | Agent switches, field serialization, Runtime assembly/reuse | Harness | `config/__init__.py`, `memory/runtime.py`, `memory/store.py` |
 | Turn capture, recall injection/replay, extraction timers, background maintenance | Harness | `middleware/memory.py`, `middleware/memory_recall.py`; graph/session-end/checkpointer assembly in `agent.py` |
-| Model-visible memory_search/get/save tools and result adaptation | Harness | `builtin/tools/memory_tools.py`; delegates to Service, not another memory algorithm |
+| Model-visible memory_search/get/save tools and result adaptation | Harness | `builtin/tools/memory_tools.py` delegates to Service and formats citations and coverage notes. The optional `evals/recall/tool_answers.py` exercises only the read-only search tool through a temporary agent graph. |
 | Octop auxiliary models, provider calls, retries, timeouts | Harness | `memory/llm_client.py`; generic protocol and standalone bridge client belong to memory |
 | USER.md/MEMORY.md session snapshots, runtime instructions, agent write protection | Harness | `agent.py`, `memory/policy.py`, `middleware/filesystem_guard.py`, `backends/workspace.py` |
 | Product settings, capability detection, namespace/DB paths, Harness configuration mapping | Octop | `_memory_extract_settings` / `_build_harness_config` in `infra/agents/manager.py`, plus `infra/agents/memory/backend.py` |

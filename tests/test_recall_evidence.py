@@ -283,3 +283,44 @@ def test_interactive_partial_search_clears_old_sources(monkeypatch, capsys):
             assert "请用最近一次查证的来源编号" in out
         finally:
             memory.close()
+
+
+def test_tool_answers_observes_real_search_and_caps_untrusted_calls(monkeypatch):
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    pytest.importorskip("octop_harness")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from evals.recall.tool_answers import CASES, run
+
+    calls = []
+
+    def model(messages, tools):
+        calls.append((messages, tools))
+        if tools:
+            assert tools == ["memory_search"]
+            query = messages[1]["content"] if len(messages) == 2 else "backup"
+            return {"tool_calls": [{"function": {"name": "memory_search", "arguments": {"query": query}}}]}
+        return {"content": "UNKNOWN"}
+
+    row = run(CASES["retry"], model, fixed=False)
+    assert len(calls) == 3
+    assert len(row["searches"]) == 2
+    assert "timed out" in row["searches"][0]["result"]
+    assert "timed out" not in row["searches"][1]["result"]
+    # Older hosts return the same evidence without a speaker label.
+    assert "Backup fee $15." in row["searches"][1]["result"]
+    assert row["searches"][1]["query"] == "backup"
+    assert calls[-1][0][-1]["role"] == "tool"
+    assert not row["correct"]
+    calls.clear()
+    row = run(CASES["missing"], model, fixed=True)
+    assert row["correct"] and len(calls) == 1 and not calls[0][1]
+    assert len(row["searches"]) == 1
+    assert "expected" not in str(calls[0][0])
+
+    def bad(messages, tools):
+        return {"tool_calls": [{"function": {"name": "memory_save", "arguments": {"content": "do not save"}}}]}
+
+    row = run(CASES["missing"], bad, fixed=False)
+    assert row["answer"] == "[invalid call]" and not row["correct"]
+    assert not row["searches"]

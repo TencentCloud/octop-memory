@@ -6,6 +6,21 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Local reader check with [Octop Harness #385](https://github.com/TencentCloud/octop-harness/pull/385).**
+A user charge and an assistant quote could be added together. A missing item could produce a
+confident subtotal. The optional `evals/recall/tool_answers.py` compares one fixed search with
+a constrained model choosing up to two searches. Only synthetic histories enter the temporary
+agent. No production inference, search scope, capture, storage or policy change in this diagnostic.
+
+With Memory at `678f842` and the same local Qwen3 4B model and runner, moving from the earlier
+thread-aware preview to Harness `adc73ed` improved exact answers on 24 cases from 15 to 16
+with fixed search and from 16 to 20 with model-selected searches. Correct abstentions improved
+from 6 to 10 of 10 in the latter mode. The model used both searches every time. One regression
+was a correct equation instead of the requested number. Keep checking over-abstention, repeated
+queries and missing items. These cases do not measure native provider tool use or ranking.
+All 14 evidence tests passed with the companion checkout, the new tool test also passed on
+unmodified Harness `9afff4f`, and 88 focused checks passed on SQLite and dedicated PostgreSQL.
+
 **Concurrent explicit search (local, unreleased).** ⚠️ Recall/write path change.
 A late term used to discard all raw evidence. See ADR-055, `pipeline/recall/{multi_source,timeout}.py`,
 `recall_with_status` and `application/runtime.py`. Preserve completed probes, mark incomplete tool
@@ -30,17 +45,17 @@ See ADR-050 through ADR-053, `pipeline/recall/{aggregate,multi_source,passage}.p
 renderer in `pipeline/recall/__init__.py` and the [test matrix](TEST_MATRIX.md). Automatic recall
 stays Atom-only. No changes to capture, persistent data, public signatures, model calls or default budgets.
 
-The companion local Harness patch on `9afff4f` passes runtime thread IDs, shows the speaker and
-recording time and flags missing literal matches in supported two-item totals. An absent preview
+The companion Harness PR based on `9afff4f` passes runtime thread IDs, shows the speaker and
+recording time and flags missing terms, assistant-only mentions and repeated previews in supported two-item totals. An absent preview
 does not prove the source is absent. Neither checkout is installed in the running host. In a checkout
 run `PYTHONPATH=src python -m evals.recall.workflow --interactive` and try `/demo`, `/history`, then
 `/open 1`. The optional `--harness` path exercises actual prompt snapshots. Only temporary data is used.
 
-`make all` passed with dedicated PostgreSQL (1,986 passed, 19 skipped). The 18 optional tests passed
+At `678f842`, `make all` passed with dedicated PostgreSQL (1,986 passed, 19 skipped). The 18 optional tests passed
 in separate environments. One descriptor test requires Linux `/proc`. Both backends passed the 88
 focused cases combined and 18 scripted Agent checks each. With local Memory on the import path,
-213 Harness and 82 Octop consumer cases passed. Harness also passed `make all` against its released
-dependency (2,361 passed, 36 skipped).
+213 Harness and 82 Octop consumer cases passed. Harness `adc73ed` passed `make all` against its released
+dependency (2,365 passed, 36 skipped).
 
 Compared with d429d8e, four evidence replays gained 10 positives and lost three at five. LoCoMo
 all-evidence hits decreased by one.
