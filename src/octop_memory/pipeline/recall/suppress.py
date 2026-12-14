@@ -72,7 +72,8 @@ class SuppressionResult:
     dropped: list[tuple[RankedSnippet, RankedSnippet]]
 
 
-_NON_WORD_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
+_WORD_RE = re.compile(r"[\w\u4e00-\u9fff]+")
+_HAN = re.compile(r"[\u4e00-\u9fff]")
 
 
 def _tokenize(text: str) -> set[str]:
@@ -81,13 +82,14 @@ def _tokenize(text: str) -> set[str]:
     Coarse tokeniser for Jaccard. Split on non-word boundaries,
     lowercased, then explode multi-Han runs into single chars so
     Chinese substring overlap is captured."""
+    pieces = _WORD_RE.findall(text.lower())
+    if text.isascii() or not _HAN.search(text):
+        return set(pieces)
     tokens: set[str] = set()
-    for piece in _NON_WORD_RE.split(text.lower()):
-        if not piece:
-            continue
-        # Split CJK runs into individual chars; keep ASCII as whole word.
-        if any("\u4e00" <= c <= "\u9fff" for c in piece):
-            tokens.update(c for c in piece if "\u4e00" <= c <= "\u9fff")
+    for piece in pieces:
+        # Preserve the original treatment of mixed words such as "v2项目".
+        if han := _HAN.findall(piece):
+            tokens.update(han)
         else:
             tokens.add(piece)
     return tokens
@@ -99,11 +101,14 @@ def jaccard(a: str, b: str) -> float:
     Empty inputs always score 0 — empty == empty makes no sense to
     return 1.0 since "no information" can't duplicate "no information".
     """
-    ta, tb = _tokenize(a), _tokenize(b)
+    return _similarity(_tokenize(a), _tokenize(b))
+
+
+def _similarity(ta: set[str], tb: set[str]) -> float:
     if not ta or not tb:
         return 0.0
     inter = len(ta & tb)
-    union = len(ta | tb)
+    union = len(ta) + len(tb) - inter
     return inter / union if union else 0.0
 
 
@@ -111,6 +116,7 @@ def suppress_duplicates(
     ranked: Iterable[RankedSnippet],
     *,
     threshold: float = DEFAULT_JACCARD_THRESHOLD,
+    distinct_owners: frozenset[str] = frozenset(),
 ) -> SuppressionResult:
     """Greedy pass: keep highest-scored, drop later snippets too similar.
 
@@ -120,15 +126,28 @@ def suppress_duplicates(
     n is small (≤ recall limit, typically 5-20) so this is cheap.
     """
     kept: list[RankedSnippet] = []
+    kept_tokens: list[set[str]] = []
     dropped: list[tuple[RankedSnippet, RankedSnippet]] = []
     for snippet in ranked:
         loser_for: RankedSnippet | None = None
-        for prior in kept:
-            if jaccard(snippet.candidate.text, prior.candidate.text) >= threshold:
+        tokens = _tokenize(snippet.candidate.text)
+        size = len(tokens)
+        for prior, prior_tokens in zip(kept, kept_tokens, strict=True):
+            # Even a subset scores at most smaller / larger. Use the same
+            # division as Jaccard to preserve equality at custom thresholds.
+            other = len(prior_tokens)
+            if size != other and (size / other if size < other else other / size) < threshold:
+                continue
+            # Identical values can answer separate parts of a comparison.
+            left, right = snippet.candidate.entity_id, prior.candidate.entity_id
+            if left != right and left in distinct_owners and right in distinct_owners:
+                continue
+            if _similarity(tokens, prior_tokens) >= threshold:
                 loser_for = prior
                 break
         if loser_for is None:
             kept.append(snippet)
+            kept_tokens.append(tokens)
         else:
             dropped.append((snippet, loser_for))
     return SuppressionResult(kept=kept, dropped=dropped)

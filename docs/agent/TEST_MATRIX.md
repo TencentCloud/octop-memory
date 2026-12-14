@@ -20,6 +20,11 @@ English/Chinese versions. Layout/link tests do not validate behavior or heading 
 
 ## Validation by change scope
 
+Run general benchmarks and interactive examples from [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval) with this checkout’s `src`
+on `PYTHONPATH`. The evaluation repository owns the runner tests and report format.
+All other commands here run in the Memory checkout. The local negative-case fixture remains
+available as `python -m evals.recall.negative_cases`.
+
 For panel-controlled Codex extraction, run `plugins/harness/tests/test_codex_install.py` and
 `tests/test_server.py`. Check the companion Octop terminal configuration endpoint and dashboard tests for
 credential isolation, draft versus published choices, version acknowledgements and actual review receipts.
@@ -63,7 +68,12 @@ credential isolation, draft versus published choices, version acknowledgements a
 | Migration | `uv run pytest tests/test_migration_export_import.py tests/test_portable_e2e.py tests/test_portable_sources.py -q` |
 | Public API example | `uv run python examples/basic_usage.py` |
 | Explicit decision correction | `uv run python examples/decision_conflict_walkthrough.py` checks active recall, superseded history, original evidence, and the edit journal in temporary SQLite storage. |
-| Recall evaluation | `uv run python -m evals.recall.run` |
+| Project follow-ups and evidence | `uv run pytest tests/test_backend_parity.py -k TestWorkRecall -q -rs` with dedicated PG. Run `uv run pytest tests/test_recall_parser.py tests/test_bilingual_recall_eval.py`. Check identifiers, project scope, page readback, edit freshness, explicit time constraints and negative cases. |
+| Raw evidence and thread-aware search | With a dedicated PG database run `uv run pytest tests/test_backend_parity.py -k 'TestRawEvidence or TestWorkRecall' -q -rs`. Check both backends, projection, late names and references, nearby participant/action evidence, full path reads, speaker priority and current-thread exclusion. In the external trial (`python -m evals.recall.workflow --interactive`) enter `/demo` and compare the two identical `/search` calls. For the companion Harness checkout run `tests/test_memory_tools.py` with the released service and again with local Memory on the import path. |
+| Totals, sources and conflicting settings | The same `TestRawEvidence` suite covers repeat visits, distinct items within and across sessions, currency, durations, current thread, time zone equivalence, advice, exact references and irrelevant deployment settings in both automatic and tool paths. In the external trial enter `/history`, `/open 1`, `/new`, `/open 1`. Expect two measured times before the estimate, full readback, then an invalid index. Compare answerable multi-session questions and unanswerable controls separately at equal model and retrieval budgets. |
+| Incomplete search | With dedicated PostgreSQL run `uv run pytest tests/test_backend_parity.py -k 'TestIncompleteSearch or TestRawEvidence or TestWorkRecall' -q -rs`. Block a later term and verify citation readback, isolation, cache recovery, scope, coverage, fallback and upgrade hints. Run `uv run pytest tests/test_recall_router_cache_timeout.py tests/test_bridge_server.py` for four concurrent reads, bounded slow workers, no late results, tool warnings and automatic prefetch. Compare four-worker and serial runs at equal budgets, reporting empty responses, timeouts, evidence coverage, warnings and p95 separately. |
+| Thread focus | The same `TestWorkRecall` checks explicit and unknown switches, ties, repeated queries with cached results, independent threads, local-only questions, property combinations, scoped raw lookup, topic labels, budget enforcement and equal values across owners. Run with a dedicated PostgreSQL DSN and check for skips. |
+| External evidence and model evaluation | In the evaluation checkout, run `python -m pure_memory benchmark --out runs/candidate --baseline runs/base --require-identical` for strict parity or omit the flag to inspect intended changes. Compare complete responses on identical inputs. Follow the evaluation README for local answers, read-only tool replay, resumable grading and independent system comparison. |
 | Example / evaluation static checks | `uv run ruff check examples evals` and `uv run ruff format --check examples evals` |
 
 On both supported databases, `test_codex_reconciles_only_durable_evidence` checks repeated pending and confirmed facts, quoted exceptions, questions, mixed clauses, ambiguous and explicit changes, replay, manual records, version history and caller isolation.
@@ -147,8 +157,8 @@ Documentation tests check local links, public text, and layout contracts, not th
 Host installation, optional dependencies, real PG, and recall quality need separate validation.
 See [modifying adapters](../integrations.md#modifying-adapters) for OpenClaw/Hermes plugin checks and real-host E2E scripts.
 Without an installed host/executed script, do not claim E2E acceptance. Vector cases currently use fake/mock clients, not real services.
-The synthetic evaluator's historical `P@5` denominator is the number of returned top-five items, not a fixed five;
+The external synthetic evaluator's historical `P@5` denominator is the number of returned top-five items, not a fixed five;
 MRR uses the complete returned list. The small corpus favors entity queries; dates/IDs vary per run.
 Defaults compare raw_fts and full_pipeline, and exit status reflects only the configured delta gate.
-Evaluation is outside `make all`/CI and does not establish production recall quality.
+These measurements run outside the Memory repository and do not establish production recall quality.
 Comment-only maintenance must not alter metric definitions or seed data.

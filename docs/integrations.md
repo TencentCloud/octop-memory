@@ -52,6 +52,14 @@ Explicit reconciliation uses `reconcile_manual_documents()`; `manual_context` is
 The public background-review entry point is available from 1.0.3; see
 [manual document governance](agent/PROJECT_MAP.md#manual-document-governance) for statuses/version checks.
 
+For a follow-up in the same thread, keep the thread ID for entity resolution. Runtime searches read current data after a save or correction. A matching entity headline has `layer="page"` and `path="page/<entity_id>.md"`. Pass the path through unchanged, including for atom and raw hits. Automatic recall still injects only atoms. In [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) with Octop Harness installed, `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --harness` checks tool readback and the message snapshot in a temporary memory space.
+
+Pass the same trusted runtime `thread_id` to `service.search(query, thread_id=thread_id)` and `service.recall`. Keep it out of model arguments. This supplies the current subject and excludes this conversation's raw turns. It does not provide tenant isolation. Use separate namespaces for that. Check the installed host adapter for forwarding support. The companion Harness change is local and unreleased.
+
+Raw search snippets use up to 480 characters of projected text and try to show matches within the first 200 for compact host tools. An ellipsis indicates a clipped edge. Read the returned path to inspect the full source. Keyword searches remain available when a personal question lacks supporting details in the same sentence.
+
+For raw hits, the multi-source recall path sets `role_hint` to `user`, `assistant` or `tool` from a recognized event type. Other or older records can still report `raw`. Keep `layer="raw"` and the returned path for routing. Display the speaker separately from `snippet`. `occurred_at` dates the record and may use a different UTC offset across backends. It need not be the time of the event described. Never infer the speaker from free text. For totals check that each requested item is evidenced, distinguish estimates from actual values and avoid counting repeated mentions twice.
+
 ## Atom embeddings
 
 Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL). Set the named environment variable to the endpoint's key, or a placeholder for a local endpoint accepting unauthenticated requests. Enabling the feature sends the Atom assertion and search query to that endpoint. Supply the model's actual output dimension. This example uses a multilingual model served on a local OpenAI-compatible endpoint.
@@ -356,6 +364,15 @@ index pending. Capture, automatic atom recall and original path reads continue. 
 returns available hits with a `warning` containing the upgrade command. With zero hits, `empty_reason`
 also carries the hint. After the upgrade commits, the next search can use captured turns, including those
 written while the upgrade was pending.
+
+### Incomplete searches
+
+For explicit `memory_search` and `MemoryService.search()`, forward the optional `warning` with
+or without hits. A source that runs out of time can leave useful results. Display their citations,
+but verify missing items separately before stating a total. With zero hits, `empty_reason` carries
+the same warning. A completed search with no matches keeps `no_matches`. The index upgrade hint
+can appear alongside a timeout. Treat the warning as display text. Automatic Atom-only prefetch
+does not insert this message into a prompt.
 
 ## Modifying adapters
 

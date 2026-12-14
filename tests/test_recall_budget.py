@@ -30,6 +30,10 @@ class TestEstimateTokens:
     def test_chinese_round_up(self) -> None:
         assert estimate_tokens("你好你") == 2  # ceil(3/2)
 
+    def test_interleaved_runs_and_unicode_bounds(self) -> None:
+        # Three Han characters plus four outside the counted range.
+        assert estimate_tokens("一二🔎\u9fff\ua000\u4dffあ") == 3
+
     def test_mixed(self) -> None:
         # Mixed ASCII + CJK example: 6 ASCII (=2 tokens) + 1 space + 2 CJK (=1 token)
         # = "Hermes" 6 chars in "other" bucket + " " 1 char + 2 CJK chars

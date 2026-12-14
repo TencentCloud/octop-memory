@@ -21,6 +21,7 @@ allocator stops accepting once bucket caps are reached.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -38,8 +39,7 @@ CHARS_PER_TOKEN_ASCII = 4
 # used in Japanese kanji / Korean hanja). We deliberately keep this narrow:
 # Hiragana / Katakana / Hangul could also be added, but the dogfood data
 # is overwhelmingly Chinese + English so we don't optimise for them yet.
-_CJK_START = 0x4E00
-_CJK_END = 0x9FFF
+_CJK = re.compile(r"[\u4e00-\u9fff]+")
 
 
 def estimate_tokens(text: str) -> int:
@@ -49,16 +49,8 @@ def estimate_tokens(text: str) -> int:
     ASCII chars / 4 separately, then ``ceil``ing each bucket. Returns
     an integer >= 0; empty input returns 0.
     """
-    if not text:
-        return 0
-    cjk = 0
-    other = 0
-    for ch in text:
-        cp = ord(ch)
-        if _CJK_START <= cp <= _CJK_END:
-            cjk += 1
-        else:
-            other += 1
+    cjk = 0 if text.isascii() else sum(m.end() - m.start() for m in _CJK.finditer(text))
+    other = len(text) - cjk
     # Round up each bucket so we don't under-estimate.
     cjk_tokens = (cjk + CHARS_PER_TOKEN_CJK - 1) // CHARS_PER_TOKEN_CJK
     other_tokens = (other + CHARS_PER_TOKEN_ASCII - 1) // CHARS_PER_TOKEN_ASCII

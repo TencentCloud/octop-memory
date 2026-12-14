@@ -6,6 +6,88 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Evaluation ownership.** [Evaluation PR #2](https://github.com/Bosheng0422/octop-memory-eval/pull/2)
+moves the reusable recall benchmarks, local trial, reader diagnostics, reporting and their tests
+to the evaluation checkout. The bilingual negative-case fixture and the dual-backend behavior
+tests remain local. No production code, setting, storage or dependency change in the move.
+Review the two PRs together and land the evaluation entry points first.
+
+On the same Memory source, all 3,406 ordered response fingerprints and question metrics
+matched in a fresh paired replay across four datasets. One TiMLMemBench result differed against
+a prior-day archive. Both runners reproduced the current result under three hash seeds.
+The cause remains unconfirmed. Evaluation revision `5572522` passed 46 unit
+tests and 23 diagnostic tests with the paired checkouts. Memory 1.0.8 with Harness passed
+18 diagnostic tests and skipped five requiring newer capabilities. The comparison can score
+external ranked evidence. Hosted competitor runs and official grading remain separate work.
+
+**Local reader check with [Octop Harness #385](https://github.com/TencentCloud/octop-harness/pull/385).**
+A user charge and an assistant quote could be added together. A missing item could produce a
+confident subtotal. The external evaluation repository’s `evals/recall/tool_answers.py` compares one fixed search with
+a constrained model choosing up to two searches. Only synthetic histories enter the temporary
+agent. No production inference, search scope, capture, storage or policy change in this diagnostic.
+
+With Memory at `678f842` and the same local Qwen3 4B model and runner, moving from the earlier
+thread-aware preview to Harness `adc73ed` improved exact answers on 24 cases from 15 to 16
+with fixed search and from 16 to 20 with model-selected searches. Correct abstentions improved
+from 6 to 10 of 10 in the latter mode. The model used both searches every time. One regression
+was a correct equation instead of the requested number. Keep checking over-abstention, repeated
+queries and missing items. These cases do not measure native provider tool use or ranking.
+All 14 evidence tests passed with the companion checkout, the new tool test also passed on
+unmodified Harness `9afff4f`, and 88 focused checks passed on SQLite and dedicated PostgreSQL.
+
+**Concurrent explicit search (local, unreleased).** ⚠️ Recall/write path change.
+A late term used to discard all raw evidence. See ADR-055, `pipeline/recall/{multi_source,timeout}.py`,
+`recall_with_status` and `application/runtime.py`. Preserve completed probes, mark incomplete tool
+results, and never cache a partial answer. Automatic injection stays Atom-only. No new settings,
+stored fields, schema or public method parameters. Running driver calls may still hold locks.
+This does not settle the generic timeout review in [PR #104](https://github.com/TencentCloud/octop-memory/pull/104).
+
+Against 249ed07, the strict serial evidence replay matched all 3,406 responses. In a separate
+four-worker SQLite diagnostic, the first 17 questions were selected for earlier discrepancies.
+Each worker ran three repetitions per question. Relevant session hits increased from 20 to 181
+of 192 answerable requests. On another 40 questions selected by hashed ID, hits increased from
+174 to 379 of 444 and all-session hits from 151 to 291. All 306 raw timeouts among those 480
+requests had warnings. Raw timeouts rose from 256, p95 rose from 86 to 99 ms, and unanswerable
+requests with snippets rose from 21 to 24 of 36. Two of 480 sequential checks on that sample
+also timed out. Check abstentions with a real reader and reduce contention. Repeated requests
+are not independent questions. No model scoring, production throughput or competitor ranking.
+
+**Project recall, cross-session evidence and host search (local on develop `4024005`, unreleased).**
+⚠️ Recall/write path change. Repeated mentions could displace other costs. Deployment ports could
+suppress elapsed-time evidence, and hosts could not distinguish user records from assistant proposals.
+See ADR-050 through ADR-053, `pipeline/recall/{aggregate,multi_source,passage}.py`, the multi-source
+renderer in `pipeline/recall/__init__.py` and the [test matrix](TEST_MATRIX.md). Automatic recall
+stays Atom-only. No changes to capture, persistent data, public signatures, model calls or default budgets.
+
+The companion Harness PR based on `9afff4f` passes runtime thread IDs, shows the speaker and
+recording time and flags missing terms, assistant-only mentions and repeated previews in supported two-item totals. An absent preview
+does not prove the source is absent. Neither checkout is installed in the running host. In a checkout of [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval)
+run `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --interactive` and try `/demo`, `/history`, then
+`/open 1`. The optional `--harness` path exercises actual prompt snapshots. Only temporary data is used.
+
+At `678f842`, `make all` passed with dedicated PostgreSQL (1,986 passed, 19 skipped). The 18 optional tests passed
+in separate environments. One descriptor test requires Linux `/proc`. Both backends passed the 88
+focused cases combined and 18 scripted Agent checks each. With local Memory on the import path,
+213 Harness and 82 Octop consumer cases passed. Harness `adc73ed` passed `make all` against its released
+dependency (2,365 passed, 36 skipped).
+
+Compared with d429d8e, four evidence replays gained 10 positives and lost three at five. LoCoMo
+all-evidence hits decreased by one.
+Among 121 answerable multi-session questions,
+117 to 118 had a relevant session and 63 to 75 had all labeled sessions. Local Qwen3 4B exact
+answers increased from 3 to 5. Correct refusals increased from 29 to 30 on the same 30 unanswerable
+questions. The 58 positives outside the development split improved from 30 to 35 complete session sets
+and from one to two exact replies. These counts use a fixed reader, not the official judge. Do not
+extrapolate them to all 500 answers.
+
+With scripted tool selection and a real local reader, 16 synthetic numerical tasks improved from
+7 to 11 strict answers. Three correct equations still failed the prescribed output format. The model
+combined two prices for one service and reported a subtotal when an item was missing. Another 16 tasks
+isolating the host warning improved from 9 to 11, with one lost refusal. Keep investigating coverage,
+unverified totals, preferences and previous-turn contamination. Earlier synthetic project-switch
+replays still showed an old port copied from prior messages for an unknown project. An empty current
+snapshot cannot remove prior replies. Official grading, matched competitor runs and deployed use remain open.
+
 The current code baseline is **1.0.8**, as declared in `pyproject.toml`. The following work is merged and no longer
 awaiting review or release. Inclusion in the baseline does not mean the current environment has revalidated
 PostgreSQL, real hosts, or release artifacts.
@@ -24,7 +106,6 @@ baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
 
-<<<<<<< HEAD
 ### Antigravity installer and semantic readback
 
 The embedding branch includes develop `506b2af`. In a temporary project, Antigravity CLI 1.5.22 used the installed stdio registration and a read-only space token to call `memory_search` and then `memory_get` on the returned Atom path. Real BGE-M3 with persistent Chroma found the Chinese meeting-time paraphrase; the same query had zero lexical hits. Server-side requests and the returned text confirmed both calls. Global discovery and native HTTP readback were checked separately. The CLI rejects plugin discovery references outside the workspace, so project registration uses a private stdio relay. See the [integration guide](../integrations.md) and [test matrix](TEST_MATRIX.md) for setup and validation.
@@ -141,7 +222,7 @@ The frozen 115-atom replay contains 26 answerable and six unanswerable questions
 
 The full library gate passed with real PostgreSQL (1,638 passed, 12 skipped). The three Harness service, middleware and prompt replay suites passed all 96 cases against the local memory source with the dedicated PostgreSQL database. The ten-project same-field control retained 10/10 first hits before and after on SQLite.
 
-Reproduce per-question results with `python -m evals.recall.entity_cases` and the PostgreSQL variant in [TEST_MATRIX](TEST_MATRIX.md#validation-by-change-scope).
+In [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval), reproduce per-question results with `python -m evals.recall.entity_cases` and the PostgreSQL variant in [TEST_MATRIX](TEST_MATRIX.md#validation-by-change-scope).
 
 ### Paraphrases and answer-field evidence
 

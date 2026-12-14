@@ -1,25 +1,10 @@
-"""Latency timeout primitives (D43-A — 100ms soft / 200ms hard).
+"""Per-source deadlines and a shared recall stopwatch.
 
-The recall pipeline is on the user's per-turn critical path. Default
-budgets:
-
-- **atom FTS** ≤ 50ms
-- **page lookup** ≤ 30ms
-- **raw FTS** ≤ 30ms
-- **total recall** ≤ 200ms (hard kill — return whatever's accumulated)
-
-We expose two helpers:
-
-- :func:`with_deadline` — context manager that runs a callable inside
-  a thread and aborts if it doesn't return within ``budget_ms``. The
-  thread is allowed to finish in the background (we can't kill native
-  SQLite calls cleanly), but we don't wait for it.
-- :class:`Stopwatch` — start / split timer to track elapsed budget
-  across the pipeline so each stage knows the remaining slice.
-
-Implementation note: we explicitly avoid ``signal.alarm`` because it
-breaks under threading and on Windows. ``concurrent.futures.Future.result(timeout)``
-is the simplest correct primitive.
+Default budgets are 50 ms for atoms, 30 ms for raw probes and 200 ms for
+the overall recall. These are scheduling budgets. Python cannot interrupt
+an active database call. The one-shot helper also waits during executor
+shutdown. Raw and vector reads use separate bounded pools so a caller can
+stop waiting while a slow operation finishes.
 """
 
 from __future__ import annotations
@@ -27,11 +12,11 @@ from __future__ import annotations
 import concurrent.futures
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 DEFAULT_TOTAL_BUDGET_MS = 200
-"""Hard wall on the entire recall call."""
+"""Time available to start and collect recall sources."""
 
 DEFAULT_ATOM_BUDGET_MS = 50
 DEFAULT_PAGE_BUDGET_MS = 30
@@ -60,11 +45,8 @@ def with_deadline[T](
     """Run ``fn()`` in a worker thread, abort if it exceeds ``budget_ms``.
 
     Returns ``fn()``'s value on success. Raises :class:`TimeoutExceededError`
-    on timeout. The worker thread is left running in the background;
-    callers MUST tolerate the duplicate work (idempotent reads only).
-
-    Single-shot per call: this allocates a fresh executor each time,
-    which is ~50us overhead — fine for the per-turn recall path.
+    on timeout. Exiting the executor waits for a running worker, so a
+    slow driver can delay propagation of the exception.
     """
     if budget_ms <= 0:
         # Caller has already burned the budget — short-circuit.
@@ -75,6 +57,48 @@ def with_deadline[T](
             return future.result(timeout=budget_ms / 1000.0)
         except concurrent.futures.TimeoutError as exc:
             raise TimeoutExceededError(stage=stage, budget_ms=budget_ms) from exc
+
+
+# Raw probes are independent reads. Bound outstanding work even when a driver
+# is still finishing an earlier call. Keep embedding capacity entirely separate.
+_RAW_WORKERS = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="memory-raw")
+_RAW_SLOTS = threading.BoundedSemaphore(8)
+
+
+def collect_raw[T](probes: Iterator[T], *, deadline: float) -> tuple[list[T], bool]:
+    """Collect completed term results until the raw deadline, without waiting for a late read."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not _RAW_SLOTS.acquire(timeout=remaining):
+        return [], False
+    batches: list[T] = []
+    lock = threading.Lock()
+
+    def read() -> bool:
+        while time.monotonic() < deadline:
+            try:
+                batch = next(probes)
+            except StopIteration:
+                return time.monotonic() < deadline
+            with lock:
+                if time.monotonic() >= deadline:
+                    return False
+                batches.append(batch)
+        return False
+
+    try:
+        future = _RAW_WORKERS.submit(read)
+    except BaseException:
+        _RAW_SLOTS.release()
+        raise
+    future.add_done_callback(lambda _: _RAW_SLOTS.release())
+    try:
+        complete = future.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        complete = False
+    # A worker may still be inside the database. Never iterate its mutable
+    # list or re-read the database to reconstruct a partial result.
+    with lock:
+        return batches.copy(), complete
 
 
 # A timed-out embedding HTTP call may continue until its transport timeout.
@@ -128,6 +152,10 @@ class Stopwatch:
     @property
     def expired(self) -> bool:
         return self.remaining_ms <= 0
+
+    @property
+    def incomplete(self) -> bool:
+        return any(label.endswith("_timeout") for label in self.splits)
 
     def split(self, label: str) -> None:
         """Record a stage boundary for diagnostics."""

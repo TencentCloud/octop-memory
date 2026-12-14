@@ -374,3 +374,44 @@ Advisory locks are cooperative; old hosts, direct saver calls and external scrip
 Each participating saver operation also holds a shared transaction-level guard and validates the activity session
 before its SQL. A lost session therefore fences later graph reads/writes; loss after validation is covered until
 the saver transaction commits. Never silently reconnect while active scopes would be unprotected.
+
+## ADR-050: Check references in visible evidence and refresh tool reads (Local, unreleased)
+
+A project can have many similar decisions. Probe explicit identifiers early and verify them in the text being returned. Topic overlap, stale search phrases and vector proximity alone cannot substitute for a requested identifier. A topical reference to the previous conversation has no implicit one-day deadline.
+
+For explicit multi-source searches, combine bounded term rankings before truncation. This keeps frequent introductory words from exhausting the candidate pool and leaves the existing raw policy, duplicate threshold and prompt budgets intact. Use two-character phrases across long Chinese questions so a prefix cannot consume every probe. For contiguous Han terms PostgreSQL checks literal projected raw text inside the namespace, since a whole sentence can map to one lexeme. This trades scan cost for recall without a migration. Use the entity ID for page readback. Keep thread-based disambiguation but bypass Runtime result caching because another writer can correct the shared space without notifying this process. Low-level explicit caches remain available. No index rebuild, new model calls or schema changes are required.
+
+## ADR-051: Resolve the current subject before caching a follow-up (Local, unreleased)
+
+An identical question can refer to a different project after a switch. Resolve mentions before lookup, include resolved IDs in the optional cache key and update thread focus even on a cache hit. Prefer the user's explicit mention over the author of an incidental fact. Reset transient thread focus when an explicit subject is ambiguous or a recognized project name is unknown. The existing namespace-scoped eviction operation supports an empty stack on both backends. No new entity, durable fact or placeholder is written.
+
+For strong pronouns without a unique subject, avoid adding new automatic context. Require evidence for recognized project properties while allowing several answers in one question. This favors fewer misleading injections at the cost of missing some shorthand. Save and recall can carry the owner separately from an assertion. Label matching prompt lines with the normalized name used in the question, which keeps alias resolution private and lets a model attribute equal or similar values correctly. Preserve separate labelled owners through duplicate suppression. Keep explicit lookup available for inspecting evidence. The local answer replay separates what the middleware injected from what the model answered.
+
+## ADR-052: Budget a contiguous passage of a raw turn (Local, unreleased)
+
+A full turn can exceed the context budget. Its first 200 characters can also be unrelated to the question. Select one passage of projected text before budgeting. Keep the source ID, mark omitted edges and validate scoped names and references on the visible evidence. Combining distant sentences could imply a relationship the speaker never stated. For supported personal questions, require a nearby detail in the same sentence. Keep role and length as ranking signals and preserve ordinary keyword inspection. No model, persisted summary or schema migration is needed.
+
+## ADR-053: Favor complementary evidence for measured totals (Local, unreleased)
+
+Repeated discussions can crowd out another part of a comparison. Count each spelling family once per event, then discount repeated terms, particularly within the same session. Use a soft discount because two unrelated costs may be reported together. Do not generate sums, combine quotes or change the caller's limit. A recognized port or version without measurement evidence should not suppress raw fallback for an explicit measured total. Preserve the configured raw policy and Atom-only automatic injection.
+
+Expose known speakers in the existing multi-source `role_hint` field from the event type. A role embedded in a message or arbitrary payload cannot establish its source. Keep the timestamp, raw layer and original path intact. This lets the host distinguish a proposal from a report, while leaving their interpretation to the reader.
+
+## ADR-054: Check complete search responses during performance work (Local, unreleased)
+
+A correct source can survive a hit-rate comparison while the supporting passage, order, timestamp or speaker changes. Hash the public response after stopping the search timer. Compare the ordered hits and all other fields, including responses to unlabelled and unanswerable queries. Keep strict comparison opt-in since retrieval experiments intentionally change results. Existing reports remain usable for hit-rate comparisons.
+
+Restrict reuse to one query. Never cache a past search to improve a repeated-query timing. Bound Jaccard by the ratio of set sizes and prune only when strictly below the caller's threshold. Preserve the Unicode fallback for estimate cues and the same rounding of Han and other characters.
+
+## ADR-055: Keep completed raw probes on timeout (Local, unreleased)
+
+Discarding the entire raw source because of one slow term can turn known evidence into a false miss.
+Publish complete per-term results up to the existing FTS deadline. Do not stream individual rows,
+reissue a slow query, or mix partial lists from different requests. Keep the worker slot reserved
+until a running driver call exits. Use a separate bounded pool so a slow history lookup does not
+take an embedding worker. Rank and filter the snapshot in the caller, including hidden event,
+thread and owner checks. This can cost more than returning an empty answer.
+
+Expose an incomplete lookup only through the existing optional warning and empty-result reason.
+Preserve any index maintenance hint. Keep incomplete answers out of the recall cache. A partial
+lookup cannot establish that a fact is absent or that every operand has been found.

@@ -47,6 +47,14 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 `reconcile_manual_documents()`；`manual_context` 则是实际聊天快照，两者不可互相替代。
 公共后台入口从 1.0.3 可用，详细状态与版本校验见 [手动文档治理](agent/PROJECT_MAP.md#manual-document-governance)。
 
+在同一对话追问时，保留线程 ID 以便解析指代。保存或更正后，Runtime 再次搜索会读取当前数据。命中实体页标题时返回 `layer="page"` 和 `path="page/<entity_id>.md"`。页面、Atom 和原始证据都直接按返回的路径读取。自动召回仍只注入 Atom。已安装 Octop Harness 时，在 [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) 根目录运行 `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --harness`，可在临时记忆空间核对工具回读和消息快照。
+
+将运行配置中的同一 `thread_id` 传给 `service.recall` 和 `service.search(query, thread_id=thread_id)`，无需让模型填写。它用于解析指代并排除本对话原始消息。不同租户仍需使用独立的 namespace。请按安装版本核对宿主是否传递该参数，配套的 Harness 修改目前仅在本地验证。
+
+原始记录的搜索片段最多展示 480 个字符，尽量让关键证据出现在前 200 个字符内，适配短预览。省略处会显示「…」。按返回路径可回读完整来源。询问个人经历时，若同一句话中缺少支持细节，可用关键词扩大搜索范围。
+
+多源召回返回的原话会根据已知事件类型将 `role_hint` 设为 `user`、`assistant` 或 `tool`，其他记录和旧服务仍可能返回 `raw`。继续通过 `layer="raw"` 和返回路径路由，来源标签与 `snippet` 分开展示。`occurred_at` 是记录时间，两个后端的 UTC 偏移可能不同。原文提到的事件可能发生在其他时间。不要从自由文本推断说话人。汇总时逐项核验证据，区分预估与实测，避免同一事件重复计数。
+
 ## Atom 向量检索
 
 安装 `octop-memory[chroma,server]`，使用 PostgreSQL 时加装 `postgres` 可选依赖。把端点密钥写入配置指定的环境变量，本机免鉴权端点可以使用占位值。启用后会把 Atom 正文和查询文本发送到该端点。维度填写模型实际输出的长度。以下示例使用本机提供 OpenAI 兼容接口的中文模型。
@@ -348,6 +356,13 @@ PostgreSQL 每个数据库执行一次，所有命名空间共用。建索引期
 新库自带当前版本的空索引。旧库漏迁仍可正常记录对话、自动召回长期记忆和按路径读取原文。
 显式 `memory_search` 会返回其他来源的可用结果，并在 `warning` 中提示升级命令。没有命中时，`empty_reason` 也会提示升级。
 升级一旦提交，下次搜索就能查到历史配文和漏迁期间新写入的文字。
+
+### 查证未完成
+
+显式调用 `memory_search` 或 `MemoryService.search()` 时，即使有命中，也要向用户或模型展示可选的 `warning`。
+部分来源超时后，已查到的证据仍可通过路径回读。需要计算合计时，先单独查证缺少的项目。
+没有命中且出现警告时，`empty_reason` 携带相同的提示。正常查完且没有匹配时仍返回 `no_matches`。
+超时和索引升级提示可同时出现。请直接展示警告，无需解析文案。自动 Atom-only 预取不会向提示词注入这段警告。
 
 ## 修改适配器
 
