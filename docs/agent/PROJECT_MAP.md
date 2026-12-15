@@ -283,7 +283,19 @@ Hosts can check `MemoryService.supports_extraction_rules` before forwarding `ext
 Defaults split at **100 events** and **20,000 estimated characters**: body length plus 200 characters per event,
 not a strict serialized-prompt character/token limit. A single oversized event gets its own batch and is not truncated/dropped.
 Constructor arguments can override the limits; they are not currently host JSON settings.
-Merge candidates, warnings, cap_warning, and llm_calls across batches; the first failed batch stops the pass with `failure_reason`.
+`pipeline/_length_recovery.py` handles explicit output truncation for Candidate and Episode calls.
+The OpenAI-compatible transport raises `LLMOutputLimitError` before parsing a partial completion or retrying
+a gateway length error. Adapters can raise this `LLMClientError` subclass directly. Legacy explicit length
+signals are recognized, but a parse error alone does not identify truncation.
+Regenerate inputs from ordered RawEvents, splitting on event boundaries first, then within a single text
+of at least 256 characters. Keep the original ID and timestamp, and validate each response against its own inputs.
+Each stage shares 15 split operations per extraction pass, up to depth four per initial batch. Each split
+adds at most two child attempts, each with its usual parse policy. `CandidateExtractor(max_retries=0)` also
+disables candidate splitting. Transport retry counts are separate. Existing token limits remain unchanged.
+Merge successful children in order, retaining warnings and call counts (including failed parents).
+The Episode count cap also applies to the merged result of the original call. An
+unresolved child discards that subtree and stops the pass with `failure_reason`. A valid `__cap_warning__`
+is a model-reported candidate count cap and does not trigger recovery.
 
 Runtime reads at most 10,000 session raw events per call, then excludes extracted IDs.
 Backend meta persists `extracted_ids/v1/<session>`; the in-memory LRU holds at most 16 sessions.
@@ -293,8 +305,9 @@ Candidate/strict-cursor write failures roll back together. Model failures do not
 a later retry reruns this pass's input rather than persisting successful batches individually.
 
 These cursor/transaction guarantees belong to Runtime/Service/Bridge `extract`.
-Low-level `extract_session(..., persist=True)` stores returned candidates without an incremental cursor
-or rejecting partial candidates carrying `failure_reason`; its failure semantics differ.
+Low-level `extract_session` returns no candidates and persists nothing on a failed pass. Backfill
+counts actual extraction attempts and skips promotion of a failed session, leaving it eligible for a retry.
+This helper has no incremental cursor. Backfill throttles session starts, not individual model calls.
 
 Promotion, page regeneration, and Episode extraction follow the candidate/cursor commit, outside that transaction.
 The cursor certifies candidate extraction, not every downstream stage. Pending candidates can resume through promote.

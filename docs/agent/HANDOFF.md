@@ -24,7 +24,18 @@ baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
 
-<<<<<<< HEAD
+### Bounded extraction recovery on output length
+
+⚠️ Recall/write path change. A truncated Candidate or Episode completion can leave an entire
+pass empty. Reproduce with a client returning `finish_reason=length` on a multi-event request.
+Recover by splitting only the failed batch, without raising the configured token limit. Keep
+event IDs, never accept a partial completion, stop on exhausted bounds, and keep candidate
+and cursor writes atomic. CLI and backfill discard partial candidates on failed passes.
+SQLite and PostgreSQL checks passed with `make all`. Offline
+fault injection covered both extraction stages, the HTTP adapter and a host-style client.
+Verify completion and cost with a real provider before release. Scope excludes recall
+policy, new storage formats, and per-batch commits.
+
 ### Antigravity installer and semantic readback
 
 The embedding branch includes develop `506b2af`. In a temporary project, Antigravity CLI 1.5.22 used the installed stdio registration and a read-only space token to call `memory_search` and then `memory_get` on the returned Atom path. Real BGE-M3 with persistent Chroma found the Chinese meeting-time paraphrase; the same query had zero lexical hits. Server-side requests and the returned text confirmed both calls. Global discovery and native HTTP readback were checked separately. The CLI rejects plugin discovery references outside the workspace, so project registration uses a private stdio relay. See the [integration guide](../integrations.md) and [test matrix](TEST_MATRIX.md) for setup and validation.

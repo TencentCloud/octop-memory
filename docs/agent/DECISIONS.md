@@ -374,3 +374,12 @@ Advisory locks are cooperative; old hosts, direct saver calls and external scrip
 Each participating saver operation also holds a shared transaction-level guard and validates the activity session
 before its SQL. A lost session therefore fences later graph reads/writes; loss after validation is covered until
 the saver transaction commits. Never silently reconnect while active scopes would be unprotected.
+
+## ADR-056: Bound output-length recovery by splitting the failed input (local implementation)
+
+Keep the configured output cap, transport policy, and candidate commit boundary. Split only after an explicit
+length signal. Re-render each request with the same rules and only its own source events. Preserve the
+original event ID for text fragments. Retrying an identical request can waste calls, while automatically
+raising a cap can exceed a host's budget. A hard depth and split count limit the extra work per pass.
+When a child fails, expose no partial result from that split. Host retries can still repeat earlier full batches.
+An Episode failure cannot roll back an already committed candidate cursor.

@@ -32,7 +32,7 @@ import time
 from typing import Any, Literal
 from urllib import error, request
 
-from octop_memory.ports.llm._protocol import LLMClientError, LLMTier
+from octop_memory.ports.llm._protocol import LLMClientError, LLMOutputLimitError, LLMTier
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +175,8 @@ class OpenAICompatClient:
                     body_excerpt = e.read().decode("utf-8", errors="replace")[:500]
                 except (OSError, TimeoutError, UnicodeError, ValueError):
                     logger.warning("failed to read LLM error response body", exc_info=True)
+                if LLMOutputLimitError.matches_gateway_response(e.code, body_excerpt):
+                    raise LLMOutputLimitError("OpenAICompatClient: finish_reason=length") from e
                 last_error = LLMClientError(
                     f"OpenAICompatClient: HTTP {e.code} from {url}: {e.reason}. Response body excerpt: {body_excerpt!r}"
                 )
@@ -205,7 +207,10 @@ def _parse_chat_completion(payload_bytes: bytes) -> str:
 
     # OpenAI shape: {"choices": [{"message": {"role": "...", "content": "..."}}], ...}
     try:
-        content = payload["choices"][0]["message"]["content"]
+        choice = payload["choices"][0]
+        if isinstance(choice, dict) and choice.get("finish_reason") == "length":
+            raise LLMOutputLimitError("OpenAICompatClient: finish_reason=length")
+        content = choice["message"]["content"]
     except (KeyError, IndexError, TypeError) as e:
         raise LLMClientError(f"OpenAICompatClient: unexpected response shape: {payload!r}") from e
 

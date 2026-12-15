@@ -31,6 +31,7 @@ from octop_memory.ports.llm._protocol import (
     DEFAULT_EXTRACT_MAX_TOKENS,
     LLMClient,
     LLMClientError,
+    LLMOutputLimitError,
     LLMTier,
     NoopLLMClient,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "DEFAULT_LLM_API_KEY_ENV",
     "LLMClient",
     "LLMClientError",
+    "LLMOutputLimitError",
     "LLMTier",
     "MockLLMClient",
     "NoopLLMClient",
