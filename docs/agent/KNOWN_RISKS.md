@@ -6,8 +6,10 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 ## Writes, extraction, and review
 
 - The 20,000-character extraction budget estimates content plus overhead; it is not a strict prompt/token limit.
-  An oversized event still forms its own batch and can exceed model limits. Runtime reads at most 10,000 session
-  raw events per call, not necessarily all history. Any model-batch failure prevents all candidate/cursor commits
+  The initial request for an oversized event or Episode can exceed model input limits. Recovery handles explicit
+  output truncation only. A fixed prompt, reasoning overhead, or an indivisible short input can exhaust the budget
+  even after splitting. Fragment boundaries can separate context. Runtime reads at most 10,000 session
+  raw events per call, not necessarily all history. Any unrecovered candidate batch prevents all candidate/cursor commits
   for that pass, so retries can repeat model cost. Promotion, pages, and Episodes run after that commit;
   the cursor is not an all-stages-success marker. See extraction checks in TEST_MATRIX.
 - Low-level `extract_session(..., persist=True)` persists returned partial candidates without checking the overall

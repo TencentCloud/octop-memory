@@ -24,7 +24,7 @@ import pytest
 
 from octop_memory import Memory
 from octop_memory.application.runtime import MemoryRuntime
-from octop_memory.ports.llm import MockLLMClient
+from octop_memory.ports.llm import LLMOutputLimitError, MockLLMClient
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 
 PG_DSN = os.environ.get("TEST_POSTGRES_DSN", "postgresql://localhost/octop_memory_test")
@@ -269,3 +269,35 @@ def test_failure_then_reopen_retries(memory_sqlite: Memory) -> None:
     assert second["failure_reason"] is None
     assert second["events_extracted"] == 3
     assert len(reopened.list_candidates(session_id="s1")) == 1
+
+
+def test_truncated_subtree_recovers_once_across_runtime_restarts(memory: Memory) -> None:
+    ids = _seed(memory, 2)
+
+    class Client(MockLLMClient):
+        fail_second = True
+        children = 0
+
+        def call_llm(self, prompt: str, **options: object) -> str:
+            rows, _ = json.JSONDecoder().raw_decode(prompt.rsplit("INPUT (raw events to extract from):", 1)[1].strip())
+            if "session_id" not in rows[0]:
+                return '{"episodes":[]}'
+            if len(rows) > 1:
+                raise LLMOutputLimitError()
+            self.children += 1
+            if self.fail_second and self.children == 2:
+                raise LLMOutputLimitError()
+            eid = rows[0]["event_id"]
+            return _one_candidate(eid, [eid])
+
+    client = Client()
+    first = _runtime(memory, client).extract({"session_id": "s1"})
+    assert first["failure_reason"] and first["llm_calls"] == 3
+    assert not memory.list_candidates(session_id="s1")
+    assert not memory.get_meta(_CURSOR_PREFIX + "s1")
+    client.fail_second = False
+    result = _runtime(memory, client).extract({"session_id": "s1"})
+    assert result["failure_reason"] is None and result["llm_calls"] == 4
+    assert {c.quote_event_id for c in memory.list_candidates(session_id="s1")} == set(ids)
+    assert _runtime(memory, client).extract({"session_id": "s1"})["llm_calls"] == 0
+    assert len(memory.list_candidates(session_id="s1")) == 2

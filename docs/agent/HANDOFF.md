@@ -24,6 +24,17 @@ baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
 
+### Bounded extraction recovery on output length
+
+⚠️ Recall/write path change. A truncated Candidate or Episode completion can leave an entire
+pass empty. Reproduce with a client returning `finish_reason=length` on a multi-event request.
+Recover by splitting only the failed batch, without raising the configured token limit. Keep
+event IDs, never accept a partial completion, stop on exhausted bounds, and keep candidate
+and cursor writes atomic. SQLite and PostgreSQL checks passed with `make all`. Offline
+fault injection covered both extraction stages, the HTTP adapter and a host-style client.
+Verify completion and cost with a real provider before release. Scope excludes recall
+policy, new storage formats, and per-batch commits.
+
 <<<<<<< HEAD
 ### Antigravity installer and semantic readback
 

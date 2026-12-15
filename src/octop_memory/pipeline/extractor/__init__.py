@@ -26,6 +26,7 @@ import logging
 from dataclasses import dataclass, field
 
 from octop_memory.domain.retention import is_runtime_error
+from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
 from octop_memory.pipeline.extractor.parser import (
     ExtractorParseError,
     ParseResult,
@@ -41,6 +42,7 @@ from octop_memory.ports.llm import (
     LLMClient,
     LLMClientError,
 )
+from octop_memory.ports.llm._protocol import is_output_limit
 from octop_memory.types import Candidate, RawEvent
 
 logger = logging.getLogger(__name__)
@@ -231,8 +233,8 @@ class CandidateExtractor:
             max_events=self._max_events_per_batch,
             max_chars=self._max_chars_per_batch,
         )
-        results: list[ExtractionResult] = []
-        for batch in batches:
+
+        def attempt(batch: list[RawEvent]) -> ExtractionResult | Truncated[ExtractionResult]:
             events_json = _serialize_events_for_prompt(batch)
             prompt = render_prompt(
                 events_json,
@@ -241,11 +243,16 @@ class CandidateExtractor:
                 skip_rules=self._skip_rules,
             )
             raw_event_ids = {e.id for e in batch}
-            result = self._call_with_retry(
+            return self._call_with_retry(
                 prompt=prompt,
                 session_id=session_id,
                 raw_event_ids=raw_event_ids,
             )
+
+        recovery = LengthRecovery() if self._max_retries > 0 else LengthRecovery(splits_left=0)
+        results: list[ExtractionResult] = []
+        for batch in batches:
+            result = recovery.run(batch, attempt, _merge_results)
             results.append(result)
             if result.failure_reason is not None:
                 # Fail fast: a failed batch leaves its events unmarked so the
@@ -260,7 +267,7 @@ class CandidateExtractor:
         prompt: str,
         session_id: str | None,
         raw_event_ids: set[str],
-    ) -> ExtractionResult:
+    ) -> ExtractionResult | Truncated[ExtractionResult]:
         attempts = 0
         last_output: str | None = None
         last_parse_error: str | None = None
@@ -283,6 +290,15 @@ class CandidateExtractor:
             except (LLMClientError, OSError, TimeoutError) as e:
                 # Contract failures and leaked socket/timeout errors degrade.
                 # Other exceptions are bugs and propagate.
+                if is_output_limit(e):
+                    return Truncated(
+                        ExtractionResult(
+                            candidates=[],
+                            warnings=warnings,
+                            failure_reason="LLM call failed: finish_reason=length",
+                            llm_calls=attempts,
+                        )
+                    )
                 logger.warning("candidate extraction LLM call failed", exc_info=True)
                 return ExtractionResult(
                     candidates=[],

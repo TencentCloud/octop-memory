@@ -29,12 +29,13 @@ from typing import Any
 
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.retention import is_runtime_error
+from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
 from octop_memory.pipeline.episode.prompts import (
     EPISODE_EXTRACTOR_VERSION,
     render_episode_prompt,
 )
 from octop_memory.ports.llm import DEFAULT_EXTRACT_MAX_TOKENS, LLMClient
-from octop_memory.ports.llm._protocol import LLMClientError
+from octop_memory.ports.llm._protocol import LLMClientError, is_output_limit
 from octop_memory.types import Episode, EpisodeEmotion, RawEvent
 
 logger = logging.getLogger("octop_memory.pipeline.episode")
@@ -135,15 +136,28 @@ class EpisodeExtractor:
             if len(sids) == 1:
                 session_id = sids.pop()
 
-        events_json = _serialize_events_for_prompt(events)
-        # If filtering left no usable events, bail early.
-        try:
-            parsed_input = json.loads(events_json)
-        except json.JSONDecodeError:
-            parsed_input = []
-        if not parsed_input:
+        events = [event for event in events if event.event_type in ("user_message", "assistant_message")]
+        if not events:
             return EpisodeExtractionResult(episodes=[])
 
+        def merge(parts: list[EpisodeExtractionResult]) -> EpisodeExtractionResult:
+            return EpisodeExtractionResult(
+                episodes=[episode for part in parts for episode in part.episodes],
+                warnings=[warning for part in parts for warning in part.warnings],
+                llm_calls=sum(part.llm_calls for part in parts),
+            )
+
+        result = LengthRecovery().run(events, lambda batch: self._attempt(batch, session_id), merge)
+        # A retry must not multiply the public limit for one extract() call.
+        if len(result.episodes) > self._max_episodes:
+            result.warnings.append(f"episode list truncated: {len(result.episodes)} > cap {self._max_episodes}")
+            result.episodes = result.episodes[: self._max_episodes]
+        return result
+
+    def _attempt(
+        self, events: list[RawEvent], session_id: str | None
+    ) -> EpisodeExtractionResult | Truncated[EpisodeExtractionResult]:
+        events_json = _serialize_events_for_prompt(events)
         prompt = render_episode_prompt(
             events_json,
             max_episodes=self._max_episodes,
@@ -161,6 +175,14 @@ class EpisodeExtractor:
                 response_format="json",
             )
         except LLMClientError as e:
+            if is_output_limit(e):
+                return Truncated(
+                    EpisodeExtractionResult(
+                        episodes=[],
+                        failure_reason="LLM call failed: finish_reason=length",
+                        llm_calls=1,
+                    )
+                )
             return EpisodeExtractionResult(
                 episodes=[],
                 failure_reason=f"LLM call failed: {e}",
