@@ -12,9 +12,9 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   raw events per call, not necessarily all history. Any unrecovered candidate batch prevents all candidate/cursor commits
   for that pass, so retries can repeat model cost. Promotion, pages, and Episodes run after that commit;
   the cursor is not an all-stages-success marker. See extraction checks in TEST_MATRIX.
-- Low-level `extract_session(..., persist=True)` persists returned partial candidates without checking the overall
-  `failure_reason` and does not maintain the Runtime cursor. Hosts needing incremental rollback semantics use
-  Service/Bridge extract; direct extractor callers inspect the result before persisting it.
+- Low-level `extract_session` discards partial candidates after failure but has no incremental cursor.
+  Direct `CandidateExtractor.extract` callers must check `failure_reason` before saving any results.
+  Backfill skips sessions with existing candidates by default, including partial rows saved by older versions.
 - EntityPage revision protection depends on every writer maintaining mutation_version. Upgrade all writing processes;
   old processes or direct SQL bypassing revisions/dirty invalidation do not have the same guarantee.
   Legacy page APIs without a version condition retain their old backend call form. Custom backends used for automatic

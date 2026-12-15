@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from octop_memory.domain.retention import is_runtime_error
 from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
@@ -366,8 +366,8 @@ def extract_session(
 
     1. Pull raw events for that session from ``memory.list_raw``
     2. Run ``extractor.extract`` on them
-    3. If ``persist`` is True, save the resulting candidates via
-       ``memory.add_candidates``
+    3. Return no candidates if any batch failed. Otherwise save the
+       candidates via ``memory.add_candidates`` when ``persist`` is True.
 
     The function intentionally takes ``memory: object`` (not the concrete
     ``Memory`` class) to avoid a circular import; we duck-type the two
@@ -384,6 +384,9 @@ def extract_session(
 
     result = extractor.extract(raw_events, session_id=session_id)
 
+    if result.failure_reason is not None:
+        # A partial write would cause backfill to skip this session on retry.
+        return replace(result, candidates=[])
     if persist and result.candidates:
         memory.add_candidates(result.candidates)  # type: ignore[attr-defined]
 

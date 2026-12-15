@@ -305,8 +305,9 @@ Candidate/strict-cursor write failures roll back together. Model failures do not
 a later retry reruns this pass's input rather than persisting successful batches individually.
 
 These cursor/transaction guarantees belong to Runtime/Service/Bridge `extract`.
-Low-level `extract_session(..., persist=True)` stores returned candidates without an incremental cursor
-or rejecting partial candidates carrying `failure_reason`; its failure semantics differ.
+Low-level `extract_session` returns no candidates and persists nothing on a failed pass. Backfill
+counts actual extraction attempts and skips promotion of a failed session, leaving it eligible for a retry.
+This helper has no incremental cursor. Backfill throttles session starts, not individual model calls.
 
 Promotion, page regeneration, and Episode extraction follow the candidate/cursor commit, outside that transaction.
 The cursor certifies candidate extraction, not every downstream stage. Pending candidates can resume through promote.
