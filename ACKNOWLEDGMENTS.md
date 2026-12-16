@@ -16,10 +16,14 @@ Alphabetical list of community and cross-team PR contributors (in addition to co
 | [@fengyue-xve](https://github.com/fengyue-xve) | PostgreSQL idle connection release ([#7](https://github.com/TencentCloud/octop-memory/pull/7)), Hermes `llm`/`extraction` config forwarding & subdirectory install docs ([#15](https://github.com/TencentCloud/octop-memory/pull/15), [#16](https://github.com/TencentCloud/octop-memory/pull/16)), Windows rooted host-file glob fix ([#26](https://github.com/TencentCloud/octop-memory/pull/26)) |
 | [@haiyu614](https://github.com/haiyu614) | Default `max_tokens` budget for extraction completions ([#6](https://github.com/TencentCloud/octop-memory/pull/6)) |
 | [@HankGuo](https://github.com/HankGuo) | Honor `session_id` filter in standalone MCP `memory_candidates` ([#75](https://github.com/TencentCloud/octop-memory/pull/75)) |
+| [@Iamgs05](https://github.com/Iamgs05) | Accept the command-level `--json` flag for `atom list` and `recall` ([#94](https://github.com/TencentCloud/octop-memory/pull/94)) |
+| [@Juanjuanoio](https://github.com/Juanjuanoio) | Keep authenticated MCP requests running after usage-counter write errors ([#106](https://github.com/TencentCloud/octop-memory/pull/106)) |
 | [@mig-builds](https://github.com/mig-builds) | SQLite walkthrough of decision replacement and evidence history ([#98](https://github.com/TencentCloud/octop-memory/pull/98)) |
+| [@sofar-3rd](https://github.com/sofar-3rd) | Standalone HTTP MCP quickstart ([#97](https://github.com/TencentCloud/octop-memory/pull/97)) |
 | [@sravan793](https://github.com/sravan793) | Installation hint for missing dependencies in the standalone MCP service ([#91](https://github.com/TencentCloud/octop-memory/pull/91)) |
 | [@TrueFurina](https://github.com/TrueFurina) | Batched session extraction & durable cursor persistence ([#29](https://github.com/TencentCloud/octop-memory/pull/29)), manual-document audit `uncertain` cursor handling ([#33](https://github.com/TencentCloud/octop-memory/pull/33)) |
 | [@vicfei](https://github.com/vicfei) | PostgreSQL checkpointer checkout liveness probe ([#3](https://github.com/TencentCloud/octop-memory/pull/3)), SQLite orphaned connection cleanup on thread-ident reuse ([#5](https://github.com/TencentCloud/octop-memory/pull/5)) |
+| [@Yusyer174](https://github.com/Yusyer174) | Bilingual recall evaluation cases for negative queries and questions ([#95](https://github.com/TencentCloud/octop-memory/pull/95)) |
 
 ## Issue Reporters & Community Feedback
 
@@ -32,6 +36,7 @@ Alphabetical list of contributors who filed actionable bug reports, root-cause a
 | [@fancyboi999](https://github.com/fancyboi999) | Dangling tree leaves after `deprecate_atom()` / `run_gc()` ([#70](https://github.com/TencentCloud/octop-memory/issues/70)), preserving Episode-referenced raw events during GC ([#71](https://github.com/TencentCloud/octop-memory/issues/71)) |
 | [@HankGuo](https://github.com/HankGuo) | `memory_candidates` ignoring `session_id` filter ([#74](https://github.com/TencentCloud/octop-memory/issues/74)) |
 | [@henryZhouLikeStudy](https://github.com/henryZhouLikeStudy) | Candidate semantic deduplication and stable fingerprinting analysis ([#27](https://github.com/TencentCloud/octop-memory/issues/27)) |
+| [@Juanjuanoio](https://github.com/Juanjuanoio) | Usage-counter write failures rejecting authenticated MCP requests ([#105](https://github.com/TencentCloud/octop-memory/issues/105)) |
 | [@leidake](https://github.com/leidake) | Unbounded extraction session batching & in-memory cursor restart bug ([#25](https://github.com/TencentCloud/octop-memory/issues/25)) |
 | [@ningblue](https://github.com/ningblue) | Interrogative recall bad case report ([#53](https://github.com/TencentCloud/octop-memory/issues/53)) |
 
