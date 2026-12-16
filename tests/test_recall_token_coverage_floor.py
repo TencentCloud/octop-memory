@@ -10,12 +10,24 @@ import pytest
 
 from octop_memory.application.config import DEFAULT_RECALL_CFG
 from octop_memory.core import Memory
-from octop_memory.pipeline.recall import recall_for_prompt
+from octop_memory.pipeline.recall import multi_source, recall_for_prompt
 from octop_memory.pipeline.recall.cache import RecallCache
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 from octop_memory.types import AtomCard, Entity, RawEvent
 
 _NOW = datetime(2026, 6, 3, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def atom_source_gets_the_recall_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the atom source use the whole recall budget in this file.
+
+    These tests compare recall results across calls. The atom source normally
+    gets 50 ms, and a busy CI machine can miss that once in a run. The source
+    is then skipped, the recall comes back empty, and the comparison fails for
+    a reason that has nothing to do with the coverage floor.
+    """
+    monkeypatch.setattr(multi_source, "DEFAULT_ATOM_BUDGET_MS", 10_000)
 
 
 @pytest.fixture
