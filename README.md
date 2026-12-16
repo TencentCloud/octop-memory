@@ -63,7 +63,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 
 ## 🚀 Quick start
 
-Current release: **1.0.8**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current release: **1.0.9**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ### Option A: Embed in Python (zero dependencies)
 
@@ -166,6 +166,14 @@ See the [standalone server guide](SERVER.md) for space management, token rotatio
 - **Optional semantic Atom recall.** Install the `chroma` extra and configure an OpenAI-compatible embedding endpoint to add semantic Atom recall to SQLite or PostgreSQL. Python, the CLI and the built-in MCP server support this opt-in projection. Query hits are checked against the live relational Atom. See [embedding setup and backfill](docs/integrations.md#atom-embeddings). Python callers can also inject a custom index and provider. The Qdrant adapter has mock-level coverage.
 
 </details>
+
+### Extraction output budget
+
+On compatible adapters, candidate, episode, promotion, page and digest requests prefer reasoning off.
+Hosts can override `extraction.reasoning` globally or per stage, for example `{"candidate":"off","episode":"provider_default"}`.
+
+Leave `extraction.max_tokens` unset to adapt candidate and episode requests to input size and recent usage.
+Set a positive integer to cap each request. See [host configuration and recovery](docs/integrations.md#extraction-budgets).
 
 ## CLI
 

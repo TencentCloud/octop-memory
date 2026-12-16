@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal, Protocol, runtime_checkable
 
 LLMTier = Literal["light", "heavy"]
@@ -22,10 +23,10 @@ real fallback chain.
 
 
 DEFAULT_EXTRACT_MAX_TOKENS = 2048
-"""Default soft cap for memory-extraction completions.
+"""Cold-start seed for short automatic extraction requests.
 
-Extraction prompts ask for bounded JSON (candidates / episodes), so a few
-thousand tokens is plenty. Without a cap, a reasoning-heavy model may chain
+Automatic budgets can grow once on explicit truncation before splitting.
+Without a cap, a reasoning-heavy model may chain
 on the full remaining context window and run far past the client read
 timeout — bounding the budget bounds the worst-case wall time (TencentCloud/Octop#1360).
 """
@@ -90,6 +91,34 @@ class LLMClientError(RuntimeError):
     Callers (extractor / promotion worker) must catch this and degrade
     gracefully — never let it bubble up into the user's main reply path.
     """
+
+
+class LLMOutputLimitError(LLMClientError):
+    """The provider explicitly stopped generation at its output limit."""
+
+    @staticmethod
+    def matches_gateway_response(status: int, message: str) -> bool:
+        """A generic server failure or a maximum context error is insufficient."""
+        return status in (400, 422, 500, 502) and bool(_LENGTH_SIGNAL.search(message))
+
+
+_LENGTH_SIGNAL = re.compile(
+    r"""\bfinish_reason["']?\s*[:=]\s*["']?length\b|\bLengthFinishReasonError\b"""
+    r"|\breached the (?:output|generation) token limit\b",
+    re.IGNORECASE,
+)
+
+
+def is_output_limit(error: BaseException) -> bool:
+    """Recognize typed errors and explicit signals from existing host wrappers."""
+    if isinstance(error, LLMOutputLimitError):
+        return True
+    if not isinstance(error, LLMClientError):
+        return False
+    text = str(error)
+    if re.search(r"\bHTTP(?: Error)? (?:401|403|408|409|429|503|504)\b", text):
+        return False
+    return bool(_LENGTH_SIGNAL.search(text))
 
 
 class NoopLLMClient:

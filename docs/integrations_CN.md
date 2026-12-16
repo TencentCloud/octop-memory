@@ -49,6 +49,18 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 
 模型报告的冲突在审核前不会停用事实。采纳会原子替换已核对的旧事实，忽略建议则保留旧事实；此修复不会自动恢复旧版本已停用的事实。
 
+### 提炼预算
+
+适配器支持时，候选、情节、晋升、页面与摘要默认请求关闭推理。宿主可用 `extraction.reasoning` 统一设置，或按阶段覆盖，例如 `{"candidate":"off","episode":"provider_default"}`。
+
+适配器声明 `supports_memory_reasoning = True` 后，`call_llm` 会收到 `memory_policy`，应在路由选定后根据 `stage`、`requested` 生成请求参数。旧适配器不会收到新参数。`inherit` 和 `auto` 使用阶段默认值。人工复核、整合、Dreaming 的建议档位为 `low`，配置本身不会触发这些任务。`provider_default` 省略推理参数。显式指定 `off`、`low`、`medium` 或 `high` 时要求适配器与目标模型支持。HY4 的 `high` 表示开启，`off` 表示关闭。未知路由继承阶段偏好时保留服务商默认行为。
+
+明确截断且正数输出用量全部用于推理时，内置预算处理会终止本阶段，不再扩容或拆分。宿主调整模型或推理配置后可重试未提交的候选批次。缺少推理用量时保留原有截断恢复逻辑。自行接管预算重试的宿主需要在扩容前检查用量。
+
+Python Runtime 的 `extraction.max_tokens` 支持 `null`、`"auto"` 或正整数。宿主可查询 `MemoryService.supports_adaptive_extraction`。Octop 设置里填 `0` 可恢复自动预算。模型路由、推理开关和请求超时由宿主控制，适配器传入实际模型的输出上限和估算的剩余上下文。
+
+推理可能占用输出额度。明确截断时，若重试次数和输出空间允许，自动模式会先提高一次预算，再按需拆分。手填上限不会自动提高。候选提炼失败时游标保持不变，情节提炼在候选提交后执行。最近一次提炼可查看 `last_extract_run` 中的 `budget_retries`、`batch_splits`、`episode_failed` 和 `failure_reason`。重试和拆分会增加总成本与耗时，仍可能失败。
+
 ## Atom 向量检索
 
 安装 `octop-memory[chroma,server]`，使用 PostgreSQL 时加装 `postgres` 可选依赖。把端点密钥写入配置指定的环境变量，本机免鉴权端点可以使用占位值。启用后会把 Atom 正文和查询文本发送到该端点。维度填写模型实际输出的长度。以下示例使用本机提供 OpenAI 兼容接口的中文模型。

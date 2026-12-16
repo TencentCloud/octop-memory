@@ -24,6 +24,7 @@ from octop_memory.domain.retention import (
     normalize_manual_fact,
 )
 from octop_memory.ports.llm import LLMClient
+from octop_memory.ports.llm.reasoning import stage_options
 from octop_memory.types import Candidate, JournalEntry, RawEvent
 
 if TYPE_CHECKING:
@@ -165,6 +166,7 @@ def reconcile_manual_documents(
                     ensure_ascii=False,
                 ),
                 system=_MANUAL_COMPARE_SYSTEM,
+                **stage_options(llm, "manual_review"),
                 tier="light",
                 response_format="json",
                 temperature=0.0,

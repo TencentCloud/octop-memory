@@ -6,7 +6,7 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-The current code baseline is **1.0.8**, as declared in `pyproject.toml`. The following work is merged and no longer
+The current code baseline is **1.0.9**, as declared in `pyproject.toml`. The following work is merged and no longer
 awaiting review or release. Inclusion in the baseline does not mean the current environment has revalidated
 PostgreSQL, real hosts, or release artifacts.
 
@@ -24,7 +24,27 @@ baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
 
-<<<<<<< HEAD
+### Adaptive extraction on output truncation
+
+Stage preferences and optional host overrides live in `ports/llm/reasoning.py`. A confirmed
+reasoning-only length stop terminates the built-in retry path and leaves pending candidates retryable.
+Test host routing separately when the host owns budget retries.
+
+⚠️ Recall/write path change. Local implementation on top of `c743974`, pending review.
+A reasoning-heavy route can exhaust a short fixed budget even after splitting to one event.
+`ports/llm/budget.py` selects per-route, stage and size budgets. Candidate and Episode share
+the recovery policy. Honor explicit ceilings. On an explicit length stop, allow one bounded
+increase before splitting only the affected batch. Keep candidate and cursor writes atomic.
+A host that opts in must plan on the actual route, preserve its timeout and charge the retry.
+See [PROJECT_MAP](PROJECT_MAP.md#extraction-and-durable-progress) and [TEST_MATRIX](TEST_MATRIX.md).
+
+With a dedicated PostgreSQL 16 test database and SQLite, `make all` reported 1,893 passes,
+19 skipped and two expected failures. The focused cursor suite passed all 12 cases. The local
+Harness contract tests used offline SDK responses. An isolated PersonaMem S08 replay using the
+nine original events and simulated length stops exercised growth, splitting and bounded failure.
+Offline PersonaMem S01 replay sent the HY4 disable flag and stopped after a single simulated
+reasoning-only length response. Real-provider completion rates, cost and latency remain unverified. No release or deployment to Octop.
+
 ### Antigravity installer and semantic readback
 
 The embedding branch includes develop `506b2af`. In a temporary project, Antigravity CLI 1.5.22 used the installed stdio registration and a read-only space token to call `memory_search` and then `memory_get` on the returned Atom path. Real BGE-M3 with persistent Chroma found the Chinese meeting-time paraphrase; the same query had zero lexical hits. Server-side requests and the returned text confirmed both calls. Global discovery and native HTTP readback were checked separately. The CLI rejects plugin discovery references outside the workspace, so project registration uses a private stdio relay. See the [integration guide](../integrations.md) and [test matrix](TEST_MATRIX.md) for setup and validation.

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 
 from octop_memory.ports.llm import LLMClient
 from octop_memory.ports.llm._protocol import LLMClientError
+from octop_memory.ports.llm.reasoning import stage_options
 from octop_memory.types import DigestPeriod, DigestRecord, Episode
 
 if TYPE_CHECKING:
@@ -335,7 +336,7 @@ def _llm_markdown(
             episodes_json=_episodes_for_prompt(episodes),
         )
     try:
-        out = llm.call_llm(prompt, tier="heavy", temperature=0.3)
+        out = llm.call_llm(prompt, tier="heavy", temperature=0.3, **stage_options(llm, "digest"))
     except LLMClientError as e:
         logger.warning("digest LLM call failed: %s", e)
         return None

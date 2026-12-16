@@ -63,7 +63,7 @@
 
 ## 🚀 快速开始
 
-当前版本：**1.0.8**。更新内容见[中文更新日志](CHANGELOG_CN.md)。
+当前版本：**1.0.9**。更新内容见[中文更新日志](CHANGELOG_CN.md)。
 
 ### 方式一：嵌入 Python 应用（核心零依赖）
 
@@ -165,6 +165,12 @@ curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plug
 - **可选 Atom 语义召回。** SQLite 和 PostgreSQL 都可启用 Atom 语义召回。安装 `chroma` 可选依赖并配置兼容 OpenAI 的 embedding 端点后，Python、CLI 和内置 MCP 服务会使用持久化的 Chroma 索引，命中结果回主库核实。默认关闭。见[配置与历史数据补建](docs/integrations_CN.md#atom-向量检索)。Python 也可手动注入索引和 provider。Qdrant 适配器已有模拟测试。
 
 </details>
+
+### 提炼输出预算
+
+适配器支持时，候选、情节、晋升、页面与摘要默认请求关闭推理。宿主可用 `extraction.reasoning` 统一设置，或按阶段覆盖，例如 `{"candidate":"off","episode":"provider_default"}`。
+
+留空 `extraction.max_tokens` 时，候选和情节提炼会按输入长度与近期用量调整预算。填写正整数可限制每次请求的输出。详见[宿主配置与恢复](docs/integrations_CN.md#提炼预算)。
 
 ## CLI
 
