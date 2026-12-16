@@ -1,7 +1,8 @@
 name: Auto Tag On Release Merge
 
 on:
-  pull_request_target:
+  pull_request:
+    branches: [main]
     types:
       - closed
 
