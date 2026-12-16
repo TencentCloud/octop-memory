@@ -19,6 +19,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
+- Candidate and Episode requests now adapt their output budgets to input size and recent usage when `extraction.max_tokens` is unset or `"auto"`. Explicit limits remain ceilings. Compatible clients can override `extraction.reasoning` per stage. If a length stop reports that reasoning consumed the entire output, the built-in client stops recovery for that batch and leaves uncommitted candidates retryable.
 - Candidate and Episode extraction retry explicitly truncated responses with smaller inputs. Bounded splits preserve source IDs and the configured output cap. Unresolved candidate batches keep the extraction cursor unchanged. CLI and backfill skip partial writes so the session can be retried.
 - Added cooperative checkpoint guards (`Memory.checkpoint_activity(thread_id)`, `acheckpoint_activity(thread_id)`, and `checkpoint_maintenance(thread_id)`). PostgreSQL uses advisory locks; SQLite uses an in-process shared/exclusive lease plus a sidecar file lock for cooperating processes sharing the database file. Guards span from the first restore read through accepted background saver I/O, and maintenance skips busy threads. `backup_postgres_checkpoints(..., thread_id=...)` exports a single verified thread. Async activity scopes drain accepted saver I/O on cancellation and reject late writes from ended scopes on both backends.
 

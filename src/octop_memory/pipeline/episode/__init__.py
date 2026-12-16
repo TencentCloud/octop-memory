@@ -25,7 +25,7 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.retention import is_runtime_error
@@ -34,8 +34,9 @@ from octop_memory.pipeline.episode.prompts import (
     EPISODE_EXTRACTOR_VERSION,
     render_episode_prompt,
 )
-from octop_memory.ports.llm import DEFAULT_EXTRACT_MAX_TOKENS, LLMClient
+from octop_memory.ports.llm import LLMClient
 from octop_memory.ports.llm._protocol import LLMClientError, is_output_limit
+from octop_memory.ports.llm.budget import ExtractionBudget, InputLimitError
 from octop_memory.types import Episode, EpisodeEmotion, RawEvent
 
 logger = logging.getLogger("octop_memory.pipeline.episode")
@@ -98,7 +99,7 @@ class EpisodeExtractor:
         max_episodes: int = DEFAULT_MAX_EPISODES,
         extractor_version: str = EPISODE_EXTRACTOR_VERSION,
         temperature: float = 0.0,
-        max_tokens: int | None = DEFAULT_EXTRACT_MAX_TOKENS,
+        max_tokens: int | Literal["auto"] | None = None,
         keep_rules: str | None = None,
         skip_rules: str | None = None,
     ) -> None:
@@ -106,8 +107,9 @@ class EpisodeExtractor:
         self._max_episodes = max_episodes
         self._extractor_version = extractor_version
         self._temperature = temperature
-        # ``None`` = unset by the caller — keep the built-in budget.
-        self._max_tokens = DEFAULT_EXTRACT_MAX_TOKENS if max_tokens is None else max_tokens
+        self._max_tokens = None if max_tokens == "auto" else max_tokens
+        if self._max_tokens is not None and (isinstance(self._max_tokens, bool) or self._max_tokens <= 0):
+            raise ValueError("max_tokens must be a positive integer or auto")
         self._keep_rules = keep_rules
         self._skip_rules = skip_rules
 
@@ -147,7 +149,7 @@ class EpisodeExtractor:
                 llm_calls=sum(part.llm_calls for part in parts),
             )
 
-        result = LengthRecovery().run(events, lambda batch: self._attempt(batch, session_id), merge)
+        result = LengthRecovery().run(events, lambda batch, depth: self._attempt(batch, session_id, depth), merge)
         # A retry must not multiply the public limit for one extract() call.
         if len(result.episodes) > self._max_episodes:
             result.warnings.append(f"episode list truncated: {len(result.episodes)} > cap {self._max_episodes}")
@@ -155,7 +157,7 @@ class EpisodeExtractor:
         return result
 
     def _attempt(
-        self, events: list[RawEvent], session_id: str | None
+        self, events: list[RawEvent], session_id: str | None, depth: int
     ) -> EpisodeExtractionResult | Truncated[EpisodeExtractionResult]:
         events_json = _serialize_events_for_prompt(events)
         prompt = render_episode_prompt(
@@ -166,27 +168,31 @@ class EpisodeExtractor:
         )
         raw_event_index: dict[str, RawEvent] = {e.id: e for e in events}
 
+        budget = ExtractionBudget(
+            self._llm, "episode", sum(len(event.content) for event in events), self._max_tokens, retry=depth == 0
+        )
         try:
-            raw_output = self._llm.call_llm(
-                prompt,
-                tier="light",
-                temperature=self._temperature,
-                max_tokens=self._max_tokens,
-                response_format="json",
+            raw_output = budget.call(prompt, self._temperature)
+        except InputLimitError as e:
+            return Truncated(
+                EpisodeExtractionResult(episodes=[], failure_reason=str(e)), budget.split, "input context limit"
             )
         except LLMClientError as e:
             if is_output_limit(e):
                 return Truncated(
                     EpisodeExtractionResult(
                         episodes=[],
+                        warnings=budget.warnings,
                         failure_reason="LLM call failed: finish_reason=length",
-                        llm_calls=1,
-                    )
+                        llm_calls=1 + budget.extra_calls,
+                    ),
+                    budget.split,
                 )
             return EpisodeExtractionResult(
                 episodes=[],
+                warnings=budget.warnings,
                 failure_reason=f"LLM call failed: {e}",
-                llm_calls=1,
+                llm_calls=1 + budget.extra_calls,
             )
 
         try:
@@ -200,14 +206,15 @@ class EpisodeExtractor:
         except _EpisodeParseError as e:
             return EpisodeExtractionResult(
                 episodes=[],
+                warnings=budget.warnings,
                 failure_reason=f"parse failed: {e}",
-                llm_calls=1,
+                llm_calls=1 + budget.extra_calls,
             )
 
         return EpisodeExtractionResult(
             episodes=episodes,
-            warnings=warnings,
-            llm_calls=1,
+            warnings=budget.warnings + warnings,
+            llm_calls=1 + budget.extra_calls,
         )
 
 

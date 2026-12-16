@@ -166,6 +166,12 @@ curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plug
 
 </details>
 
+### 提炼输出预算
+
+适配器支持时，候选、情节、晋升、页面与摘要默认请求关闭推理。宿主可用 `extraction.reasoning` 统一设置，或按阶段覆盖，例如 `{"candidate":"off","episode":"provider_default"}`。
+
+留空 `extraction.max_tokens` 时，候选和情节提炼会按输入长度与近期用量调整预算。填写正整数可限制每次请求的输出。详见[宿主配置与恢复](docs/integrations_CN.md#提炼预算)。
+
 ## CLI
 
 先安装 `[cli]`（独立服务子命令需 `[server]`）。全局参数放在子命令前，示例显式指定 database 和 namespace。

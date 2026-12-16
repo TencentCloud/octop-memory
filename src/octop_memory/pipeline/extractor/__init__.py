@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field, replace
+from typing import Literal
 
 from octop_memory.domain.retention import is_runtime_error
 from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
@@ -38,11 +39,11 @@ from octop_memory.pipeline.extractor.prompts import (
     render_retry_prompt,
 )
 from octop_memory.ports.llm import (
-    DEFAULT_EXTRACT_MAX_TOKENS,
     LLMClient,
     LLMClientError,
 )
 from octop_memory.ports.llm._protocol import is_output_limit
+from octop_memory.ports.llm.budget import ExtractionBudget, InputLimitError
 from octop_memory.types import Candidate, RawEvent
 
 logger = logging.getLogger(__name__)
@@ -173,7 +174,7 @@ class CandidateExtractor:
         extractor_version: str = EXTRACTOR_VERSION,
         max_retries: int = 1,
         temperature: float = 0.0,
-        max_tokens: int | None = DEFAULT_EXTRACT_MAX_TOKENS,
+        max_tokens: int | Literal["auto"] | None = None,
         max_events_per_batch: int = DEFAULT_MAX_EVENTS_PER_BATCH,
         max_chars_per_batch: int = DEFAULT_MAX_CHARS_PER_BATCH,
         keep_rules: str | None = None,
@@ -184,10 +185,9 @@ class CandidateExtractor:
         self._extractor_version = extractor_version
         self._max_retries = max_retries
         self._temperature = temperature
-        # ``None`` = caller left it unset (e.g. host config key absent) — fall
-        # back to the built-in budget so the default cap cannot be erased by
-        # an explicit ``None`` threaded down from a config layer.
-        self._max_tokens = DEFAULT_EXTRACT_MAX_TOKENS if max_tokens is None else max_tokens
+        self._max_tokens = None if max_tokens == "auto" else max_tokens
+        if self._max_tokens is not None and (isinstance(self._max_tokens, bool) or self._max_tokens <= 0):
+            raise ValueError("max_tokens must be a positive integer or auto")
         if max_events_per_batch < 1:
             raise ValueError("max_events_per_batch must be >= 1")
         if max_chars_per_batch < 1:
@@ -234,7 +234,7 @@ class CandidateExtractor:
             max_chars=self._max_chars_per_batch,
         )
 
-        def attempt(batch: list[RawEvent]) -> ExtractionResult | Truncated[ExtractionResult]:
+        def attempt(batch: list[RawEvent], depth: int) -> ExtractionResult | Truncated[ExtractionResult]:
             events_json = _serialize_events_for_prompt(batch)
             prompt = render_prompt(
                 events_json,
@@ -245,6 +245,8 @@ class CandidateExtractor:
             raw_event_ids = {e.id for e in batch}
             return self._call_with_retry(
                 prompt=prompt,
+                chars=sum(len(event.content) for event in batch),
+                depth=depth,
                 session_id=session_id,
                 raw_event_ids=raw_event_ids,
             )
@@ -265,6 +267,8 @@ class CandidateExtractor:
         self,
         *,
         prompt: str,
+        chars: int,
+        depth: int,
         session_id: str | None,
         raw_event_ids: set[str],
     ) -> ExtractionResult | Truncated[ExtractionResult]:
@@ -279,17 +283,31 @@ class CandidateExtractor:
             current_prompt = (
                 prompt if attempts == 1 or last_output is None else render_retry_prompt(prompt, last_output)
             )
+            budget = ExtractionBudget(
+                self._llm,
+                "candidate",
+                chars,
+                self._max_tokens,
+                retry=depth == 0 and attempts < max_attempts,
+                split=self._max_retries > 0,
+            )
             try:
-                raw_output = self._llm.call_llm(
-                    current_prompt,
-                    tier="light",
-                    temperature=self._temperature,
-                    max_tokens=self._max_tokens,
-                    response_format="json",
-                )
+                try:
+                    raw_output = budget.call(current_prompt, self._temperature)
+                finally:
+                    attempts += budget.extra_calls
+                    warnings.extend(budget.warnings)
             except (LLMClientError, OSError, TimeoutError) as e:
                 # Contract failures and leaked socket/timeout errors degrade.
                 # Other exceptions are bugs and propagate.
+                if isinstance(e, InputLimitError):
+                    return Truncated(
+                        ExtractionResult(
+                            candidates=[], warnings=warnings, failure_reason=str(e), llm_calls=attempts - 1
+                        ),
+                        budget.split,
+                        "input context limit",
+                    )
                 if is_output_limit(e):
                     return Truncated(
                         ExtractionResult(
@@ -297,7 +315,8 @@ class CandidateExtractor:
                             warnings=warnings,
                             failure_reason="LLM call failed: finish_reason=length",
                             llm_calls=attempts,
-                        )
+                        ),
+                        budget.split,
                     )
                 logger.warning("candidate extraction LLM call failed", exc_info=True)
                 return ExtractionResult(

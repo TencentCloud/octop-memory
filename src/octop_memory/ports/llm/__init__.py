@@ -35,17 +35,32 @@ from octop_memory.ports.llm._protocol import (
     LLMTier,
     NoopLLMClient,
 )
+from octop_memory.ports.llm.budget import ExtractionBudget, InputLimitError
 from octop_memory.ports.llm.mock import MockLLMClient
 from octop_memory.ports.llm.openai_compat import DEFAULT_LLM_API_KEY_ENV, OpenAICompatClient
+from octop_memory.ports.llm.reasoning import (
+    DEFAULT_REASONING,
+    REASONING_MODES,
+    MemoryPolicy,
+    policy_for,
+    request_options,
+)
 
 __all__ = [
     "DEFAULT_EXTRACT_MAX_TOKENS",
     "DEFAULT_LLM_API_KEY_ENV",
+    "DEFAULT_REASONING",
+    "REASONING_MODES",
+    "ExtractionBudget",
+    "InputLimitError",
     "LLMClient",
     "LLMClientError",
     "LLMOutputLimitError",
     "LLMTier",
+    "MemoryPolicy",
     "MockLLMClient",
     "NoopLLMClient",
     "OpenAICompatClient",
+    "policy_for",
+    "request_options",
 ]

@@ -44,6 +44,7 @@ from octop_memory.pipeline.page.user_notes import (
     merge_user_notes,
 )
 from octop_memory.ports.llm._protocol import LLMClient, LLMClientError
+from octop_memory.ports.llm.reasoning import stage_options
 from octop_memory.types import AtomCard, JournalEntry
 
 if TYPE_CHECKING:
@@ -168,6 +169,7 @@ def regenerate_page(
             tier="heavy",
             response_format="json",
             temperature=0.2,
+            **stage_options(llm, "page"),
         )
     except LLMClientError as exc:
         _apply_failure(

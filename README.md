@@ -167,6 +167,14 @@ See the [standalone server guide](SERVER.md) for space management, token rotatio
 
 </details>
 
+### Extraction output budget
+
+On compatible adapters, candidate, episode, promotion, page and digest requests prefer reasoning off.
+Hosts can override `extraction.reasoning` globally or per stage, for example `{"candidate":"off","episode":"provider_default"}`.
+
+Leave `extraction.max_tokens` unset to adapt candidate and episode requests to input size and recent usage.
+Set a positive integer to cap each request. See [host configuration and recovery](docs/integrations.md#extraction-budgets).
+
 ## CLI
 
 Install `[cli]` (or `[server]` for `serve` / `space` / `token`). Global options precede subcommands; examples explicitly select database and namespace.
