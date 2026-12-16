@@ -525,12 +525,20 @@ class TestLengthRecovery:
                     raise LLMOutputLimitError()
                 return '{"candidates":[]}'
 
-        result = CandidateExtractor(llm=Client()).extract([event])
+        result = CandidateExtractor(llm=Client(), max_tokens=2048).extract([event])
         assert result.failure_reason is None and result.llm_calls == 3
         assert event.content == seen[0] == seen[1] + seen[2] == original
 
     @pytest.mark.parametrize(
-        "error", ["HTTP 503", "HTTP 401 finish_reason=length", "timeout", "bad token", "context_length_exceeded"]
+        "error",
+        [
+            "HTTP 503",
+            "HTTP 503 finish_reason=length",
+            "HTTP 401 finish_reason=length",
+            "timeout",
+            "bad token",
+            "context_length_exceeded",
+        ],
     )
     def test_non_truncation_is_not_split(self, error: str) -> None:
         class Client:
@@ -540,7 +548,7 @@ class TestLengthRecovery:
         result = CandidateExtractor(llm=Client()).extract([_make_event("a", "a"), _make_event("b", "b")])
         assert result.llm_calls == 1 and result.failure_reason
 
-    @pytest.mark.parametrize(("count", "retries", "calls"), [(1, 1, 1), (2, 0, 1), (64, 1, 5)])
+    @pytest.mark.parametrize(("count", "retries", "calls"), [(1, 1, 2), (2, 0, 1), (64, 1, 6)])
     def test_unrecoverable_is_bounded(self, count: int, retries: int, calls: int) -> None:
         class Client:
             def call_llm(self, prompt: str, **options: object) -> str:
@@ -560,7 +568,40 @@ class TestLengthRecovery:
                     raise LLMOutputLimitError()
                 return '{"candidates":[]}'
 
-        result = CandidateExtractor(llm=Client(), max_events_per_batch=2).extract(
+        result = CandidateExtractor(llm=Client(), max_tokens=2048, max_events_per_batch=2).extract(
             [_make_event(f"split-id-{i}", "hi") for i in range(40)]
         )
         assert result.failure_reason and result.llm_calls == 15 * 3 + 1
+
+
+def test_auto_grows_on_length_and_keeps_next_batch_warm() -> None:
+    budgets: list[object] = []
+
+    class Client:
+        def call_llm(self, prompt: str, **options: object) -> str:
+            budgets.append(options["max_tokens"])
+            if len(budgets) == 1:
+                raise LLMOutputLimitError()
+            return '{"candidates":[]}'
+
+    llm = Client()
+    first = CandidateExtractor(llm=llm, max_tokens="auto").extract([_make_event("e", "short")])
+    second = CandidateExtractor(llm=llm).extract([_make_event("e2", "short")])
+    assert budgets == [2048, 4096, 4096]
+    assert first.llm_calls == 2 and first.failure_reason is None
+    assert second.llm_calls == 1
+    assert any("budget 2048 -> 4096" in w for w in first.warnings)
+
+
+def test_budget_growth_shares_json_repair_allowance() -> None:
+    class Client:
+        calls = 0
+
+        def call_llm(self, prompt: str, **options: object) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                raise LLMOutputLimitError()
+            return "bad JSON"
+
+    result = CandidateExtractor(llm=Client(), max_retries=1).extract([_make_event("e", "short")])
+    assert result.llm_calls == 2 and "parse failed" in (result.failure_reason or "")

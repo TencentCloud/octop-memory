@@ -383,3 +383,11 @@ original event ID for text fragments. Retrying an identical request can waste ca
 raising a cap can exceed a host's budget. A hard depth and split count limit the extra work per pass.
 When a child fails, expose no partial result from that split. Host retries can still repeat earlier full batches.
 An Episode failure cannot roll back an already committed candidate cursor.
+
+Proposed follow-up to [#126](https://github.com/TencentCloud/octop-memory/pull/126).
+For automatic budgets only, reserve one bounded increase before splitting an explicitly truncated root batch.
+Estimate from event size and recent usage for the same route, stage and reasoning preference. Keep explicit
+host ceilings fixed. When reported reasoning consumes all output tokens, stop built-in recovery immediately.
+Growing or splitting in that case can repeat the same cost without producing any structured output.
+Adapters opt in to task preferences and may apply them after routing. Legacy clients keep their signature.
+Missing usage details leave the ordinary bounded recovery path in effect.

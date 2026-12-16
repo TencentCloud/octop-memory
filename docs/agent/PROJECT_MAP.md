@@ -155,7 +155,8 @@ LLM settings. The other rows below describe the embedded runtime. Consult the
 | `capture.include_roles`, `capture.min_message_chars`, `capture.skip_memory_echo` | `["user", "assistant"]`, `12`, `true` | Select eligible roles, set a minimum visible length (CJK-weighted), and skip messages containing recall-injection markers. |
 | `capture.include_tool_calls`, `capture.include_tool_results`, `privacy.store_tool_payloads` | All `false` | Keep tool-call fields, admit tool results, and retain tool payloads respectively. The standalone MCP loads the server capture/privacy sections at startup. Structured `tool_result` takes precedence over legacy payload roles. Capturing tool results also requires `tool` in `include_roles`. |
 | `privacy.redact_secrets`, `privacy.redact_patterns`, `privacy.store_raw_content` | `true`, `[]`, `true` | Apply built-in secret redaction, add regex patterns, and choose whether captured events retain raw text. These affect subsequent captures. |
-| `extraction.max_candidates`, `extraction.max_tokens` | `20`, `null` | Candidate budget and completion-token cap for the runtime extractor. A positive token cap overrides its built-in budget of 2,048 tokens. |
+| `extraction.reasoning` | `inherit` | Stage preferences or explicit adapter-supported controls. See [host configuration](../integrations.md#extraction-budgets). |
+| `extraction.max_candidates`, `extraction.max_tokens` | `20`, `null` | Candidate count and completion budget. Omit the key or use `null` or `"auto"` for adaptive planning. Positive integers set a ceiling. |
 | `extraction.keep_rules`, `extraction.skip_rules` | Both `null` | Optional text for the extractor describing what to retain or skip. Each rule is trimmed to 2,000 characters. |
 | `extraction.promote`, `extraction.regen_pages`, `extraction.page_regen_limit` | `true`, `true`, `5` | Run candidate promotion and regenerate up to five dirty pages by default. Explicit extract arguments override the two switches. Python `MemoryService.extract()` supplies both switches. |
 
@@ -283,7 +284,23 @@ Hosts can check `MemoryService.supports_extraction_rules` before forwarding `ext
 Defaults split at **100 events** and **20,000 estimated characters**: body length plus 200 characters per event,
 not a strict serialized-prompt character/token limit. A single oversized event gets its own batch and is not truncated/dropped.
 Constructor arguments can override the limits; they are not currently host JSON settings.
-`pipeline/_length_recovery.py` handles explicit output truncation for Candidate and Episode calls.
+`ports/llm/budget.py` selects the completion budget for each Candidate and Episode batch.
+Automatic mode starts at 2,048 for up to 2,048 event characters, adding 1,024 for each doubling
+of the input range up to 6,144. Each live client holds at most 64 route/stage/size/reasoning buckets with
+32 numeric observations per bucket. Four measured completions enable P95 × 1.25 with a floor
+of 1,024. An explicit truncation in the last eight observations raises the target to at least
+twice that attempted limit. Client disposal or process restart discards the samples. No text is stored.
+A configured positive limit bypasses training and growth. Automatic requests are capped at 8,192
+when output capacity is unknown, or 16,384 with known capacity. A model's smaller limit and the
+estimated remaining context always take precedence when supplied. These bounds apply per request.
+
+When all reported output tokens went to reasoning, the built-in handler stops without splitting. On other explicit length stops, a root batch can double its limit once if its retry budget allows.
+Candidate JSON repair and growth share the same retry allowance. A host opting into
+`supports_extraction_budget` receives the plan via `extraction_budget`, resolves each actual route,
+calls `plan` with its constraints, reports `success` or `truncated` and charges growth against
+its transport retry limit. Legacy clients receive ordinary integer `max_tokens`. Generic clients
+may expose `last_usage.completion_tokens` for calibrated samples.
+`pipeline/_length_recovery.py` splits after unresolved truncation or an input preflight failure.
 The OpenAI-compatible transport raises `LLMOutputLimitError` before parsing a partial completion or retrying
 a gateway length error. Adapters can raise this `LLMClientError` subclass directly. Legacy explicit length
 signals are recognized, but a parse error alone does not identify truncation.
@@ -291,7 +308,7 @@ Regenerate inputs from ordered RawEvents, splitting on event boundaries first, t
 of at least 256 characters. Keep the original ID and timestamp, and validate each response against its own inputs.
 Each stage shares 15 split operations per extraction pass, up to depth four per initial batch. Each split
 adds at most two child attempts, each with its usual parse policy. `CandidateExtractor(max_retries=0)` also
-disables candidate splitting. Transport retry counts are separate. Existing token limits remain unchanged.
+disables candidate growth and splitting. The Octop adapter disables both when host retries are zero.
 Merge successful children in order, retaining warnings and call counts (including failed parents).
 The Episode count cap also applies to the merged result of the original call. An
 unresolved child discards that subtree and stops the pass with `failure_reason`. A valid `__cap_warning__`

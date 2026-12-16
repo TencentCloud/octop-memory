@@ -214,3 +214,14 @@ def test_gateway_length_does_not_retry_identical_request(monkeypatch: pytest.Mon
     with pytest.raises(LLMOutputLimitError):
         _client().call_llm("p")
     assert len(fake.requests) == 1
+
+
+def test_completion_usage_is_numeric_and_cleared_between_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {"choices": [{"message": {"content": "ok"}}], "usage": {"completion_tokens": 150, "other": "omit"}}
+    fake = _FakeUrlopen([io.BytesIO(json.dumps(payload).encode()), _ok_response()])
+    monkeypatch.setattr("octop_memory.ports.llm.openai_compat.request.urlopen", fake)
+    client = _client()
+    assert client.call_llm("hello") == "ok"
+    assert client.last_usage == {"completion_tokens": 150}
+    client.call_llm("again")
+    assert client.last_usage == {}

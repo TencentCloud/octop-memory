@@ -34,6 +34,8 @@ class Truncated[T]:
     """A provider length signal, distinguished from parse/transport errors."""
 
     result: T
+    split: bool = True
+    reason: str = "output length limit"
 
 
 def _split(events: list[RawEvent]) -> tuple[list[RawEvent], list[RawEvent]] | None:
@@ -71,22 +73,22 @@ class LengthRecovery:
     def run(
         self,
         events: list[RawEvent],
-        attempt: Callable[[list[RawEvent]], T | Truncated[T]],
+        attempt: Callable[[list[RawEvent], int], T | Truncated[T]],
         merge: Callable[[list[T]], T],
         depth: int = 0,
     ) -> T:
-        outcome = attempt(events)
+        outcome = attempt(events, depth)
         if not isinstance(outcome, Truncated):
             return outcome
         parent = outcome.result
-        parts = _split(events) if depth < _MAX_DEPTH and self.splits_left > 0 else None
+        parts = _split(events) if outcome.split and depth < _MAX_DEPTH and self.splits_left > 0 else None
         if parts is None:
-            logger.warning("extraction reached output token limit at split depth %d (%d events)", depth, len(events))
-            parent.warnings.append("output length limit: cannot split further or split budget exhausted")
+            logger.warning("extraction reached %s at split depth %d (%d events)", outcome.reason, depth, len(events))
+            parent.warnings.append(f"{outcome.reason}: cannot split further or split budget exhausted")
             return parent
 
         self.splits_left -= 1
-        parent.warnings.append(f"output length limit: split {len(events)} event(s) at depth {depth + 1}")
+        parent.warnings.append(f"{outcome.reason}: split {len(events)} event(s) at depth {depth + 1}")
         children = []
         for part in parts:
             child = self.run(part, attempt, merge, depth + 1)

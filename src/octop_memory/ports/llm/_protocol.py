@@ -23,9 +23,9 @@ real fallback chain.
 
 
 DEFAULT_EXTRACT_MAX_TOKENS = 2048
-"""Default soft cap for memory-extraction completions.
+"""Cold-start seed for short automatic extraction requests.
 
-Explicitly truncated batches can be split without raising this limit.
+Automatic budgets can grow once on explicit truncation before splitting.
 Without a cap, a reasoning-heavy model may chain
 on the full remaining context window and run far past the client read
 timeout — bounding the budget bounds the worst-case wall time (TencentCloud/Octop#1360).
@@ -116,7 +116,7 @@ def is_output_limit(error: BaseException) -> bool:
     if not isinstance(error, LLMClientError):
         return False
     text = str(error)
-    if re.search(r"\bHTTP(?: Error)? (?:401|403|429)\b", text):
+    if re.search(r"\bHTTP(?: Error)? (?:401|403|408|409|429|503|504)\b", text):
         return False
     return bool(_LENGTH_SIGNAL.search(text))
 

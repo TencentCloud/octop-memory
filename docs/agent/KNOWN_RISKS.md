@@ -5,9 +5,11 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Writes, extraction, and review
 
+- An adapter can omit or ignore reasoning controls. Without usage details a length stop still triggers normal bounded recovery. Verify the actual route, usage and elapsed time.
 - The 20,000-character extraction budget estimates content plus overhead; it is not a strict prompt/token limit.
-  The initial request for an oversized event or Episode can exceed model input limits. Recovery handles explicit
-  output truncation only. A fixed prompt, reasoning overhead, or an indivisible short input can exhaust the budget
+  Context preflight depends on host estimates and declared model limits. Missing or inaccurate hints
+  can still allow a rejected request. Automatic budgets are per request, so retries and splitting can
+  increase total token spend and latency. History is process-local. Only explicit length stops trigger growth. A fixed prompt, reasoning overhead, or an indivisible short input can exhaust the budget
   even after splitting. Fragment boundaries can separate context. Runtime reads at most 10,000 session
   raw events per call, not necessarily all history. Any unrecovered candidate batch prevents all candidate/cursor commits
   for that pass, so retries can repeat model cost. Promotion, pages, and Episodes run after that commit;

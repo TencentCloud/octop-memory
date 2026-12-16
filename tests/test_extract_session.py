@@ -104,7 +104,7 @@ class TestExtractSession:
         client = Client()
         extractor = CandidateExtractor(llm=client, max_events_per_batch=2)
         failure = extract_session(memory=memory, extractor=extractor, session_id="sess-1")
-        assert failure.failure_reason and failure.llm_calls == 2
+        assert failure.failure_reason and failure.llm_calls == 3
         assert not memory.list_candidates(session_id="sess-1")
         assert not failure.candidates
 

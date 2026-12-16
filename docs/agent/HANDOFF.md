@@ -24,17 +24,26 @@ baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
 
-### Bounded extraction recovery on output length
+### Adaptive extraction on output truncation
 
-⚠️ Recall/write path change. A truncated Candidate or Episode completion can leave an entire
-pass empty. Reproduce with a client returning `finish_reason=length` on a multi-event request.
-Recover by splitting only the failed batch, without raising the configured token limit. Keep
-event IDs, never accept a partial completion, stop on exhausted bounds, and keep candidate
-and cursor writes atomic. CLI and backfill discard partial candidates on failed passes.
-SQLite and PostgreSQL checks passed with `make all`. Offline
-fault injection covered both extraction stages, the HTTP adapter and a host-style client.
-Verify completion and cost with a real provider before release. Scope excludes recall
-policy, new storage formats, and per-batch commits.
+Stage preferences and optional host overrides live in `ports/llm/reasoning.py`. A confirmed
+reasoning-only length stop terminates the built-in retry path and leaves pending candidates retryable.
+Test host routing separately when the host owns budget retries.
+
+⚠️ Recall/write path change. Local implementation on top of `c743974`, pending review.
+A reasoning-heavy route can exhaust a short fixed budget even after splitting to one event.
+`ports/llm/budget.py` selects per-route, stage and size budgets. Candidate and Episode share
+the recovery policy. Honor explicit ceilings. On an explicit length stop, allow one bounded
+increase before splitting only the affected batch. Keep candidate and cursor writes atomic.
+A host that opts in must plan on the actual route, preserve its timeout and charge the retry.
+See [PROJECT_MAP](PROJECT_MAP.md#extraction-and-durable-progress) and [TEST_MATRIX](TEST_MATRIX.md).
+
+With a dedicated PostgreSQL 16 test database and SQLite, `make all` reported 1,893 passes,
+19 skipped and two expected failures. The focused cursor suite passed all 12 cases. The local
+Harness contract tests used offline SDK responses. An isolated PersonaMem S08 replay using the
+nine original events and simulated length stops exercised growth, splitting and bounded failure.
+Offline PersonaMem S01 replay sent the HY4 disable flag and stopped after a single simulated
+reasoning-only length response. Real-provider completion rates, cost and latency remain unverified. No release or deployment to Octop.
 
 ### Antigravity installer and semantic readback
 

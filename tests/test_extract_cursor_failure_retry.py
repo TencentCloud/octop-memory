@@ -292,12 +292,47 @@ def test_truncated_subtree_recovers_once_across_runtime_restarts(memory: Memory)
 
     client = Client()
     first = _runtime(memory, client).extract({"session_id": "s1"})
-    assert first["failure_reason"] and first["llm_calls"] == 3
+    assert first["failure_reason"] and first["llm_calls"] == 4
+    assert (memory.get_last_extract_run() or {})["budget_retries"] == 0
     assert not memory.list_candidates(session_id="s1")
     assert not memory.get_meta(_CURSOR_PREFIX + "s1")
     client.fail_second = False
     result = _runtime(memory, client).extract({"session_id": "s1"})
     assert result["failure_reason"] is None and result["llm_calls"] == 4
+    assert (memory.get_last_extract_run() or {})["batch_splits"] == 1
     assert {c.quote_event_id for c in memory.list_candidates(session_id="s1")} == set(ids)
     assert _runtime(memory, client).extract({"session_id": "s1"})["llm_calls"] == 0
     assert len(memory.list_candidates(session_id="s1")) == 2
+
+
+def test_reasoning_exhaustion_keeps_cursor_for_corrected_host_policy(memory: Memory) -> None:
+    ids = _seed(memory, 2)
+
+    class Client(MockLLMClient):
+        supports_memory_reasoning = True
+        last_usage: dict[str, int] | None = None
+
+        def call_llm(self, prompt: str, **options: object) -> str:
+            from octop_memory.ports.llm import MemoryPolicy
+
+            policy = options["memory_policy"]
+            assert isinstance(policy, MemoryPolicy)
+            seen.append((policy.stage, policy.requested))
+            if policy.requested == "high":
+                self.last_usage = {"completion_tokens": 5120, "reasoning_tokens": 5120}
+                raise LLMOutputLimitError()
+            self.last_usage = {"completion_tokens": 512, "reasoning_tokens": 0}
+            return _one_candidate(ids[0], ids)
+
+    seen: list[tuple[str, str]] = []
+    client = Client()
+    runtime = MemoryRuntime(memory, llm=client, config={"extraction": {"reasoning": {"candidate": "high"}}})
+    first = runtime.extract({"session_id": "s1"})
+    assert "reasoning_budget_exhausted" in first["failure_reason"]
+    assert first["llm_calls"] == 1 and seen == [("candidate", "high")]
+    assert not memory.get_meta(_CURSOR_PREFIX + "s1")
+    assert not memory.list_candidates(session_id="s1")
+    assert _runtime(memory, client).extract({"session_id": "s1"})["failure_reason"] is None
+    assert seen[1:] == [("candidate", "off"), ("episode", "off")]
+    assert len(memory.list_candidates(session_id="s1")) == 1
+    assert _runtime(memory, client).extract({"session_id": "s1"})["llm_calls"] == 0
