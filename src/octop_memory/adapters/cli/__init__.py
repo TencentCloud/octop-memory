@@ -92,6 +92,7 @@ def main(
     file_config = load_config()
 
     # Resolve with priority: CLI flag > env var (handled by click) > config file > defaults
+    ctx.obj["embedding"] = file_config.get("embedding")
     ctx.obj["backend"] = backend or file_config.get("backend", "sqlite")
     ctx.obj["namespace"] = namespace or file_config.get("namespace", "default")
     ctx.obj["output_json"] = output_json

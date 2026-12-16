@@ -62,6 +62,8 @@ from typing import TYPE_CHECKING, Any
 from octop_memory.storage.backends.sqlite import locked_sqlite_operation
 
 if TYPE_CHECKING:
+    from psycopg import Connection
+
     from octop_memory.core import Memory
     from octop_memory.storage.backends.postgres import PostgresMemoryBackend
     from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
@@ -82,15 +84,6 @@ is larger than :data:`DEFAULT_INCREMENTAL_VACUUM_PAGES`. ``nudge_vacuum``
 already stops at the freelist, so a small hole still finishes in one tick."""
 
 _POSTGRES_JOURNAL_TABLE = "octop_memory.journal"
-_POSTGRES_CHECKPOINT_TABLES = (
-    "public.checkpoints",
-    "public.checkpoint_blobs",
-    "public.checkpoint_writes",
-)
-"""LangGraph's own tables (langgraph-checkpoint-postgres), not part of
-octop-memory's schema — created by PostgresSaver.setup() in whatever
-schema the connection's search_path resolves to (default: public). No
-namespace column; shared across every namespace on the instance."""
 
 _CHECKPOINT_AUTOVACUUM_STORAGE_PARAMS = "autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_cost_delay = 2"
 """Default PG autovacuum_vacuum_scale_factor (0.2) waits for dead tuples
@@ -212,8 +205,9 @@ def nudge_vacuum(
     as ``auto_vacuum_enabled=False`` rather than an unexplained
     ``pages_reclaimed=0``, so callers can tell "nothing to reclaim"
     apart from "can't reclaim yet". Postgres: plain ``VACUUM`` on
-    ``journal`` and the LangGraph checkpoint tables — never blocks
-    readers or writers, just nudges autovacuum's job forward.
+    ``journal`` and the LangGraph checkpoint tables. Its locks permit
+    ordinary reads and writes, but it can wait on conflicting maintenance
+    or DDL; it does not promise a smaller on-disk file.
 
     With ``dry_run=True`` nothing is touched and ``pages_reclaimed``
     carries an *exact* prediction of what a real call would reclaim
@@ -521,25 +515,28 @@ def _sqlite_check(backend: SqliteMemoryBackend) -> StorageCheck:
 
 
 def _postgres_nudge_vacuum(backend: PostgresMemoryBackend, *, dry_run: bool) -> VacuumStats:
-    tables = _postgres_vacuum_tables(backend._dsn, _postgres_target_tables(), full=False, dry_run=dry_run)
+    tables = _postgres_vacuum_tables(backend, full=False, dry_run=dry_run)
     return VacuumStats(backend="postgres", dry_run=dry_run, tables=tables)
 
 
-def _postgres_database_bytes(dsn: str) -> int:
+def _postgres_database_bytes(backend: PostgresMemoryBackend) -> int:
     from psycopg.rows import tuple_row
 
     from octop_memory.storage.backends.postgres_pool import maintenance_connection
 
-    with maintenance_connection(dsn) as conn, conn.cursor(row_factory=tuple_row) as cur:
+    with (
+        maintenance_connection(backend._dsn, connect_kwargs=backend._connect_kwargs) as conn,
+        conn.cursor(row_factory=tuple_row) as cur,
+    ):
         cur.execute("SELECT pg_database_size(current_database())")
         row = cur.fetchone()
     return int(row[0]) if row and row[0] is not None else 0
 
 
 def _postgres_compact_vacuum(backend: PostgresMemoryBackend, *, dry_run: bool) -> CompactStats:
-    size_before = _postgres_database_bytes(backend._dsn)
-    tables = _postgres_vacuum_tables(backend._dsn, _postgres_target_tables(), full=True, dry_run=dry_run)
-    size_after = size_before if dry_run else _postgres_database_bytes(backend._dsn)
+    size_before = _postgres_database_bytes(backend)
+    tables = _postgres_vacuum_tables(backend, full=True, dry_run=dry_run)
+    size_after = size_before if dry_run else _postgres_database_bytes(backend)
     return CompactStats(
         backend="postgres",
         dry_run=dry_run,
@@ -563,9 +560,16 @@ def _postgres_check(backend: PostgresMemoryBackend) -> StorageCheck:
     from octop_memory.storage.backends.postgres_pool import maintenance_connection
 
     check = StorageCheck(backend="postgres")
-    with maintenance_connection(backend._dsn) as conn, conn.cursor(row_factory=tuple_row) as cur:
-        for qualified in _postgres_target_tables():
-            schema, _, table = qualified.partition(".")
+    with (
+        maintenance_connection(backend._dsn, connect_kwargs=backend._connect_kwargs) as conn,
+        conn.cursor(row_factory=tuple_row) as cur,
+    ):
+        for name, target in _postgres_target_tables(conn):
+            if target is None:
+                check.tables.append(TableCheck(table=name, exists=False))
+                continue
+            schema, table = target
+            qualified = f"{schema}.{table}"
             cur.execute(
                 """SELECT n_live_tup, n_dead_tup, last_vacuum, last_autovacuum
                    FROM pg_stat_user_tables WHERE schemaname = %s AND relname = %s""",
@@ -599,11 +603,13 @@ def _postgres_check(backend: PostgresMemoryBackend) -> StorageCheck:
     return check
 
 
-def _postgres_target_tables() -> tuple[str, ...]:
-    return (_POSTGRES_JOURNAL_TABLE, *_POSTGRES_CHECKPOINT_TABLES)
+def _postgres_target_tables(conn: Connection[dict[str, Any]]) -> list[tuple[str, tuple[str, str] | None]]:
+    from octop_memory.storage.backends.postgres_pool import CHECKPOINT_TABLES, resolve_table
+
+    return [(name, resolve_table(conn, name)) for name in (_POSTGRES_JOURNAL_TABLE, *CHECKPOINT_TABLES)]
 
 
-def _postgres_vacuum_tables(dsn: str, tables: tuple[str, ...], *, full: bool, dry_run: bool) -> list[TableVacuumResult]:
+def _postgres_vacuum_tables(backend: PostgresMemoryBackend, *, full: bool, dry_run: bool) -> list[TableVacuumResult]:
     """Run (or preview) VACUUM / VACUUM FULL on each table.
 
     Uses its own short-lived connection rather than the backend's main
@@ -612,28 +618,22 @@ def _postgres_vacuum_tables(dsn: str, tables: tuple[str, ...], *, full: bool, dr
     of ``PostgresMemoryBackend`` is concurrently using (same rationale as
     ``core.py`` giving the checkpointer its own connection).
     """
-    from psycopg.rows import tuple_row
+    from psycopg import sql
 
     from octop_memory.storage.backends.postgres_pool import maintenance_connection
 
     results: list[TableVacuumResult] = []
-    with maintenance_connection(dsn) as conn, conn.cursor(row_factory=tuple_row) as cur:
-        for table in tables:
-            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (table,))
-            row = cur.fetchone()
-            exists = bool(row[0]) if row else False
-            if not exists:
-                results.append(TableVacuumResult(table=table, action="skip", skipped_reason="table does not exist"))
+    with maintenance_connection(backend._dsn, connect_kwargs=backend._connect_kwargs) as conn:
+        for name, target in _postgres_target_tables(conn):
+            if target is None:
+                results.append(TableVacuumResult(table=name, action="skip", skipped_reason="table does not exist"))
                 continue
             verb = "VACUUM FULL" if full else "VACUUM"
+            table = ".".join(target)
             if dry_run:
                 results.append(TableVacuumResult(table=table, action=f"would run {verb}"))
                 continue
-            # Table names are drawn only from the fixed allowlists above,
-            # never from caller input — VACUUM/identifiers can't be
-            # parameterized via %s, same constraint sqlite.py already
-            # works around with f-string-interpolated {ns}_journal etc.
-            cur.execute(f"{verb} {table}")
+            conn.execute(sql.SQL("{} {}").format(sql.SQL(verb), sql.Identifier(*target)))
             results.append(TableVacuumResult(table=table, action=verb))
     return results
 
@@ -649,18 +649,19 @@ def tune_checkpoint_autovacuum(dsn: str, *, connection: Any = None) -> None:
     the table set). Idempotent: re-running with the same values is a
     cheap no-op ALTER, safe to call on every checkpointer construction.
     """
-    from psycopg.rows import tuple_row
+    from psycopg import sql
 
-    from octop_memory.storage.backends.postgres_pool import maintenance_connection
+    from octop_memory.storage.backends.postgres_pool import CHECKPOINT_TABLES, maintenance_connection, resolve_table
 
     connection_scope = nullcontext(connection) if connection is not None else maintenance_connection(dsn)
-    with connection_scope as conn, conn.cursor(row_factory=tuple_row) as cur:
-        for table in _POSTGRES_CHECKPOINT_TABLES:
-            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (table,))
-            row = cur.fetchone()
-            if not (row and row[0]):
-                continue
-            cur.execute(f"ALTER TABLE {table} SET ({_CHECKPOINT_AUTOVACUUM_STORAGE_PARAMS})")
+    with connection_scope as conn:
+        for table in CHECKPOINT_TABLES:
+            if target := resolve_table(conn, table):
+                conn.execute(
+                    sql.SQL("ALTER TABLE {} SET ({})").format(
+                        sql.Identifier(*target), sql.SQL(_CHECKPOINT_AUTOVACUUM_STORAGE_PARAMS)
+                    )
+                )
 
 
 __all__ = [

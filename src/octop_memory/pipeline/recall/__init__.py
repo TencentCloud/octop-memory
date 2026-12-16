@@ -435,7 +435,9 @@ def _recall_for_prompt_impl(
     pin = now or datetime.now(UTC)
 
     # 1. Cache lookup --------------------------------------------------
-    typed_cache: RecallCache | None = cache if isinstance(cache, RecallCache) else None
+    typed_cache: RecallCache | None = (
+        cache if isinstance(cache, RecallCache) and memory.managed_embedding is None else None
+    )
     manual_policy = memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY)
     floor = min_token_coverage if min_token_coverage > 0 else 0.0
     cache_thread = thread_id

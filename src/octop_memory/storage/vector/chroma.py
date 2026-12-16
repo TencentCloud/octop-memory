@@ -23,18 +23,19 @@ Usage example:
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 from typing import Any
 
 try:
-    import chromadb  # type: ignore[import-not-found]
+    chromadb = importlib.import_module("chromadb")
 
     _CHROMA_AVAILABLE = True
 except ImportError:
     _CHROMA_AVAILABLE = False
 
-from octop_memory.storage.driver_errors import VECTOR_ERRORS
+from octop_memory.storage.driver_errors import vector_errors
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,7 @@ class ChromaVectorIndex:
 
         try:
             result = self._collection.query(**kwargs)
-        except VECTOR_ERRORS:
+        except vector_errors():
             # ChromaDB raises when the collection is empty; degrade to an empty list.
             logger.warning("chroma query failed for %s", self._collection_name, exc_info=True)
             return []
@@ -144,13 +145,43 @@ class ChromaVectorIndex:
         ids = result.get("ids", [[]])[0]
         return list(ids)
 
+    def semantic_hits(self, embedding: list[float], limit: int, minimum: float) -> list[tuple[str, str]]:
+        result = self._collection.query(
+            query_embeddings=[embedding], n_results=limit, include=["distances", "metadatas"]
+        )
+        return [
+            (atom_id, metadata["revision"])
+            for atom_id, distance, metadata in zip(
+                result["ids"][0], result["distances"][0], result["metadatas"][0], strict=True
+            )
+            if 1.0 - distance >= minimum and metadata and "revision" in metadata
+        ]
+
+    def close(self) -> None:
+        close = getattr(self._client, "close", None)
+        if close is not None:
+            close()
+
+    def revisions(self, ids: list[str]) -> dict[str, str]:
+        result = self._collection.get(ids=ids, include=["metadatas"])
+        return {
+            key: (meta or {}).get("revision", "") for key, meta in zip(result["ids"], result["metadatas"], strict=True)
+        }
+
+    def indexed_ids(self, offset: int, limit: int) -> list[str]:
+        return list(self._collection.get(offset=offset, limit=limit, include=[])["ids"])
+
+    def remove(self, atom_id: str) -> None:
+        """Strict deletion for maintenance, which must report a failed operation."""
+        self._collection.delete(ids=[atom_id])
+
     def delete(self, atom_id: str) -> None:
         """Delete a single vector record."""
         if self._collection is None:
             return
         try:
             self._collection.delete(ids=[atom_id])
-        except VECTOR_ERRORS:
+        except vector_errors():
             logger.warning("chroma delete failed for %s", atom_id, exc_info=True)
 
     # ------------------------------------------------------------------

@@ -610,8 +610,8 @@ def test_registry_opens_postgres_with_space_namespace(monkeypatch):
     captured = {}
 
     class FakeMemory:
-        def __init__(self, namespace, backend, backend_config):
-            captured.update(namespace=namespace, backend=backend, config=backend_config)
+        def __init__(self, namespace, backend, backend_config, *, embedding_config):
+            captured.update(namespace=namespace, backend=backend, config=backend_config, embedding=embedding_config)
 
     monkeypatch.setattr("octop_memory.server.registry.Memory", FakeMemory)
     store = ControlStore(":memory:")
@@ -622,6 +622,7 @@ def test_registry_opens_postgres_with_space_namespace(monkeypatch):
         "namespace": "team",
         "backend": "postgres",
         "config": {"dsn": "postgresql://h/db"},
+        "embedding": None,
     }
     store.close()
 
@@ -1004,3 +1005,21 @@ def test_delegated_codex_review_only_reads_the_credential_and_turns_evidence(bac
         }
         for token, turn in [(other, "turn"), (writer, "different")]:
             assert _mcp_result(client, token, "memory_codex_review_evidence", **{**args, "turn_id": turn})["isError"]
+
+
+def test_usage_accounting_failure_does_not_reject_a_valid_request(control, tmp_path, monkeypatch):
+    control.create_space("alpha", "Alpha", "sqlite", {"db_path": str(tmp_path / "a.db")})
+    _, token = control.create_token("alpha", "client", ["read"])
+    app = build_app({"control": {"sqlite": {"db_path": str(control.path)}}})
+
+    def locked(self, plaintext):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ControlStore, "record_use", locked)
+    with TestClient(app) as client:
+        response = client.post(
+            "/mcp/",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+    assert response.status_code == 200

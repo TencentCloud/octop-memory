@@ -41,7 +41,7 @@ def _run_script(script: str, *, suffix: str, env: dict[str, str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="octop-memory-harness",
-        description="把本机终端（Claude Code / Codex / Cursor / Kiro / DSH）接到 octop-memory MCP。",
+        description="把本机终端（Claude Code / Codex / Cursor / Kiro / DSH / Antigravity）接到 octop-memory MCP。",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

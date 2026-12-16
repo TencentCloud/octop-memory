@@ -25,6 +25,7 @@ is the simplest correct primitive.
 from __future__ import annotations
 
 import concurrent.futures
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -74,6 +75,27 @@ def with_deadline[T](
             return future.result(timeout=budget_ms / 1000.0)
         except concurrent.futures.TimeoutError as exc:
             raise TimeoutExceededError(stage=stage, budget_ms=budget_ms) from exc
+
+
+# A timed-out embedding HTTP call may continue until its transport timeout.
+# Reserve a bounded slot before submission so concurrent recalls never queue stale requests.
+_VECTOR_WORKERS = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="memory-vector")
+_VECTOR_SLOTS = threading.BoundedSemaphore(4)
+
+
+def vector_with_deadline[T](fn: Callable[[], T], budget_ms: int) -> T:
+    if budget_ms <= 0 or not _VECTOR_SLOTS.acquire(blocking=False):
+        raise TimeoutExceededError("vector", budget_ms)
+    try:
+        future = _VECTOR_WORKERS.submit(fn)
+    except BaseException:
+        _VECTOR_SLOTS.release()
+        raise
+    future.add_done_callback(lambda _: _VECTOR_SLOTS.release())
+    try:
+        return future.result(timeout=budget_ms / 1000)
+    except concurrent.futures.TimeoutError as exc:
+        raise TimeoutExceededError("vector", budget_ms) from exc
 
 
 @dataclass

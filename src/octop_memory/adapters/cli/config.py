@@ -65,7 +65,9 @@ def get_memory(ctx: click.Context) -> Memory:
     else:
         backend_config = {}
 
-    return Memory(namespace=namespace, backend=backend, backend_config=backend_config)
+    return Memory(
+        namespace=namespace, backend=backend, backend_config=backend_config, embedding_config=ctx.obj.get("embedding")
+    )
 
 
 # --- CLI Commands ---

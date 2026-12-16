@@ -66,7 +66,8 @@ The continued Stop sends a completion receipt through `memory_capture`. Overview
 `last_codex_review` from eligible user events, the matching receipt and submitted quote candidates.
 `last_extract_run` continues to describe server extraction.
 `tests/` contains behavior tests, `evals/recall/` synthetic evaluation, and `examples/basic_usage.py` a public-API
-example of temporary-database writes, trees, and prompt recall. `scripts/` contains builds, deployments,
+example of temporary-database writes, trees, and prompt recall. The [decision walkthrough](../../examples/decision_conflict_walkthrough.py)
+traces an explicit `replace_atom()` correction through recall, the original RawEvent, and the edit Journal. `scripts/` contains builds, deployments,
 real-host E2E, and maintenance launchers; deployments are not substitutes for unit tests.
 
 Codex delegated review (`OCTOP_CODEX_EXTRACTION=octop`) captures user evidence through the existing MCP and queues event IDs for the configured Octop review endpoint. The host uses `memory_codex_review_evidence` to verify the credential, space, turn and eligible source before calling its selected model. `memory_propose` validates each assertion's exact quote and uses the same transactional reconciliation as native review. Native review obtains policy and matching target IDs with `memory_codex_related`. Targets come from the same credential in the same space. Matching uses scoped attributes, values and target versions. Repetition appends evidence to the existing candidate and active atom. Explicit changes supersede a confirmed atom or retire an older draft. A conflicting suggestion leaves the old value active until a reviewer decides. Each turn receipt records the resulting IDs, including merges.
@@ -89,6 +90,22 @@ Automatic injection is atom-only; Runtime raw/host-file configuration does not w
 Tool search retains its multi-source policies and file sources.
 
 ## Memory configuration
+
+Antigravity uses the terminal installer for explicit MCP tools. Global registration uses Streamable HTTP; project registration starts a private stdio relay. The serving process owns embedding configuration for both transports.
+
+### Optional embedding configuration
+
+`embedding.enabled` defaults to false. Python accepts the section via `Memory(embedding_config=...)`.
+The CLI and standalone MCP SpaceRegistry pass the same section. Required fields are `model` and positive
+`dimensions`. The OpenAI-compatible `base_url` defaults to `https://api.openai.com/v1`. `api_key_env`
+defaults to `OPENAI_API_KEY`. The local Chroma `directory` defaults to `~/.octop-memory/chroma`.
+`revision` defaults to `"1"`. Store identity, model endpoint, name, dimension and revision select the collection.
+`min_similarity` is a cosine floor in [-1,1], default 0.75. `query_budget_ms` defaults to 1500 for the vector stage of an explicit tool search. Tool search adds this allowance to its
+200 ms lexical budget. Automatic prompt recall and host prefetch still clamp the vector stage to the remaining
+200 ms total budget. `timeout_seconds` defaults to 3 for the HTTP call itself.
+Reopen instances to apply settings. Inspect or reconcile with `db sync-embeddings`. Both SQL backends
+provide keyset scans and defer projection I/O until the outer transaction commits.
+[Setup and maintenance](../integrations.md#atom-embeddings)
 
 ### Recall threshold and result limits
 
@@ -138,7 +155,8 @@ LLM settings. The other rows below describe the embedded runtime. Consult the
 | `capture.include_roles`, `capture.min_message_chars`, `capture.skip_memory_echo` | `["user", "assistant"]`, `12`, `true` | Select eligible roles, set a minimum visible length (CJK-weighted), and skip messages containing recall-injection markers. |
 | `capture.include_tool_calls`, `capture.include_tool_results`, `privacy.store_tool_payloads` | All `false` | Keep tool-call fields, admit tool results, and retain tool payloads respectively. The standalone MCP loads the server capture/privacy sections at startup. Structured `tool_result` takes precedence over legacy payload roles. Capturing tool results also requires `tool` in `include_roles`. |
 | `privacy.redact_secrets`, `privacy.redact_patterns`, `privacy.store_raw_content` | `true`, `[]`, `true` | Apply built-in secret redaction, add regex patterns, and choose whether captured events retain raw text. These affect subsequent captures. |
-| `extraction.max_candidates`, `extraction.max_tokens` | `20`, `null` | Candidate budget and completion-token cap for the runtime extractor. A positive token cap overrides its built-in budget of 2,048 tokens. |
+| `extraction.reasoning` | `inherit` | Stage preferences or explicit adapter-supported controls. See [host configuration](../integrations.md#extraction-budgets). |
+| `extraction.max_candidates`, `extraction.max_tokens` | `20`, `null` | Candidate count and completion budget. Omit the key or use `null` or `"auto"` for adaptive planning. Positive integers set a ceiling. |
 | `extraction.keep_rules`, `extraction.skip_rules` | Both `null` | Optional text for the extractor describing what to retain or skip. Each rule is trimmed to 2,000 characters. |
 | `extraction.promote`, `extraction.regen_pages`, `extraction.page_regen_limit` | `true`, `true`, `5` | Run candidate promotion and regenerate up to five dirty pages by default. Explicit extract arguments override the two switches. Python `MemoryService.extract()` supplies both switches. |
 
@@ -266,7 +284,35 @@ Hosts can check `MemoryService.supports_extraction_rules` before forwarding `ext
 Defaults split at **100 events** and **20,000 estimated characters**: body length plus 200 characters per event,
 not a strict serialized-prompt character/token limit. A single oversized event gets its own batch and is not truncated/dropped.
 Constructor arguments can override the limits; they are not currently host JSON settings.
-Merge candidates, warnings, cap_warning, and llm_calls across batches; the first failed batch stops the pass with `failure_reason`.
+`ports/llm/budget.py` selects the completion budget for each Candidate and Episode batch.
+Automatic mode starts at 2,048 for up to 2,048 event characters, adding 1,024 for each doubling
+of the input range up to 6,144. Each live client holds at most 64 route/stage/size/reasoning buckets with
+32 numeric observations per bucket. Four measured completions enable P95 × 1.25 with a floor
+of 1,024. An explicit truncation in the last eight observations raises the target to at least
+twice that attempted limit. Client disposal or process restart discards the samples. No text is stored.
+A configured positive limit bypasses training and growth. Automatic requests are capped at 8,192
+when output capacity is unknown, or 16,384 with known capacity. A model's smaller limit and the
+estimated remaining context always take precedence when supplied. These bounds apply per request.
+
+When all reported output tokens went to reasoning, the built-in handler stops without splitting. On other explicit length stops, a root batch can double its limit once if its retry budget allows.
+Candidate JSON repair and growth share the same retry allowance. A host opting into
+`supports_extraction_budget` receives the plan via `extraction_budget`, resolves each actual route,
+calls `plan` with its constraints, reports `success` or `truncated` and charges growth against
+its transport retry limit. Legacy clients receive ordinary integer `max_tokens`. Generic clients
+may expose `last_usage.completion_tokens` for calibrated samples.
+`pipeline/_length_recovery.py` splits after unresolved truncation or an input preflight failure.
+The OpenAI-compatible transport raises `LLMOutputLimitError` before parsing a partial completion or retrying
+a gateway length error. Adapters can raise this `LLMClientError` subclass directly. Legacy explicit length
+signals are recognized, but a parse error alone does not identify truncation.
+Regenerate inputs from ordered RawEvents, splitting on event boundaries first, then within a single text
+of at least 256 characters. Keep the original ID and timestamp, and validate each response against its own inputs.
+Each stage shares 15 split operations per extraction pass, up to depth four per initial batch. Each split
+adds at most two child attempts, each with its usual parse policy. `CandidateExtractor(max_retries=0)` also
+disables candidate growth and splitting. The Octop adapter disables both when host retries are zero.
+Merge successful children in order, retaining warnings and call counts (including failed parents).
+The Episode count cap also applies to the merged result of the original call. An
+unresolved child discards that subtree and stops the pass with `failure_reason`. A valid `__cap_warning__`
+is a model-reported candidate count cap and does not trigger recovery.
 
 Runtime reads at most 10,000 session raw events per call, then excludes extracted IDs.
 Backend meta persists `extracted_ids/v1/<session>`; the in-memory LRU holds at most 16 sessions.
@@ -276,8 +322,9 @@ Candidate/strict-cursor write failures roll back together. Model failures do not
 a later retry reruns this pass's input rather than persisting successful batches individually.
 
 These cursor/transaction guarantees belong to Runtime/Service/Bridge `extract`.
-Low-level `extract_session(..., persist=True)` stores returned candidates without an incremental cursor
-or rejecting partial candidates carrying `failure_reason`; its failure semantics differ.
+Low-level `extract_session` returns no candidates and persists nothing on a failed pass. Backfill
+counts actual extraction attempts and skips promotion of a failed session, leaving it eligible for a retry.
+This helper has no incremental cursor. Backfill throttles session starts, not individual model calls.
 
 Promotion, page regeneration, and Episode extraction follow the candidate/cursor commit, outside that transaction.
 The cursor certifies candidate extraction, not every downstream stage. Pending candidates can resume through promote.
@@ -374,15 +421,35 @@ Harness uses scheduled SQLite cleanup with `skip_pending=True`, leaving checkpoi
 For root-only threads Harness also supplies its messages reducer. A retained boundary with only a message
 dependency can store a full DeltaChannel snapshot in the pruning transaction. The boundary keeps its ID,
 metadata and writes. The planner keeps dependencies for other channels and unrecognized checkpoint formats.
-PostgreSQL stores the message seed in the native versioned blob table and holds a transaction-level writer
-reservation while applying a thread's plan. Consistent PG replay handles a reader that fetched the retained
+PostgreSQL stores the message seed in the native versioned blob table and reserves existing checkpoint, blob
+and write rows for the target thread with NOWAIT before replanning in the apply transaction. Other threads
+can keep writing; preventing new target-thread inserts remains the host activity/offline contract. Consistent PG replay handles a reader that fetched the retained
 boundary before it was detached. PostgreSQL releases blob versions only when every surviving checkpoint
 in that namespace has stopped referencing them. Retained branches that can reuse an integer message
-version keep their replay ancestry.
+version keep their replay ancestry. PostgreSQL uses the native saver to generate branch-safe versions
+for new writes. Its compatibility adapter normalizes legacy integer versions for LangGraph comparisons
+while preserving their original stored blob keys.
 The PostgreSQL dispatcher requires an explicit caller-verified thread ID and offline confirmation for writes.
-Scheduled maintenance has neither an ownership source nor a cross-host pause and skips PG pruning.
+Generic scheduled maintenance has no ownership source and still skips PG pruning. A host with verified thread IDs can
+coordinate synchronous graph operations with `Memory.checkpoint_activity(thread_id)`, asynchronous operations
+with `Memory.acheckpoint_activity(thread_id)`, and try-exclusive
+`Memory.checkpoint_maintenance(thread_id)` across preview, thread-scoped backup, and apply. The storage implementation
+lives in `postgres_checkpoint_coordination.py`; locks use the actual saver schema plus thread ID, independent of
+memory namespace. Every writer must participate. Activity scopes share one separate session per process/configuration
+while active, with no saver pool checkout across a turn; maintenance uses a separate short-lived session. Each
+participating saver I/O takes a short shared transaction guard before validating the activity session, fencing
+stale graph reads/writes after connection loss. Async saver workers settle before cancellation reaches the host.
+Preview, thread-scoped backup and pruning reuse the exclusive maintenance connection in its owning context,
+so connection failure aborts maintenance. Thread-scoped backup statements time out after 30 seconds. SQLite
+coordinates the same activity and maintenance methods with `sqlite_checkpoint_coordination.py`: an in-process
+gate, then a reference-counted sidecar file lock, then the saver connection. Maintenance never waits and never
+upgrades a shared lease. Non-cooperating writers are outside this protocol. The backend-neutral
+`storage/checkpoint_activity.py` token tracks accepted asynchronous saver workers on both backends. Scope exit
+stops admission, drains its accepted workers and marks the token ended; inherited late child tasks fail closed.
+Async generator pulls and close must share the owning execution context.
 Opt-in subgraph removal preserves threads with stable or unrecognized namespaces and checks the reconstructed
-root reply when the caller supplies a messages DeltaChannel.
+root reply when the caller supplies a messages DeltaChannel. SQLite can snapshot that messages channel even when
+completed task subgraphs will be removed. Other incremental channels keep their replay ancestors.
 
 Each SQLite backend has one connection and a reentrant lock across complete SQL/results, transactions, maintenance, and close.
 Failed standalone writes roll back; close waits for operations and never reopens. Different backends have independent locks;

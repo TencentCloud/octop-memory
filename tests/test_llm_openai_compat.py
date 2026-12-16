@@ -13,7 +13,7 @@ from urllib import error
 
 import pytest
 
-from octop_memory.ports.llm._protocol import LLMClientError
+from octop_memory.ports.llm._protocol import LLMClientError, LLMOutputLimitError
 from octop_memory.ports.llm.openai_compat import OpenAICompatClient
 
 
@@ -195,3 +195,33 @@ class TestFromConfig:
     def test_missing_model_raises(self) -> None:
         with pytest.raises(LLMClientError):
             OpenAICompatClient.from_config({"endpoint": "https://x/v1"})
+
+
+@pytest.mark.parametrize("message", [{"content": '{"candidates":[]}'}, {"content": None}, {}])
+def test_length_precedes_content_and_json_validation(monkeypatch: pytest.MonkeyPatch, message: dict) -> None:
+    raw = json.dumps({"choices": [{"finish_reason": "length", "message": message}]}).encode()
+    fake = _FakeUrlopen([io.BytesIO(raw)])
+    monkeypatch.setattr("octop_memory.ports.llm.openai_compat.request.urlopen", fake)
+    with pytest.raises(LLMOutputLimitError, match="finish_reason=length"):
+        _client().call_llm("p", response_format="json")
+    assert len(fake.requests) == 1
+
+
+def test_gateway_length_does_not_retry_identical_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = io.BytesIO(b'{"error":{"message":"structured output incomplete (finish_reason=length)"}}')
+    fake = _FakeUrlopen([error.HTTPError("https://api.example.com", 502, "gateway", {}, body)])
+    monkeypatch.setattr("octop_memory.ports.llm.openai_compat.request.urlopen", fake)
+    with pytest.raises(LLMOutputLimitError):
+        _client().call_llm("p")
+    assert len(fake.requests) == 1
+
+
+def test_completion_usage_is_numeric_and_cleared_between_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {"choices": [{"message": {"content": "ok"}}], "usage": {"completion_tokens": 150, "other": "omit"}}
+    fake = _FakeUrlopen([io.BytesIO(json.dumps(payload).encode()), _ok_response()])
+    monkeypatch.setattr("octop_memory.ports.llm.openai_compat.request.urlopen", fake)
+    client = _client()
+    assert client.call_llm("hello") == "ok"
+    assert client.last_usage == {"completion_tokens": 150}
+    client.call_llm("again")
+    assert client.last_usage == {}

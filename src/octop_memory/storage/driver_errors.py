@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from functools import cache
+from http.client import HTTPException
 
 try:
     import psycopg
@@ -50,15 +52,19 @@ def _optional_error(module: str, name: str) -> tuple[type[BaseException], ...]:
 
 
 # Optional vector clients. Absent when the extra is not installed.
-VECTOR_ERRORS: tuple[type[BaseException], ...] = (
-    *DRIVER_ERRORS,
-    ValueError,
-    KeyError,
-    IndexError,
-    LookupError,
-    UnicodeError,
-    json.JSONDecodeError,
-    *_optional_error("chromadb.errors", "ChromaError"),
-    *_optional_error("qdrant_client.http.exceptions", "UnexpectedResponse"),
-    *_optional_error("qdrant_client.http.exceptions", "ResponseHandlingException"),
-)
+@cache
+def vector_errors() -> tuple[type[BaseException], ...]:
+    """Load optional client exceptions only on a failed vector operation."""
+    return (
+        *DRIVER_ERRORS,
+        HTTPException,
+        ValueError,
+        KeyError,
+        IndexError,
+        LookupError,
+        UnicodeError,
+        json.JSONDecodeError,
+        *_optional_error("chromadb.errors", "ChromaError"),
+        *_optional_error("qdrant_client.http.exceptions", "UnexpectedResponse"),
+        *_optional_error("qdrant_client.http.exceptions", "ResponseHandlingException"),
+    )

@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import ConnectionPool, PoolClosed
 
 BUSINESS_POOL_SIZE = 8
@@ -38,6 +38,20 @@ class _Entry:
 
 _registry: dict[_Key, _Entry] = {}
 _registry_lock = threading.RLock()
+
+CHECKPOINT_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
+
+
+def resolve_table(conn: _Connection, name: str) -> tuple[str, str] | None:
+    """Return the physical relation selected by this connection's search path."""
+    with conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute(
+            "SELECT n.nspname, c.relname FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.oid = pg_catalog.to_regclass(%s)",
+            (name,),
+        )
+        return cur.fetchone()
 
 
 def _configure_business(conn: _Connection) -> None:
@@ -130,9 +144,9 @@ def acquire_pool(
 
 
 @contextmanager
-def maintenance_connection(dsn: str) -> Iterator[_Connection]:
+def maintenance_connection(dsn: str, *, connect_kwargs: dict[str, Any] | None = None) -> Iterator[_Connection]:
     """VACUUM needs autocommit; share the checkpoint budget for maintenance."""
-    lease = acquire_pool(dsn, purpose="checkpoint")
+    lease = acquire_pool(dsn, purpose="checkpoint", connect_kwargs=connect_kwargs)
     try:
         with lease.connection() as conn:
             yield conn

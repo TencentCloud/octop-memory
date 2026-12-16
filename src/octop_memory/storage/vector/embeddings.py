@@ -29,18 +29,12 @@ Usage example:
 
 from __future__ import annotations
 
+import importlib
 import json
+import math
 import os
 import urllib.request
 from typing import Any, ClassVar
-
-try:
-    from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
-
-    _ST_AVAILABLE = True
-except ImportError:
-    _ST_AVAILABLE = False
-
 
 # ---------------------------------------------------------------------------
 # 1. OpenAI / OpenAI-compatible endpoints
@@ -86,7 +80,8 @@ class OpenAIEmbeddingProvider:
         *,
         model: str = "text-embedding-3-small",
         base_url: str = "https://api.openai.com/v1",
-        timeout: int = 10,
+        timeout: float = 10,
+        vector_size: int | None = None,
     ) -> None:
         self._api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
         if not self._api_key:
@@ -95,6 +90,7 @@ class OpenAIEmbeddingProvider:
                 "Pass it explicitly: OpenAIEmbeddingProvider(api_key='sk-...')\n"
                 "Or set the environment variable: export OPENAI_API_KEY=sk-..."
             )
+        self._size = vector_size if vector_size is not None else self._VECTOR_SIZES.get(model)
         self._model = model
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
@@ -102,7 +98,7 @@ class OpenAIEmbeddingProvider:
     @property
     def vector_size(self) -> int:
         """Return the vector dimension. Defaults to 1536 for unknown models."""
-        return self._VECTOR_SIZES.get(self._model, 1536)
+        return self._size if self._size is not None else 1536
 
     def embed(self, text: str) -> list[float]:
         """Call the OpenAI embeddings API and return the vector."""
@@ -118,7 +114,15 @@ class OpenAIEmbeddingProvider:
         )
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
             data: dict[str, Any] = json.loads(resp.read())
-        return list(data["data"][0]["embedding"])
+        try:
+            values = data["data"][0]["embedding"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError("missing embedding vector in response") from exc
+        if not isinstance(values, list) or (self._size is not None and len(values) != self._size):
+            raise ValueError("embedding response dimension differs from configured vector_size")
+        if not all(type(x) in (int, float) and math.isfinite(x) for x in values) or not any(values):
+            raise ValueError("embedding response must contain a finite nonzero vector")
+        return [float(x) for x in values]
 
     def __repr__(self) -> str:
         return f"OpenAIEmbeddingProvider(model={self._model!r}, base_url={self._base_url!r})"
@@ -229,11 +233,13 @@ class SentenceTransformerEmbeddingProvider:
         *,
         device: str = "cpu",
     ) -> None:
-        if not _ST_AVAILABLE:
+        try:
+            SentenceTransformer = importlib.import_module("sentence_transformers").SentenceTransformer
+        except ImportError as exc:
             raise ImportError(
                 "SentenceTransformerEmbeddingProvider requires sentence-transformers to be installed.\n"
                 "Please run: pip install 'octop-memory[embeddings]'"
-            )
+            ) from exc
         self._model_name = model
         self._model = SentenceTransformer(model, device=device)
 

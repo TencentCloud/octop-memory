@@ -9,7 +9,8 @@ import logging
 import os
 import threading
 import uuid
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,7 +24,9 @@ from octop_memory.storage.backends import (
     SearchIndexMaintenance,
     _Unset,
 )
-from octop_memory.storage.driver_errors import DRIVER_ERRORS, VECTOR_ERRORS
+from octop_memory.storage.checkpoint_activity import ActivityScope, current_scope
+from octop_memory.storage.driver_errors import DRIVER_ERRORS, vector_errors
+from octop_memory.storage.vector.managed import ManagedEmbedding, revision
 from octop_memory.types import (
     ActiveEntity,
     Alias,
@@ -77,6 +80,58 @@ except ImportError:  # pragma: no cover
     _CheckpointerBase = object
 
 
+async def _run_checkpoint_io[T](operation: Callable[..., T], /, *args: Any, _activity: Any = None, **kwargs: Any) -> T:
+    """Settle even a queued saver worker before a cancelled host releases its guard."""
+    if _activity is not None and not _activity.accepting:
+        raise RuntimeError("checkpoint activity scope has ended")
+
+    async def run() -> T:
+        if _activity is None:
+            return await asyncio.to_thread(operation, *args, **kwargs)
+        with _activity.accepted_io():
+            return await asyncio.to_thread(operation, *args, **kwargs)
+
+    worker = asyncio.create_task(run())
+    if _activity is not None:
+        _activity.pending.add(worker)
+        worker.add_done_callback(_activity.pending.discard)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        worker.result()
+        raise
+
+
+async def _drain_checkpoint_activity(scope: Any) -> bool:
+    """Close new admission and settle only this invocation's accepted saver I/O."""
+    scope.accepting = False
+    cancelled = False
+    while scope.pending:
+        # A worker may be done before its discard callback gets a loop turn.
+        # gather(done_tasks) can also finish immediately: remove them here so
+        # the drain cannot spin forever and starve the callbacks it awaits.
+        finished = {worker for worker in scope.pending if worker.done()}
+        for worker in finished:
+            if not worker.cancelled():
+                worker.exception()
+        scope.pending.difference_update(finished)
+        if not scope.pending:
+            break
+        batch = asyncio.gather(*tuple(scope.pending), return_exceptions=True)
+        while not batch.done():
+            try:
+                await asyncio.shield(batch)
+            except asyncio.CancelledError:
+                cancelled = True
+        batch.result()
+    return cancelled
+
+
 class Memory(_CheckpointerBase):  # type: ignore[misc]
     """High-level memory interface.
 
@@ -104,10 +159,17 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         *,
         vector_index: VectorIndex | None = None,
         embedding_provider: EmbeddingProvider | None = None,
+        embedding_config: dict[str, Any] | None = None,
     ) -> None:
         if _LANGGRAPH_AVAILABLE:
             super().__init__()
 
+        settings = embedding_config if embedding_config is not None else {}
+        if not isinstance(settings, dict) or not isinstance(settings.get("enabled", False), bool):
+            raise ValueError("embedding config must be an object with a boolean enabled field")
+        enabled = settings.get("enabled", False)
+        if enabled and (vector_index is not None or embedding_provider is not None):
+            raise ValueError("supply either embedding_config or injected vector components")
         self._namespace = namespace
         if isinstance(backend, str):
             self._backend = _resolve_memory_backend(backend, namespace, backend_config or {})
@@ -115,6 +177,17 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             self._backend = backend
 
         # Vector-search enhancement layer (optional)
+        try:
+            self.managed_embedding = ManagedEmbedding.open(self._backend, settings) if enabled else None
+        except BaseException:
+            if isinstance(backend, str):
+                close = getattr(self._backend, "close", None)
+                if close is not None:
+                    close()
+            raise
+        if self.managed_embedding:
+            vector_index = self.managed_embedding.index
+            embedding_provider = self.managed_embedding.provider
         self._vector_index = vector_index
         self._embedding_provider = embedding_provider
 
@@ -123,6 +196,22 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         # the lock keeps concurrent checkpoint calls from opening two pools.
         self._checkpointer_lock = threading.Lock()
         self._checkpointer = self._create_checkpointer()
+
+    def close(self) -> None:
+        """Release the configured projection, checkpoint handles and business backend."""
+        try:
+            if self.managed_embedding is not None:
+                self.managed_embedding.index.close()
+        finally:
+            try:
+                if self._checkpointer_pool is not None:
+                    self._checkpointer_pool.close()
+                elif self._checkpointer is not None:
+                    self._checkpointer.conn.close()
+            finally:
+                close = getattr(self._backend, "close", None)
+                if close is not None:
+                    close()
 
     @property
     def backend(self) -> MemoryBackend:
@@ -283,6 +372,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             if atom is None:
                 continue
             self._backend.deprecate_atom(atom.id, deprecated_at=now)
+            self._drop_atom_vector(atom.id)
             self._backend.bump_entity_atom_count(atom.entity_id, delta=-1)
             self._backend.mark_entity_page_dirty(atom.entity_id, when=now)
             self._backend.append_journal(
@@ -737,6 +827,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             self._backend.save_atom(atom)
             if atom.deprecated_at is None:
                 self._link_atom_to_tree(atom, parent_id=parent_id)
+        if atom.deprecated_at is None:
+            self._index_atom_vector(atom)
 
     def get_atom(self, atom_id: str) -> AtomCard | None:
         return self._backend.get_atom(atom_id)
@@ -777,6 +869,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             for node in self._backend.get_tree():
                 if node.atom_id == old_atom_id:
                     self._backend.delete_node(node.id)
+            self._drop_atom_vector(old_atom_id)
         return updated
 
     def deprecate_atom(
@@ -834,6 +927,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                     note=note or "Atom deprecated without replacement.",
                 )
             )
+        self._drop_atom_vector(atom_id)
         return True
 
     def create_atom(
@@ -1058,7 +1152,6 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 )
             )
         self._index_atom_vector(new_atom)
-        self._drop_atom_vector(old.id)
         logger.info(
             "memory.trigger replace_atom ns=%s old=%s new=%s",
             self._namespace,
@@ -1661,10 +1754,206 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     # Checkpointer delegation (BaseCheckpointSaver protocol)
     # ------------------------------------------------------------------
 
+    def get_next_version(self, current: Any, channel: Any) -> Any:
+        """Use native branch-safe versions on PostgreSQL."""
+        if self._checkpointer_pool is not None or self._is_postgres_backend():
+            self._ensure_checkpointer()
+            return self._checkpointer.get_next_version(current, channel)
+        return super().get_next_version(current, channel)
+
+    @contextmanager
+    def checkpoint_activity(self, thread_id: str) -> Iterator[None]:
+        """Protect a complete graph read/execute/update operation from PG pruning.
+
+        Every host accessing a checkpoint thread must hold this guard from
+        before its first read until its final write, including resume and
+        historical forks. PostgreSQL uses an advisory lock. SQLite uses an
+        in-process gate plus a sidecar file lock shared by every instance of
+        the same file and by other processes running this module. Older hosts
+        and raw saver calls do not take the lease; automatic pruning is not
+        safe while those writers run. Async hosts must enter/exit off the
+        event loop and finish exiting on cancellation. Neither the saver pool
+        nor the SQLite connection is held across yield.
+        """
+        backend = self._postgres_backend()
+        if backend is None:
+            from octop_memory.storage.backends.sqlite_checkpoint_coordination import (
+                acquire_shared,
+                release_lease,
+                sqlite_db_key,
+            )
+
+            db_key = sqlite_db_key(self)
+            if db_key is None:
+                yield
+                return
+            lease = acquire_shared(db_key, thread_id, id(self))
+            try:
+                yield
+            finally:
+                release_lease(lease)
+            return
+        self._ensure_checkpointer()
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import checkpoint_activity
+
+        with checkpoint_activity(backend._dsn, backend._connect_kwargs, thread_id):
+            yield
+
+    @asynccontextmanager
+    async def acheckpoint_activity(self, thread_id: str) -> AsyncIterator[None]:
+        """Guard an async graph and its saver tasks, including cancellation.
+
+        Child tasks inherit a scope token. Exit stops new I/O, drains accepted
+        saver workers, then releases the PostgreSQL or SQLite guard. A late
+        child cannot fall back to unguarded storage after its owner ends.
+        SQLite's guard is the same shared lease as :meth:`checkpoint_activity`;
+        it does not hold the database connection across the turn. Writers that
+        skip the lease are not covered. Keep async generator pulls and close
+        in the same execution context.
+        """
+        backend = self._postgres_backend()
+        context = None
+        sqlite_lease = None
+        if backend is None:
+            from octop_memory.storage.backends.sqlite_checkpoint_coordination import (
+                acquire_shared,
+                sqlite_db_key,
+            )
+
+            scope = ActivityScope((id(self), thread_id))
+            db_key = sqlite_db_key(self)
+            if db_key is not None:
+                held: list[Any] = []
+
+                def _acquire() -> Any:
+                    lease = acquire_shared(db_key, thread_id, id(self))
+                    held.append(lease)
+                    return lease
+
+                try:
+                    sqlite_lease = await _run_checkpoint_io(_acquire)
+                except asyncio.CancelledError:
+                    if held:
+                        from octop_memory.storage.backends.sqlite_checkpoint_coordination import release_lease
+
+                        await _run_checkpoint_io(release_lease, held[0])
+                    raise
+                scope.session = sqlite_lease
+        else:
+            await _run_checkpoint_io(self._ensure_checkpointer)
+            from octop_memory.storage.backends.postgres_checkpoint_coordination import checkpoint_activity
+
+            context = checkpoint_activity(backend._dsn, backend._connect_kwargs, thread_id)
+            try:
+                scope = await _run_checkpoint_io(context.__enter__)
+            except asyncio.CancelledError:
+                await _run_checkpoint_io(context.__exit__, None, None, None)
+                raise
+        with scope.bind():
+            try:
+                yield
+            finally:
+                cancelled = await _drain_checkpoint_activity(scope)
+                if context is not None:
+                    try:
+                        await _run_checkpoint_io(context.__exit__, None, None, None)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                elif sqlite_lease is not None:
+                    from octop_memory.storage.backends.sqlite_checkpoint_coordination import release_lease
+
+                    try:
+                        await _run_checkpoint_io(release_lease, sqlite_lease)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                    scope.active = False
+                else:
+                    scope.active = False
+                if cancelled:
+                    raise asyncio.CancelledError
+
+    def _checkpoint_activity_scope(self, config: Any) -> Any:
+        backend = self._postgres_backend()
+        thread_id = (config or {}).get("configurable", {}).get("thread_id")
+        if backend is None:
+            return current_scope((id(self), thread_id))
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import current_activity_scope
+
+        return current_activity_scope(backend._dsn, backend._connect_kwargs, thread_id)
+
+    @contextmanager
+    def checkpoint_maintenance(self, thread_id: str) -> Iterator[bool]:
+        """Try to reserve a caller-verified thread for backup and retention.
+
+        PostgreSQL yields False when another activity/maintenance guard exists.
+        SQLite does the same when this process, another instance of the same
+        file, or another cooperating process holds the thread's activity lease.
+        When True, keep this scope open across preview, backup and pruning.
+        ``offline=True`` does not create the pause. Callers that cannot take
+        the lease must not run automatic maintenance. Non-cooperating writers
+        are not detected.
+
+        Backup and pruning reuse the exclusive connection, so connection loss
+        aborts maintenance instead of silently continuing without its lock.
+        Offload the complete synchronous scope together from async hosts; do
+        not enter it on one worker and call maintenance from unrelated contexts.
+        """
+        backend = self._postgres_backend()
+        if backend is None:
+            from octop_memory.storage.backends.sqlite_checkpoint_coordination import (
+                release_lease,
+                sqlite_db_key,
+                try_acquire_exclusive,
+            )
+
+            db_key = sqlite_db_key(self)
+            if db_key is None:
+                yield False
+                return
+            lease, _created = try_acquire_exclusive(db_key, thread_id, id(self))
+            if lease is None:
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                release_lease(lease)
+            return
+        self._ensure_checkpointer()
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import checkpoint_maintenance
+
+        with checkpoint_maintenance(backend._dsn, backend._connect_kwargs, thread_id) as acquired:
+            yield acquired
+
     def get_tuple(self, config: Any) -> Any:
         """Get a checkpoint tuple by config. Delegates to internal checkpointer."""
+        with self._checkpoint_operation(config) as saver:
+            return saver.get_tuple(config)
+
+    @contextmanager
+    def _checkpoint_operation(self, config: Any, *, repeatable_read: bool = False) -> Iterator[Any]:
+        """Use a short fenced transaction when a PG activity guard is active."""
+        scope = self._checkpoint_activity_scope(config)
+        if scope is not None:
+            scope.assert_usable()
         self._ensure_checkpointer()
-        return self._checkpointer.get_tuple(config)
+        backend = self._postgres_backend()
+        thread_id = (config or {}).get("configurable", {}).get("thread_id")
+        if backend is None or thread_id is None:
+            yield self._checkpointer
+            return
+        from octop_memory.storage.backends.postgres_checkpoint import CompatiblePostgresSaver
+        from octop_memory.storage.backends.postgres_checkpoint_coordination import guarded_connection
+
+        assert self._checkpointer_pool is not None
+        with guarded_connection(
+            backend._dsn,
+            backend._connect_kwargs,
+            self._checkpointer_pool,
+            thread_id,
+            repeatable_read=repeatable_read,
+        ) as conn:
+            yield self._checkpointer if conn is None else CompatiblePostgresSaver(conn, serde=self._checkpointer.serde)
 
     def get_delta_channel_history(self, *, config: Any, channels: Sequence[str]) -> Any:
         """Replay PostgreSQL ancestry in one consistent read transaction."""
@@ -1673,13 +1962,19 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
         from octop_memory.storage.backends.postgres_checkpoint_retention import read_delta_history
 
-        return read_delta_history(self._checkpointer, config, channels)
+        with self._checkpoint_operation(config, repeatable_read=True) as saver:
+            return read_delta_history(saver, config, channels)
 
     async def aget_delta_channel_history(self, *, config: Any, channels: Sequence[str]) -> Any:
         """Use the same PostgreSQL replay view for async graph readers."""
         if self._checkpointer_pool is None:
             return await super().aget_delta_channel_history(config=config, channels=channels)
-        return await asyncio.to_thread(self.get_delta_channel_history, config=config, channels=channels)
+        return await _run_checkpoint_io(
+            self.get_delta_channel_history,
+            config=config,
+            channels=channels,
+            _activity=self._checkpoint_activity_scope(config),
+        )
 
     def put(
         self,
@@ -1689,8 +1984,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         new_versions: Any,
     ) -> Any:
         """Persist a checkpoint. Delegates to internal checkpointer."""
-        self._ensure_checkpointer()
-        return self._checkpointer.put(config, checkpoint, metadata, new_versions)
+        with self._checkpoint_operation(config) as saver:
+            return saver.put(config, checkpoint, metadata, new_versions)
 
     def put_writes(
         self,
@@ -1700,8 +1995,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         task_path: str = "",
     ) -> None:
         """Persist intermediate writes. Delegates to internal checkpointer."""
-        self._ensure_checkpointer()
-        self._checkpointer.put_writes(config, writes, task_id, task_path)
+        with self._checkpoint_operation(config) as saver:
+            saver.put_writes(config, writes, task_id, task_path)
 
     def list(
         self,
@@ -1712,8 +2007,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         limit: int | None = None,
     ) -> Iterator[Any]:
         """List checkpoints. Delegates to internal checkpointer."""
-        self._ensure_checkpointer()
-        yield from self._checkpointer.list(config, filter=filter, before=before, limit=limit)
+        with self._checkpoint_operation(config) as saver:
+            yield from saver.list(config, filter=filter, before=before, limit=limit)
 
     # ------------------------------------------------------------------
     # Async checkpointer delegation
@@ -1721,8 +2016,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
     async def aget_tuple(self, config: Any) -> Any:
         """Async version of get_tuple. Wraps sync call via asyncio.to_thread."""
-        self._ensure_checkpointer()
-        return await asyncio.to_thread(self._checkpointer.get_tuple, config)
+        return await _run_checkpoint_io(self.get_tuple, config, _activity=self._checkpoint_activity_scope(config))
 
     async def aput(
         self,
@@ -1732,8 +2026,9 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         new_versions: Any,
     ) -> Any:
         """Async version of put. Wraps sync call via asyncio.to_thread."""
-        self._ensure_checkpointer()
-        return await asyncio.to_thread(self._checkpointer.put, config, checkpoint, metadata, new_versions)
+        return await _run_checkpoint_io(
+            self.put, config, checkpoint, metadata, new_versions, _activity=self._checkpoint_activity_scope(config)
+        )
 
     async def aput_writes(
         self,
@@ -1743,8 +2038,9 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         task_path: str = "",
     ) -> None:
         """Async version of put_writes. Wraps sync call via asyncio.to_thread."""
-        self._ensure_checkpointer()
-        await asyncio.to_thread(self._checkpointer.put_writes, config, writes, task_id, task_path)
+        await _run_checkpoint_io(
+            self.put_writes, config, writes, task_id, task_path, _activity=self._checkpoint_activity_scope(config)
+        )
 
     async def alist(
         self,
@@ -1755,9 +2051,9 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         limit: int | None = None,
     ) -> AsyncIterator[Any]:
         """Async version of list. Wraps sync iteration via asyncio.to_thread."""
-        self._ensure_checkpointer()
-        results = await asyncio.to_thread(
-            lambda: builtins.list(self._checkpointer.list(config, filter=filter, before=before, limit=limit))
+        results = await _run_checkpoint_io(
+            lambda: builtins.list(self.list(config, filter=filter, before=before, limit=limit)),
+            _activity=self._checkpoint_activity_scope(config),
         )
         for item in results:
             yield item
@@ -1790,9 +2086,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
     def get_thread_state(self, thread_id: str) -> ThreadState | None:
         """Get the latest state for a thread."""
-        self._ensure_checkpointer()
         config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
-        result = self._checkpointer.get_tuple(config)
+        result = self.get_tuple(config)
         if result is None:
             return None
         ts = result.checkpoint.get("ts")
@@ -1811,17 +2106,21 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         delete support — silently keeping data the caller asked to
         delete is not an acceptable fallback (privacy/retention).
         """
-        self._ensure_checkpointer()
-        if not hasattr(self._checkpointer, "delete_thread"):
-            raise NotImplementedError(
-                f"checkpointer {type(self._checkpointer).__name__!r} does not support "
-                f"delete_thread; thread {thread_id!r} was NOT deleted"
-            )
-        self._checkpointer.delete_thread(thread_id)
+        with self._checkpoint_operation({"configurable": {"thread_id": thread_id}}) as saver:
+            if not hasattr(saver, "delete_thread"):
+                raise NotImplementedError(
+                    f"checkpointer {type(saver).__name__!r} does not support "
+                    f"delete_thread; thread {thread_id!r} was NOT deleted"
+                )
+            saver.delete_thread(thread_id)
 
     async def adelete_thread(self, thread_id: str) -> None:
         """Async version of delete_thread. Wraps sync call via asyncio.to_thread."""
-        await asyncio.to_thread(self.delete_thread, thread_id)
+        await _run_checkpoint_io(
+            self.delete_thread,
+            thread_id,
+            _activity=self._checkpoint_activity_scope({"configurable": {"thread_id": thread_id}}),
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1958,6 +2257,13 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         )
         return leaf
 
+    def _after_vector_commit(self, action: Callable[[], None]) -> None:
+        after_commit = getattr(self._backend, "after_commit", None)
+        if after_commit is None:
+            action()
+        else:
+            after_commit(action)
+
     def _index_atom_vector(
         self,
         atom: AtomCard,
@@ -1975,37 +2281,54 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         if self._vector_index is None:
             return
 
+        def action() -> None:
+            self._write_atom_vector(atom, embedding)
+
+        self._after_vector_commit(action)
+
+    def _write_atom_vector(self, atom: AtomCard, embedding: builtins.list[float] | None) -> None:
+        if self._vector_index is None:
+            return
         vec = embedding
         if vec is None:
             if self._embedding_provider is None:
                 return  # No vector source available, silently skip
             try:
                 vec = self._embedding_provider.embed(atom.assertion)
-            except VECTOR_ERRORS:
+            except vector_errors():
                 # embedding_provider is a user-supplied plugin; its concrete exception
                 # types are unknown. Degrade the vector index, not the caller's write.
                 logger.warning("atom embedding failed for %s", atom.id, exc_info=True)
                 return
 
         payload: dict[str, object] = {
+            "revision": revision(atom.assertion),
             "entity_id": atom.entity_id or "",
             "occurred_at": atom.occurred_at.isoformat(),
             "importance": atom.importance,
             "confidence": atom.confidence,
         }
         try:
-            self._vector_index.upsert(atom.id, vec, payload)
-        except VECTOR_ERRORS:
+            if self.managed_embedding:
+                self.managed_embedding.publish(atom, vec)
+            else:
+                self._vector_index.upsert(atom.id, vec, payload)
+        except vector_errors():
             logger.warning("vector upsert failed for %s", atom.id, exc_info=True)
 
     def _drop_atom_vector(self, atom_id: str) -> None:
         """Remove an atom from the vector index when one is configured."""
         if self._vector_index is None:
             return
-        try:
-            self._vector_index.delete(atom_id)
-        except VECTOR_ERRORS:
-            logger.warning("vector delete failed for %s", atom_id, exc_info=True)
+
+        def action() -> None:
+            assert self._vector_index is not None
+            try:
+                self._vector_index.delete(atom_id)
+            except vector_errors():
+                logger.warning("vector delete failed for %s", atom_id, exc_info=True)
+
+        self._after_vector_commit(action)
 
     def _find_live_duplicate(
         self,
@@ -2287,9 +2610,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             return None
 
         try:
-            from langgraph.checkpoint.postgres import PostgresSaver
-
             from octop_memory.storage.backends.postgres import PostgresMemoryBackend
+            from octop_memory.storage.backends.postgres_checkpoint import CompatiblePostgresSaver
             from octop_memory.storage.backends.postgres_pool import acquire_pool
         except ImportError:
             return None
@@ -2302,7 +2624,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
         pool = acquire_pool(backend._dsn, purpose="checkpoint", connect_kwargs=backend._connect_kwargs)
         try:
-            saver = PostgresSaver(pool)
+            saver = CompatiblePostgresSaver(pool)
 
             def initialize() -> None:
                 saver.setup()

@@ -2,7 +2,7 @@
 
 把本机终端接到 octop-memory MCP 的**客户端侧**安装器与 hooks。独立记忆服务提供
 MCP 接口和 token；这个包负责在 Claude Code / Codex / Cursor / Kiro / DSH 里自动召回、
-会话上报和 MCP 条目注册。
+会话上报和 MCP 条目注册。Antigravity 支持通过 MCP 主动搜索和回读。
 
 ## 快速安装（一行）
 
@@ -44,10 +44,9 @@ octop-memory-harness install \
 - `--project /path/to/repo`：只注册到这个项目（hook 脚本和含 token 的 `config.json` 仍留在用户目录）
 - 卸载：`octop-memory-harness uninstall [--terminals …] [--project …]`
 
-安装器不内置任何凭据：token 由你在运行时传入，写进各终端 hook 目录下权限 `0600` 的
-`config.json`，不会出现在仓库或命令行历史之外的地方。
+安装器不内置任何凭据：token 由你在运行时传入，按接入方式保存在用户目录。带 hook 的终端将凭据保存在本机私有的 `config.json` 中。
 
-## 五个终端
+## 支持的终端
 
 | 终端 | hooks 目录 | 注册位置 | 说明 |
 |------|-----------|---------|------|
@@ -56,8 +55,13 @@ octop-memory-harness install \
 | DSH | — | `~/.dsh/bundles/dsh-octop-memory/` + profile | 原生插件 `dsh-octop-memory`（npm 安装，进程内召回/上报），不装 hook 桥接 |
 | Codex | `~/.codex/hooks/` | `~/.codex/config.toml`，hooks 可沿用现有 `hooks.json` | UserPromptSubmit 召回 + Stop 上报，MCP 开放 `memory_get` 和 `memory_save` |
 | Cursor | `~/.cursor/hooks/` | `~/.cursor/hooks.json` | 同上 |
+| Antigravity | — | 全局或项目 MCP 配置 | 主动搜索与回读 |
 
 DSH 原生插件在独立仓库发布：<https://github.com/ArvinQi/dsh-octop-memory>。
+
+## Antigravity MCP
+
+使用 `octop-memory-harness install --terminals antigravity --url https://<memory-host>/mcp/`，通过环境变量 `OCTOP_MEMORY_TOKEN` 提供空间 token。全局条目写入 `~/.gemini/config/mcp_config.json`。加上 `--project <dir>` 时，项目的 `.agents/mcp_config.json` 登记本机 Python stdio 转发器。转发器从用户目录读取端点和 token，再访问同一个 HTTP MCP。每台机器分别安装。重新打开项目后，使用 `memory_search` 搜索，再把命中的 `path` 传给 `memory_get`。`octop-memory-harness uninstall --terminals antigravity` 使用同样的项目范围卸载。
 
 ## Codex MCP
 

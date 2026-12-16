@@ -54,6 +54,7 @@ class SpaceRegistry:
             namespace=space.space_id,
             backend=space.backend,
             backend_config=space.backend_config,
+            embedding_config=self._config.get("embedding"),
         )
         # Older SQLite files may predate the current raw-search index. Rebuilding
         # on open keeps `memory_search` usable without a manual maintenance step;

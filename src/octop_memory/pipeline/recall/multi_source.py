@@ -34,9 +34,11 @@ from octop_memory.pipeline.recall.timeout import (
     DEFAULT_RAW_BUDGET_MS,
     Stopwatch,
     TimeoutExceededError,
+    vector_with_deadline,
     with_deadline,
 )
-from octop_memory.storage.driver_errors import DRIVER_ERRORS, VECTOR_ERRORS
+from octop_memory.storage.driver_errors import DRIVER_ERRORS, vector_errors
+from octop_memory.storage.vector.managed import revision
 from octop_memory.types import AtomCard, Episode, RawEvent
 
 if TYPE_CHECKING:
@@ -92,8 +94,8 @@ def gather_candidates(
         else query_terms
     )
 
-    def admit(candidate: RerankCandidate) -> bool:
-        if min_token_coverage > 0:
+    def admit(candidate: RerankCandidate, *, semantic: bool = False) -> bool:
+        if min_token_coverage > 0 and not semantic:
             terms = owner_terms if owner is not None and candidate.entity_id == owner else query_terms
             if not candidate.text.strip():
                 return False
@@ -102,14 +104,16 @@ def gather_candidates(
         out.append(candidate)
         return True
 
-    def add_atoms(atoms: Sequence[AtomCard], rank_offset: int) -> None:
+    def add_atoms(atoms: Sequence[AtomCard], rank_offset: int, *, semantic: bool = False) -> None:
         for idx, atom in enumerate(atoms, start=rank_offset):
             if atom.id in seen_atom_ids:
                 continue
-            seen_atom_ids.add(atom.id)
             # Hidden manual duplicates also hide their evidence. An atom
             # rejected only by coverage leaves its original evidence eligible.
-            if duplicates_manual_context(atom, manual_policy, manual_context) or admit(from_atom(atom, rank_index=idx)):
+            if duplicates_manual_context(atom, manual_policy, manual_context) or admit(
+                from_atom(atom, rank_index=idx), semantic=semantic
+            ):
+                seen_atom_ids.add(atom.id)
                 raw_seen_ids.add(atom.quote_event_id)
                 raw_seen_ids.update(atom.raw_event_ids)
 
@@ -193,11 +197,11 @@ def gather_candidates(
             # Vector semantic search (optional enhancement layer).
             # Requires Memory to be configured with vector_index and
             # embedding_provider.
-            vector_budget = min(DEFAULT_ATOM_BUDGET_MS, max(1, stopwatch.remaining_ms))
+            managed = memory.managed_embedding
+            vector_budget = min(managed.query_budget_ms if managed else DEFAULT_ATOM_BUDGET_MS, stopwatch.remaining_ms)
             try:
-                vector_atoms = with_deadline(
+                vector_atoms = vector_with_deadline(
                     lambda: _gather_vector_atoms(memory, parsed, limit=per_source_limit, anchor_ids=entity_anchor_ids),
-                    stage="vector",
                     budget_ms=vector_budget,
                 )
             except TimeoutExceededError:
@@ -206,7 +210,7 @@ def gather_candidates(
             except DRIVER_ERRORS:
                 _log.warning("recall vector gather failed", exc_info=True)
                 continue
-            add_atoms(vector_atoms, rank_offset=per_source_limit)
+            add_atoms(vector_atoms, rank_offset=per_source_limit, semantic=managed is not None)
             stopwatch.split("vector")
             continue
 
@@ -424,22 +428,36 @@ def _gather_vector_atoms(
 
     try:
         query_vec = embedding_provider.embed(parsed.text)
-    except VECTOR_ERRORS:
+    except vector_errors():
         _log.warning("recall vector embed failed", exc_info=True)
         return []
 
     try:
-        atom_ids = vector_index.search(query_vec, limit=limit)
-    except VECTOR_ERRORS:
+        managed = memory.managed_embedding
+        if managed is not None:
+            hits = managed.index.semantic_hits(query_vec, limit, managed.min_similarity)
+        else:
+            hits = [(key, "") for key in vector_index.search(query_vec, limit=limit)]
+    except vector_errors():
         _log.warning("recall vector search failed", exc_info=True)
         return []
 
     atoms: list[AtomCard] = []
-    for atom_id in atom_ids:
+    window = parsed.time_window
+    for atom_id, digest in hits:
         try:
             atom = memory.get_atom(atom_id)
-            if atom is not None:
-                atoms.append(atom)
+            if atom is None or atom.deprecated_at is not None:
+                continue
+            if managed and digest != revision(atom.assertion):
+                continue
+            if anchor_ids and atom.entity_id not in anchor_ids:
+                continue
+            if window and (
+                (window.start and atom.occurred_at < window.start) or (window.end and atom.occurred_at >= window.end)
+            ):
+                continue
+            atoms.append(atom)
         except DRIVER_ERRORS:
             _log.warning("recall vector atom fetch failed for %r", atom_id, exc_info=True)
             continue
