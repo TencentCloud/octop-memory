@@ -9,9 +9,12 @@ Test coverage:
 
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 from octop_memory.core import Memory
 from octop_memory.pipeline.recall.multi_source import gather_candidates
@@ -215,6 +218,30 @@ def test_gather_candidates_vector_source_deduplicates_with_fts(tmp_path: Path) -
     # The same atom should not appear twice.
     source_ids = [c.source_id for c in candidates]
     assert len(source_ids) == len(set(source_ids))
+
+
+def test_chroma_search_returns_empty_when_the_query_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Direct search() callers keep the empty-result fallback on a client error."""
+    from octop_memory.storage.vector import chroma
+
+    collection = MagicMock()
+    collection.get.return_value = {"embeddings": []}
+    collection.query.side_effect = ValueError("Expected where to have exactly one operator")
+    fake_chromadb = MagicMock()
+    fake_chromadb.PersistentClient.return_value.get_or_create_collection.return_value = collection
+    monkeypatch.setattr(chroma, "chromadb", fake_chromadb, raising=False)
+    monkeypatch.setattr(chroma, "_CHROMA_AVAILABLE", True)
+
+    index = chroma.ChromaVectorIndex("ns", persist_directory=str(tmp_path / "chroma"))
+    index.ensure_collection(4)
+    with caplog.at_level(logging.WARNING, logger="octop_memory.storage.vector.chroma"):
+        hits = index.search([1.0, 0.0, 0.0, 0.0], where={"entity_id": "a"})
+
+    assert hits == []
+    collection.query.assert_called_once()
+    assert "chroma query failed" in caplog.text
 
 
 def test_gather_candidates_no_vector_index_vector_source_returns_empty(tmp_path: Path) -> None:
