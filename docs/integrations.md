@@ -6,7 +6,7 @@ Host integration, adapters, and validation for OpenClaw, Hermes, and the termina
 See the [README](../README.md), [CONTRIBUTING](../CONTRIBUTING.md), and [documentation index](README.md)
 for core APIs, development, and navigation.
 
-Read by task: [Python hosts](#python-hosts) · [JSON-RPC bridge](#json-rpc-bridge) · [Terminal clients](#terminal-clients) · [OpenClaw](#openclaw) ·
+Read by task: [Python hosts](#python-hosts) · [JSON-RPC bridge](#json-rpc-bridge) · [Terminal clients](#terminal-clients) · [Windsurf and Cline](#windsurf-and-cline) · [OpenClaw](#openclaw) ·
 [Hermes](#hermes) · [Troubleshooting](#shared-verification-and-troubleshooting) ·
 [Existing installations](#renaming-and-migrating-existing-installations).
 
@@ -162,6 +162,43 @@ Both review modes classify each clause by intent and duration. A standing reques
 The Memory overview shows when Codex delivered a user message, when the review turn finished without a recorded proposal, or how many candidates it submitted. Older hooks can show delivery and submitted candidates. A confirmed zero-proposal result requires a completion receipt from the updated hook. Server extraction has its own timestamp and result.
 
 Host directories, the `config.json` shape, and the page that can be handed to an assistant are in [plugins/harness/README.md](../plugins/harness/README.md) and [AI-SETUP.md](../plugins/harness/AI-SETUP.md).
+
+### Windsurf and Cline
+
+Other MCP-compatible coding clients (such as Windsurf, Cline, or Roo Code) can connect directly to the stateless Streamable HTTP endpoint exposed by `octop-memory serve` (default `http://127.0.0.1:8790/mcp/`; see [SERVER.md](../SERVER.md) for server setup and space tokens). Issue one `omcp_…` token per client installation, send it as `Authorization: Bearer omcp_…`, and omit `X-Octop-Agent-Id` (requests with that header return HTTP 400). Direct MCP connections expose memory tools (`memory_search`, `memory_get`, `memory_save`, etc.) without installing local transcript hooks.
+
+**Windsurf** (`~/.codeium/windsurf/mcp_config.json`, or **Command Palette → `Windsurf: Configure MCP Servers`**):
+
+```json
+{
+  "mcpServers": {
+    "octop-memory": {
+      "serverUrl": "http://127.0.0.1:8790/mcp/",
+      "headers": {
+        "Authorization": "Bearer omcp_…"
+      }
+    }
+  }
+}
+```
+
+**Cline** (`~/.cline/data/settings/cline_mcp_settings.json`, or **MCP Servers → Configure → Configure MCP Servers**):
+
+```json
+{
+  "mcpServers": {
+    "octop-memory": {
+      "type": "streamableHttp",
+      "url": "http://127.0.0.1:8790/mcp/",
+      "headers": {
+        "Authorization": "Bearer omcp_…"
+      }
+    }
+  }
+}
+```
+
+Cline requires `"type": "streamableHttp"` (omitting `type` defaults to legacy SSE). Roo Code and other clients supporting Streamable HTTP use the same `streamableHttp` / `url` / `headers` structure.
 
 ## OpenClaw
 
