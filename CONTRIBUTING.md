@@ -21,7 +21,7 @@ If you are making your first contribution, you do **not** need to learn every in
 
 ## Getting started
 
-Use Python 3.12+, SQLite with FTS5, and uv.
+Use Python 3.12+, SQLite with FTS5, and uv (or open the repository directly in GitHub Codespaces / VS Code Dev Containers via `.devcontainer/devcontainer.json`).
 
 ```bash
 git clone https://github.com/TencentCloud/octop-memory.git

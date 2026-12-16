@@ -1,49 +1,63 @@
 # octop-memory-harness
 
+**English** · [中文](README_CN.md)
 把本机终端接到 octop-memory MCP 的**客户端侧**安装器与 hooks。独立记忆服务提供
 MCP 接口和 token；这个包负责在 Claude Code / Codex / Cursor / Kiro / DSH 里自动召回、
 会话上报和 MCP 条目注册。Antigravity 支持通过 MCP 主动搜索和回读。
 
-## 快速安装（一行）
+Client-side installer and hooks that connect local coding terminals to the **Octop Memory** standalone HTTP MCP service. The server provides the MCP endpoint and per-client tokens; this package installs automatic recall, session capture hooks, and MCP server entries for **Claude Code**, **Codex**, **Cursor**, **Kiro**, and **DSH**.
 
-macOS / Linux：
+## One-line quick install
+
+macOS / Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plugins/harness/install.sh \
   | sh -s -- --url https://<memory-host>/mcp/ --token omcp_…
 ```
 
-Windows PowerShell：
+Windows PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plugins/harness/install.ps1 -OutFile install.ps1
 .\install.ps1 -Url https://<memory-host>/mcp/ -Token omcp_…
 ```
 
-脚本优先用 `uvx`/`pipx`，都没有时用 `python3 -m venv` 建临时环境安装 `octop-memory-harness`，
-token 只在运行时传递，不写进仓库。
+The installer prefers `uvx` or `pipx` and falls back to a temporary `python3 -m venv` to install `octop-memory-harness`. Tokens are passed only at runtime and never written to a repository.
 
-要交给本机 Codex 安装，复制 [一次性接入提示词](./AI-SETUP.md#codex-一次性接入提示词)，再通过本机提供凭据。其他终端的助手接入说明也在同一页。
+To let a local coding agent run the setup for you, copy the prompt in [`AI-SETUP.md`](./AI-SETUP.md) and supply your credentials locally.
 
-## 手动安装
+## Manual installation
 
 ```bash
 pip install octop-memory-harness
-# 或在本仓库里：pip install ./plugins/harness
+# Or from this repository checkout:
+pip install ./plugins/harness
 ```
 
-然后：
+Then run:
 
 ```bash
 octop-memory-harness install \
   --url https://<memory-host>/mcp/ \
-  --token omcp_…                     # 为该接入端签发的空间 token
+  --token omcp_…                     # Space-scoped token issued for this client
 ```
 
-- `--terminals codex`：选择一个终端。每个终端使用自己的 token，分别安装
-- `--project /path/to/repo`：只注册到这个项目（hook 脚本和含 token 的 `config.json` 仍留在用户目录）
-- 卸载：`octop-memory-harness uninstall [--terminals …] [--project …]`
+- `--terminals codex`: install for a specific terminal. Issue a separate token per terminal installation.
+- `--project /path/to/repo`: register MCP/hooks only for a single repository (hook scripts and token `config.json` still live under your user directory).
+- Uninstall: `octop-memory-harness uninstall [--terminals …] [--project …]`
 
+No credentials are baked into the installer: runtime tokens are written to per-terminal `config.json` files with mode `0600` outside any repository.
+
+## Supported terminals
+
+| Terminal | Hooks directory | Registration target | Behavior |
+|---|---|---|---|
+| Claude Code | `~/.claude/hooks-events/` | `~/.claude/settings.json` | `UserPromptSubmit` recall + `Stop` capture |
+| Kiro | `~/.kiro/hooks/` | `~/.kiro/hooks/*.json` | Same as above |
+| DSH | — | `~/.dsh/bundles/dsh-octop-memory/` + profile | Native plugin `dsh-octop-memory` (npm-installed, in-process recall/capture; no hook bridge) |
+| Codex | `~/.codex/hooks/` | `~/.codex/config.toml` (hooks can reuse existing `hooks.json`) | `UserPromptSubmit` recall + `Stop` capture; MCP exposes `memory_get` and `memory_save` |
+| Cursor | `~/.cursor/hooks/` | `~/.cursor/hooks.json` | Same as above |
 安装器不内置任何凭据：token 由你在运行时传入，按接入方式保存在用户目录。带 hook 的终端将凭据保存在本机私有的 `config.json` 中。
 
 ## 支持的终端
@@ -57,43 +71,38 @@ octop-memory-harness install \
 | Cursor | `~/.cursor/hooks/` | `~/.cursor/hooks.json` | 同上 |
 | Antigravity | — | 全局或项目 MCP 配置 | 主动搜索与回读 |
 
-DSH 原生插件在独立仓库发布：<https://github.com/ArvinQi/dsh-octop-memory>。
+The DSH native plugin is published in its own repository: <https://github.com/ArvinQi/dsh-octop-memory>.
 
+## Codex MCP & review modes
 ## Antigravity MCP
 
 使用 `octop-memory-harness install --terminals antigravity --url https://<memory-host>/mcp/`，通过环境变量 `OCTOP_MEMORY_TOKEN` 提供空间 token。全局条目写入 `~/.gemini/config/mcp_config.json`。加上 `--project <dir>` 时，项目的 `.agents/mcp_config.json` 登记本机 Python stdio 转发器。转发器从用户目录读取端点和 token，再访问同一个 HTTP MCP。每台机器分别安装。重新打开项目后，使用 `memory_search` 搜索，再把命中的 `path` 传给 `memory_get`。`octop-memory-harness uninstall --terminals antigravity` 使用同样的项目范围卸载。
 
 ## Codex MCP
 
-安装器注册 Streamable HTTP MCP。`http_headers_helper` 从权限为 `0600` 的本机 hook 配置读取凭据，TOML 只保存端点和辅助命令。Agent 可用 `memory_get` 展开召回结果附带的 `path`，也可用 `memory_save` 保存用户明确要求记住的信息。
+The installer registers Streamable HTTP MCP. `http_headers_helper` reads credentials from the `0600` local hook config so `~/.codex/config.toml` only stores the endpoint and helper command. The agent can expand recalled snippet paths with `memory_get` or save explicit facts with `memory_save`.
 
-使用读写 Token 时，安装前可设置 `OCTOP_CODEX_EXTRACTION=codex`。Stop 上报本轮原文后，如果有可引用的用户消息，就让当前 Codex 对话模型续跑一轮，消耗 Codex 模型额度。每轮可以跳过或一次通过 `memory_propose(facts=[...])` 提交 1–3 条有原话依据的事实。每条正文只写一个可独立更新的事实、偏好或决定，另附对应用户消息的 ID 和原文短引。用户明确要求长期保存时仍可用 `memory_save`。设置 `OCTOP_CODEX_EXTRACTION=server` 并重新安装可恢复服务端提取。安装器和服务端都需要支持候选提议。
+With a read/write token, you can set `OCTOP_CODEX_EXTRACTION=codex` before installing. After the `Stop` hook captures the turn, if there are citable user messages, the current Codex conversation model runs one review follow-up (using Codex model quota) and either skips or submits 1–3 evidence-backed facts via `memory_propose(facts=[...])`. Each fact states a single independently updatable fact, preference, or decision with the source message ID and verbatim quote. Explicit `memory_save` remains available. Set `OCTOP_CODEX_EXTRACTION=server` and reinstall to switch back to server-side extraction. Both installer and server must support candidate proposals.
 
-Codex 自提取会先调用 `memory_codex_related`；Octop 代提取从同一服务读取规则和相关记录。模型逐句判断意图与适用期限，只提交长期事实、偏好或要求。临时指令和纯提问跳过。重复陈述会给同一条记忆追加原话证据。明确改口会替换已确认的旧版，并保留历史；不确定的变更进入待审核。
+Codex self-extraction first calls `memory_codex_related`; Octop-assisted extraction reads rules and related records from the same service. The model evaluates intent and durability sentence by sentence, submitting only long-term facts, preferences, or requirements while skipping transient instructions and pure questions. Repeated statements merge verbatim evidence into the existing memory; explicit reversals replace confirmed facts while preserving history, and uncertain changes enter review.
 
-使用只读凭据时设置 `OCTOP_CODEX_READ_ONLY=1`，仅开放 `memory_get` 并停用会话上报。安装后在「设置 → MCP Servers」重启连接，并用 `/mcp` 检查工具列表。在「设置 → Hooks」或 CLI 的 `/hooks` 审核并信任新钩子。
+For read-only credentials, set `OCTOP_CODEX_READ_ONLY=1` to expose only `memory_get` and disable session capture. After installation, restart the MCP connection under **Settings → MCP Servers** and verify tools with `/mcp`, then review and trust the new hooks under **Settings → Hooks** or `/hooks`.
 
-## DSH 版本兼容
+## DSH compatibility
 
-DSH 原生插件 `dsh-octop-memory` 在 `package.json` 声明 `dsh.engines.dsh` / `peerDependencies`
-（当前 `>= 0.2.0`，已在 `0.2.2-rc.1` 验证）。安装器拉取的版本会带上这个约束，DSH 版本过低时
-插件不会加载，安装日志会提示。
+The native plugin `dsh-octop-memory` declares `dsh.engines.dsh` / `peerDependencies` in `package.json` (currently `>= 0.2.0`, verified on `0.2.2-rc.1`). If your local DSH version is too old, the plugin will not load and the install log will report the constraint.
 
-## 对话记录怎么上报
+## How transcripts are captured
 
-服务端不再解析 transcript。Stop / stop hook 把新的字节交给本地
-`lib/octop_ingest.py`（随安装器一起复制），由它按终端格式解析成
-`user_message` / `assistant_message` 事件，再调用 `memory_capture(events=[...])`：
+The server does not parse client transcripts directly. `Stop` hooks pass newly appended bytes to a local copy of `lib/octop_ingest.py`, which parses terminal-specific JSONL into `user_message` / `assistant_message` events and calls `memory_capture(events=[...])`:
 
-- 解析在客户端完成，服务端只有一条写入路径（`MemoryRuntime.capture`），脱敏、
-  回声保护、长度限制统一生效
-- 增量 offset 存在 hook 目录的 `octop-transcript-state.json`，只在 2xx 后推进
-- 支持 Claude Code / Kiro / Codex / Cursor 四种 JSONL 格式（解析器在
-  `octopmemory_harness/transcript.py`）
+- Parsing runs client-side so the server keeps a single write path (`MemoryRuntime.capture`) with unified secret masking, echo stripping, and length bounds.
+- Incremental byte offsets are stored in `octop-transcript-state.json` inside the hook directory and advance only after an HTTP `2xx` response.
+- Supports Claude Code, Kiro, Codex, and Cursor JSONL formats (implemented in `octopmemory_harness/transcript.py`).
 
-## 配置
+## Configuration
 
-`config.json` 形状（安装器写入）：
+Shape of the installer-managed `config.json`:
 
 ```json
 {
@@ -103,18 +112,18 @@ DSH 原生插件 `dsh-octop-memory` 在 `package.json` 声明 `dsh.engines.dsh` 
 }
 ```
 
-服务端按签发的 token 记录用量。要禁用某个接入端，撤销它的 token，同一空间的其他终端可以继续使用。
+The server tracks usage per issued token. Revoking one client's token disables only that client while other terminals in the same space keep working.
 
-## 验证
+## Verification
 
 ```bash
-# 召回：提问前 hook 会打一行 hits=… http=200
+# Recall: before each prompt, the hook logs hits=… http=200
 tail -f ~/.claude/hooks-events/octop-hook.log
 
-# 上报：Stop 后应看到 imported=N http=200
+# Capture: after Stop, expect imported=N http=200
 tail -f ~/.claude/hooks-events/octop-hook.log
 ```
 
-## 脱敏
+## Sanitization
 
-安装器、hooks 与文档里不包含任何内部域名、员工姓名或实例凭据；token 只在运行时由用户传入。
+Installers, hooks, and documentation contain no internal hostnames, personal identifiers, or credentials; tokens are supplied strictly at runtime by the user.
