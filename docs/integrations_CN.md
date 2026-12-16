@@ -47,6 +47,8 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 `reconcile_manual_documents()`；`manual_context` 则是实际聊天快照，两者不可互相替代。
 公共后台入口从 1.0.3 可用，详细状态与版本校验见 [手动文档治理](agent/PROJECT_MAP.md#manual-document-governance)。
 
+模型报告的冲突在审核前不会停用事实。采纳会原子替换已核对的旧事实，忽略建议则保留旧事实；此修复不会自动恢复旧版本已停用的事实。
+
 ### 提炼预算
 
 适配器支持时，候选、情节、晋升、页面与摘要默认请求关闭推理。宿主可用 `extraction.reasoning` 统一设置，或按阶段覆盖，例如 `{"candidate":"off","episode":"provider_default"}`。

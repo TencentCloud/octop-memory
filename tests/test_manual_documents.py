@@ -66,7 +66,7 @@ def both_backends(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Me
         memory.backend.close()
 
 
-def test_conflict_is_quarantined_and_replacement_is_a_review_candidate(memory: Memory) -> None:
+def test_conflict_remains_active_until_replacement_is_approved(memory: Memory) -> None:
     memory.store("The user prefers English replies.")
     old = memory.list_atoms()[0]
     llm = ManualLLM()
@@ -75,7 +75,7 @@ def test_conflict_is_quarantined_and_replacement_is_a_review_candidate(memory: M
     result = service.reconcile_manual_documents(docs)
     assert result["status"] == "complete"
     assert result["conflicts"] == 1
-    assert memory.get_atom(old.id).deprecated_at is not None
+    assert memory.get_atom(old.id).deprecated_at is None
     assert memory.get_raw(old.quote_event_id) is not None
     candidates = memory.list_candidates(status="conflict")
     assert len(candidates) == 1
@@ -83,12 +83,13 @@ def test_conflict_is_quarantined_and_replacement_is_a_review_candidate(memory: M
     assert candidate.assertion == docs["USER.md"]
     assert candidate.payload["manual_document"] == "USER.md"
     assert candidate.payload["demoted_atom_id"] == old.id
-    assert not recall_for_prompt(memory, "English", raw_policy="always", atom_only=False).snippets
+    assert recall_for_prompt(memory, "English", raw_policy="always", atom_only=False).snippets
     again = service.reconcile_manual_documents(docs)
     assert again["conflicts"] == 1 and llm.calls == 1
     assert len(memory.list_candidates(status="conflict")) == 1
     promote_candidate(memory, {"candidate_id": candidate.id})
     assert [a.assertion for a in memory.list_atoms()] == [docs["USER.md"]]
+    assert not recall_for_prompt(memory, "English", raw_policy="always", atom_only=False).snippets
 
 
 def test_exact_duplicates_are_suppressed_only_with_the_matching_session_context(
@@ -164,7 +165,7 @@ def test_save_persists_without_waiting_for_manual_review(memory: Memory) -> None
     assert len(memory.list_atoms()) == 1
     review = service.review_new_memory()
     assert review is not None and review["conflicts"] == 1
-    assert memory.list_atoms() == []
+    assert [a.assertion for a in memory.list_atoms()] == ["The user prefers English replies."]
 
 
 def test_save_survives_a_broken_review_scheduler(memory: Memory) -> None:
@@ -191,7 +192,7 @@ def test_automatic_promotion_leaves_manual_review_to_the_host(memory: Memory) ->
     assert memory.list_atoms()
     review = service.review_new_memory()
     assert review is not None and review["conflicts"] == 1
-    assert memory.list_atoms() == []
+    assert [a.assertion for a in memory.list_atoms()] == ["The user prefers English replies."]
 
 
 @pytest.mark.parametrize("max_atoms", [7, 20])
@@ -311,7 +312,7 @@ def test_unverified_classification_never_quarantines(memory: Memory, mutation: s
     assert not memory.list_candidates(status="conflict")
 
 
-def test_audit_invalidates_previously_cached_raw_recall(memory: Memory) -> None:
+def test_approval_invalidates_previously_cached_raw_recall(memory: Memory) -> None:
     from octop_memory.pipeline.recall.cache import RecallCache
 
     memory.store("The user prefers English replies.")
@@ -320,6 +321,11 @@ def test_audit_invalidates_previously_cached_raw_recall(memory: Memory) -> None:
         memory, "English", thread_id="t", raw_policy="always", atom_only=False, cache=cache
     ).snippets
     MemoryService(memory, llm=ManualLLM()).reconcile_manual_documents({"USER.md": "The user prefers Chinese replies."})
+    candidate = memory.list_candidates(status="conflict")[0]
+    assert recall_for_prompt(
+        memory, "English", thread_id="t", raw_policy="always", atom_only=False, cache=cache
+    ).snippets
+    promote_candidate(memory, {"candidate_id": candidate.id})
     assert not recall_for_prompt(
         memory, "English", thread_id="t", raw_policy="always", atom_only=False, cache=cache
     ).snippets
@@ -350,7 +356,7 @@ def test_approval_checks_live_documents_even_before_another_audit(memory: Memory
                 "manual_documents": {"USER.md": "The user prefers French replies."},
             },
         )
-    assert memory.list_atoms() == []
+    assert [a.assertion for a in memory.list_atoms()] == ["The user prefers English replies."]
 
 
 def test_partial_audit_continues_without_rechecking_finished_facts(memory: Memory) -> None:
