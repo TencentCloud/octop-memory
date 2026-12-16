@@ -448,6 +448,7 @@ def _recall_for_prompt_impl(
                 "raw_policy": raw_policy,
                 "min_token_coverage": floor,
                 "limit": limit,
+                "total_budget_tokens": total_budget_tokens or DEFAULT_TOTAL_TOKENS,
                 "session_id": session_id or thread_id,
                 "manual_policy": manual_policy,
                 "manual_context": manual_context,
