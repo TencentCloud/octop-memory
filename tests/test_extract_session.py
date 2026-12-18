@@ -9,8 +9,9 @@ from pathlib import Path
 import pytest
 
 from octop_memory.core import Memory
+from octop_memory.operations.migration.backfill import backfill_namespace
 from octop_memory.pipeline.extractor import CandidateExtractor, extract_session
-from octop_memory.ports.llm import MockLLMClient, NoopLLMClient
+from octop_memory.ports.llm import LLMOutputLimitError, MockLLMClient, NoopLLMClient
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 
 
@@ -85,6 +86,39 @@ class TestExtractSession:
         listed = memory.list_candidates(session_id="sess-1")
         assert len(listed) == 1
         assert listed[0].assertion == "decided to use Augment first, NOT replace mode"
+
+    def test_later_truncation_leaves_session_retryable_for_backfill(self, memory: Memory) -> None:
+        _seed_session(memory)
+        ids = [e.id for e in memory.list_raw(session_id="sess-1", limit=10_000)]
+
+        class Client:
+            fail = True
+
+            def call_llm(self, prompt: str, **options: object) -> str:
+                if ids[0] in prompt:
+                    return _candidate_payload_referencing(ids[0], [ids[0]])
+                if self.fail:
+                    raise LLMOutputLimitError()
+                return '{"candidates":[]}'
+
+        client = Client()
+        extractor = CandidateExtractor(llm=client, max_events_per_batch=2)
+        failure = extract_session(memory=memory, extractor=extractor, session_id="sess-1")
+        assert failure.failure_reason and failure.llm_calls == 3
+        assert not memory.list_candidates(session_id="sess-1")
+        assert not failure.candidates
+
+        failed = backfill_namespace(memory, extractor=extractor, rate_limit_per_minute=0)
+        assert failed.sessions_processed == 0 and failed.sessions_skipped == 1
+        assert failed.llm_calls == 2 and "length" in (failed.sessions[0].skipped_reason or "")
+        assert failed.total_promoted == 0 and not memory.list_candidates(session_id="sess-1")
+
+        client.fail = False
+        retried = backfill_namespace(memory, extractor=extractor, rate_limit_per_minute=0, promote=False)
+        assert retried.sessions_processed == 1 and retried.llm_calls == 2
+        assert len(memory.list_candidates(session_id="sess-1")) == 1
+        skipped = backfill_namespace(memory, extractor=extractor, rate_limit_per_minute=0)
+        assert skipped.sessions_skipped == 1 and skipped.llm_calls == 0
 
     def test_no_raw_events_short_circuits(self, memory: Memory) -> None:
         # Empty session — no LLM call.
