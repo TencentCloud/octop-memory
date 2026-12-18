@@ -47,11 +47,10 @@ DEFAULT_PRIVACY_CFG = {
 }
 DEFAULT_EXTRACTION_CFG = {
     "max_candidates": 20,
-    # ``None`` → the extractor's built-in budget
-    # (:data:`octop_memory.ports.llm.DEFAULT_EXTRACT_MAX_TOKENS`). A positive
-    # int caps the extraction / episode completions so a reasoning-heavy
-    # model cannot run past the client read timeout (TencentCloud/Octop#1360).
+    # None / "auto" adapt within model and retry limits. A positive value
+    # fixes the ceiling for both candidate and episode completions.
     "max_tokens": None,
+    "reasoning": "inherit",
     # Optional user/admin retention preferences (TencentCloud/Octop#2963):
     # ``keep_rules`` describes information worth retaining as long-term memory,
     # ``skip_rules`` describes information to ignore. ``None`` leaves the

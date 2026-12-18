@@ -5,14 +5,18 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Writes, extraction, and review
 
+- An adapter can omit or ignore reasoning controls. Without usage details a length stop still triggers normal bounded recovery. Verify the actual route, usage and elapsed time.
 - The 20,000-character extraction budget estimates content plus overhead; it is not a strict prompt/token limit.
-  An oversized event still forms its own batch and can exceed model limits. Runtime reads at most 10,000 session
-  raw events per call, not necessarily all history. Any model-batch failure prevents all candidate/cursor commits
+  Context preflight depends on host estimates and declared model limits. Missing or inaccurate hints
+  can still allow a rejected request. Automatic budgets are per request, so retries and splitting can
+  increase total token spend and latency. History is process-local. Only explicit length stops trigger growth. A fixed prompt, reasoning overhead, or an indivisible short input can exhaust the budget
+  even after splitting. Fragment boundaries can separate context. Runtime reads at most 10,000 session
+  raw events per call, not necessarily all history. Any unrecovered candidate batch prevents all candidate/cursor commits
   for that pass, so retries can repeat model cost. Promotion, pages, and Episodes run after that commit;
   the cursor is not an all-stages-success marker. See extraction checks in TEST_MATRIX.
-- Low-level `extract_session(..., persist=True)` persists returned partial candidates without checking the overall
-  `failure_reason` and does not maintain the Runtime cursor. Hosts needing incremental rollback semantics use
-  Service/Bridge extract; direct extractor callers inspect the result before persisting it.
+- Low-level `extract_session` discards partial candidates after failure but has no incremental cursor.
+  Direct `CandidateExtractor.extract` callers must check `failure_reason` before saving any results.
+  Backfill skips sessions with existing candidates by default, including partial rows saved by older versions.
 - EntityPage revision protection depends on every writer maintaining mutation_version. Upgrade all writing processes;
   old processes or direct SQL bypassing revisions/dirty invalidation do not have the same guarantee.
   Legacy page APIs without a version condition retain their old backend call form. Custom backends used for automatic
