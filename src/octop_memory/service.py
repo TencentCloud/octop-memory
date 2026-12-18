@@ -56,6 +56,8 @@ class MemoryService:
 
     # Hosts can feature-detect rule support during independent package upgrades.
     supports_extraction_rules = True
+    supports_adaptive_extraction = True
+    supports_memory_reasoning = True
 
     def __init__(
         self,

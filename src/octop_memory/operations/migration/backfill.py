@@ -11,10 +11,8 @@ Workflow::
     promote_candidates(...)                  ← M2 promotion
       ↓ atoms + entities + journal
 
-D48-B rate limiting: cap LLM calls per minute via a sliding-window
-counter. Each ``extract_session`` makes exactly **1 LLM call**, so the
-effective cap = sessions/minute. Default 30/min — well below typical
-host LLM hard caps (60/min for OpenAI tier-1, 100/min for Anthropic).
+The sliding window limits session starts. A session may require multiple
+calls for separate batches, length recovery, JSON repair and promotion.
 
 Resumability: a ``--resume-from <session_id>`` flag lets the user
 pick up from an interrupted run; we sort sessions by their earliest
@@ -46,7 +44,7 @@ _LOG = logging.getLogger(__name__)
 
 
 DEFAULT_RATE_LIMIT_PER_MINUTE = 30
-"""D48-B: max LLM calls per 60-second sliding window. Override via
+"""D48-B: max session starts per 60-second sliding window. Override via
 :func:`backfill_namespace`'s ``rate_limit_per_minute`` argument."""
 
 
@@ -74,8 +72,7 @@ class BackfillSummary:
     total_candidates: int = 0
     total_promoted: int = 0
     llm_calls: int = 0
-    """One LLM call per processed session under the current extractor;
-    update if extractor calling pattern changes."""
+    """Reported extraction attempts (including failures) and promotion calls."""
 
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -203,7 +200,17 @@ def backfill_namespace(
             summary.sessions_skipped += 1
             continue
 
-        summary.llm_calls += 1
+        summary.llm_calls += result.llm_calls
+        if result.failure_reason is not None:
+            summary.sessions.append(
+                SessionResult(
+                    session_id=session_id,
+                    raw_event_count=raw_count,
+                    skipped_reason=f"extractor_error: {result.failure_reason}",
+                )
+            )
+            summary.sessions_skipped += 1
+            continue
         candidates = list(result.candidates)
         promoted = 0
         if promote and candidates:

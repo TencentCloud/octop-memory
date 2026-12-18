@@ -229,7 +229,7 @@ def migrate_cmd(
     "rate_limit",
     default=f"{DEFAULT_RATE_LIMIT_PER_MINUTE}/min",
     show_default=True,
-    help="Max LLM calls per minute. Format: 'N/min'. Set '0/min' to disable.",
+    help="Limit session starts, e.g. '30/min' or '0/min' to disable. A session may use multiple LLM calls.",
 )
 @click.option(
     "--dev-llm",

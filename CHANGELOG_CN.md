@@ -6,15 +6,31 @@
 
 ## [Unreleased]
 
-### 新增
-
-- Antigravity 可以通过 MCP 搜索记忆空间，并按命中路径回读 Atom。终端安装器支持全局和项目级注册。
-- Python、CLI 和独立 MCP 服务可配置 OpenAI 兼容的 embedding 端点及持久化 Chroma，启用 Atom 语义搜索。可用 `db sync-embeddings` 为 SQLite 或 PostgreSQL 中的存量 Atom 补建索引。
-- 新增 [SQLite 决策更新示例](examples/decision_conflict_walkthrough.py)，演示如何替换已有决定、召回当前决定，并通过原始证据和编辑历史追溯变更（#82、#98，感谢 @mig-builds）。
-
 ### 修复
 
 - 终端 hooks 按声明的 JSON/SSE 格式关联当前请求的回复，支持通知、空事件和多行消息；注释、畸形消息、缺失或不匹配的请求 ID 及 RPC/工具错误均不会错误推进两条上传路径的已保存进度。
+
+## [1.0.9] - 2026-12-16
+
+### 新增
+
+- Antigravity 可通过 MCP 搜索记忆并按路径回读命中的 Atom。终端安装器支持全局和项目级注册（#112）。
+- Python、CLI 和独立 MCP 服务可通过 OpenAI 兼容的嵌入模型和持久化 Chroma 启用 Atom 语义搜索。运行 `db sync-embeddings` 可为 SQLite 或 PostgreSQL 中的存量 Atom 补建索引（#112）。
+- CLI 的 `--json` 可放在 `atom list` 和 `recall` 子命令前后（#84、#94，感谢 @Iamgs05）。
+- [HTTP MCP 快速入门](examples/mcp_server_quickstart.py)演示如何保存、搜索和回读事实（#83、#97，感谢 @sofar-3rd）。[SQLite 示例](examples/decision_conflict_walkthrough.py)演示如何替换决定并追溯原始证据和编辑历史（#82、#98，感谢 @mig-builds）。
+- 新增 18 条中英文召回评测用例，两个已知误召回案例仍由 #85 跟踪（#95，感谢 @Yusyer174）。
+
+### 修复
+
+- MCP 服务写入 SQLite 用量计数失败时记录警告，继续处理已通过认证的请求。无效或已撤销的令牌仍返回 HTTP 401（#105、#106，感谢 @Juanjuanoio 反馈并修复）。
+- SQLite 可在清理旧祖先和已完成的任务子图前，将最新根检查点的消息保存为独立快照，并保留持久化子图和无法识别的子图。两种后端都能识别 DeltaChannel 快照中的最终回复。遇到祖先链断裂、成环或解码失败时，`read_checkpoint_messages` 抛出 `CheckpointMessageError`。`CHECKPOINT_RETENTION_CAPABILITY` 升至 2（#119）。
+- PostgreSQL 从历史检查点创建分支时使用原生版本号，避免消息和文件数据发生键冲突。备份、检查和 VACUUM 按保存器的连接配置定位检查点表（#119）。
+
+### 变更
+
+- `extraction.max_tokens` 留空或设为 `"auto"` 时，候选和情节提炼根据输入大小及近期用量调整输出预算。显式上限仍生效。兼容客户端可通过 `extraction.reasoning` 分阶段控制推理。若截断时模型报告全部输出额度用于推理，内置客户端停止重试该批次（#127）。
+- 收到明确的截断信号后，提炼可拆小批次并在限定次数内重试，保留来源 ID 和输出上限。候选提炼失败时不推进游标，CLI 提炼和历史回填避免写入不完整的会话结果（#126）。
+- 宿主可用 `Memory.checkpoint_activity`、`acheckpoint_activity` 和 `checkpoint_maintenance` 协调检查点访问。维护时通过 PostgreSQL 咨询锁或 SQLite 进程内锁和文件锁跳过忙碌线程。异步取消时等待已接收的写入完成，并拒绝迟到的写入。`backup_postgres_checkpoints(..., thread_id=...)` 可导出单个已核验线程（#119）。
 
 ## [1.0.8] - 2026-12-02
 

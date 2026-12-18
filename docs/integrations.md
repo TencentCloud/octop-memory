@@ -52,6 +52,32 @@ Explicit reconciliation uses `reconcile_manual_documents()`; `manual_context` is
 The public background-review entry point is available from 1.0.3; see
 [manual document governance](agent/PROJECT_MAP.md#manual-document-governance) for statuses/version checks.
 
+### Extraction budgets
+
+On compatible adapters, candidate, episode, promotion, page and digest requests prefer reasoning off.
+Hosts can override `extraction.reasoning` globally or per stage, for example `{"candidate":"off","episode":"provider_default"}`.
+
+Set `supports_memory_reasoning = True` only on an adapter accepting `memory_policy` in `call_llm`.
+Use its `stage` and `requested` after selecting the actual route. Legacy clients receive no new arguments.
+`inherit` and `auto` select task defaults. Manual review, consolidation and dreaming prefer `low` when invoked.
+These preferences do not schedule work. `provider_default` omits the wire control. Explicit `off`, `low`,
+`medium` or `high` require support from the chosen adapter and model. HY4 only exposes enabled (high) and
+disabled (off). Unknown routes use provider defaults for inherited preferences.
+When a length stop reports positive completion tokens entirely consumed by reasoning, the built-in budget
+handler stops that stage without increasing the limit or splitting. The host can change its route or policy
+and retry pending candidates. Missing reasoning telemetry preserves ordinary length recovery. Hosts performing
+their own budget retries need to check usage before increasing their limit.
+
+Python runtime `extraction.max_tokens` accepts `null`, `"auto"` or a positive integer. Check
+`MemoryService.supports_adaptive_extraction` before advertising automatic adjustment.
+In Octop, `extract_max_tokens=0` resets the setting. The host owns model routing, reasoning
+controls and request timeouts. Its adapter can provide model output and context limits.
+Reasoning may consume part of the completion allowance. Explicit length detection permits one
+increase within the retry allowance before bounded splitting. A manual limit never grows.
+A failed candidate pass keeps the cursor unchanged. Episode failures occur after that commit.
+Monitor `last_extract_run.budget_retries`, `batch_splits`, `episode_failed` and `failure_reason`.
+Budget adjustments can increase total cost and latency. They cannot guarantee a valid response.
+
 ## Atom embeddings
 
 Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL). Set the named environment variable to the endpoint's key, or a placeholder for a local endpoint accepting unauthenticated requests. Enabling the feature sends the Atom assertion and search query to that endpoint. Supply the model's actual output dimension. This example uses a multilingual model served on a local OpenAI-compatible endpoint.
