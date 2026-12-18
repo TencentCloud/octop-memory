@@ -6,7 +6,7 @@ already-typed events, so redaction / echo protection / role filters run once on 
 server through ``MemoryRuntime.capture``.
 
 Called by the hook transport (``octop-memory-client.mjs``) for every host; reads the
-hook's ``config.json`` for endpoint and token and prints one JSON line on stdout.
+hook's ``config.json`` or environment connection and prints one JSON line on stdout.
 """
 
 from __future__ import annotations
@@ -72,9 +72,17 @@ SKIP_MARKERS = (
 
 def _config(path: str) -> dict:
     try:
-        return json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
-    except OSError:
-        return {}
+        config = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        config = {}
+    # Match loadConfig() in octop-memory-client.mjs: keep each connection together.
+    if config.get("token"):
+        return config
+    return {
+        "url": os.environ.get("OCTOP_MEMORY_MCP_URL", ""),
+        "token": os.environ.get("OCTOP_MEMORY_MCP_TOKEN", ""),
+        "tokenHeader": os.environ.get("OCTOP_TOKEN_HEADER", "Authorization"),
+    }
 
 
 def _headers(config: dict) -> dict[str, str]:

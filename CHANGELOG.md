@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- Terminal transcript capture now honors environment-only MCP connections, including custom token headers, while keeping installed file credentials and endpoints together.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added
