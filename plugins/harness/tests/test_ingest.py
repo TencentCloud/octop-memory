@@ -117,7 +117,7 @@ def capture_server():
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
             events = body["params"]["arguments"]["events"]
-            response = json.dumps(_ok(len(events))).encode()
+            response = json.dumps({"jsonrpc": "2.0", "id": body["id"], **_ok(len(events))}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(response)))
