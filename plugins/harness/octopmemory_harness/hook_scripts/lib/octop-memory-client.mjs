@@ -201,38 +201,87 @@ export function decompressZstdContainer(buffer) {
   return Buffer.concat(parts);
 }
 
-/** Call one memory MCP tool; returns ``{ok, status, detail, raw}`` (never throws). */
+/** Call one memory MCP tool; network errors propagate to the host hook. */
 export async function callTool(config, name, args, signal) {
   return rpc(config, "tools/call", { name, arguments: args }, signal);
 }
 
-/** One raw JSON-RPC call; returns ``{ok, status, detail, error, raw}`` (never throws). */
+/** Collect only event data, not comments or event metadata. */
+function sseMessages(text) {
+  const events = [];
+  let data = [];
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    if (line === "") {
+      if (data.length) events.push(data.join("\n"));
+      data = [];
+      continue;
+    }
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    if (field === "data") {
+      data.push((colon === -1 ? "" : line.slice(colon + 1)).replace(/^ /, ""));
+    }
+  }
+  if (data.length) events.push(data.join("\n"));
+  return events;
+}
+
+/** Match acknowledgements only after decoding the declared response format. */
+function rpcResponse(text, requestId, mediaType) {
+  let events;
+  if (mediaType === "application/json") events = [text];
+  else if (mediaType === "text/event-stream") events = sseMessages(text);
+  else throw new Error("Unsupported JSON-RPC response content type");
+
+  let globalError = null;
+  for (const event of events) {
+    let message;
+    try {
+      message = JSON.parse(event);
+    } catch {
+      continue;
+    }
+    if (!message || typeof message !== "object" || Array.isArray(message) || "method" in message) continue;
+    const hasResult = "result" in message;
+    const hasError = "error" in message;
+    if (hasResult === hasError) continue;
+    if (message.jsonrpc === "2.0" && "id" in message && message.id === requestId) return message;
+    if (hasError && (!("id" in message) || message.id === null)) globalError = message;
+  }
+  if (globalError !== null) return globalError;
+  throw new Error("Response has no matching JSON-RPC reply");
+}
+
+/** HTTP, RPC and tool failures set ok=false; network errors still propagate. */
 export async function rpc(config, method, params, signal) {
+  const requestId = 1;
   const response = await fetch(config.endpoint, {
     signal,
     method: "POST",
     headers: authHeaders(config),
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }),
   });
+  // Fetch decodes UTF-8 and consumes its optional leading BOM.
   const text = await response.text();
-  let payload = text;
-  for (const line of text.split("\n")) {
-    if (line.startsWith("data: ")) {
-      payload = line.slice(6);
-      break;
-    }
-  }
+  const mediaType = (response.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
   let parsed = {};
+  let error = "";
   try {
-    parsed = JSON.parse(payload.slice(payload.indexOf("{"), payload.lastIndexOf("}") + 1));
+    parsed = rpcResponse(text, requestId, mediaType);
   } catch {
-    // keep the raw body for diagnostics
+    // Keep raw diagnostics without treating an HTTP 200 as an RPC acknowledgement.
+    error = "Invalid or missing JSON-RPC reply";
   }
+  if (Object.prototype.hasOwnProperty.call(parsed, "error")) {
+    error = parsed.error?.message || "JSON-RPC request failed";
+  }
+  if (parsed?.result?.isError === true) error ||= "MCP tool returned isError=true";
+  if (!Object.prototype.hasOwnProperty.call(parsed, "result")) error ||= "Missing JSON-RPC result";
   return {
-    ok: response.ok,
+    ok: response.ok && !error,
     status: response.status,
     detail: parsed?.result?.structuredContent ?? parsed?.result ?? {},
-    error: parsed?.error?.message ?? "",
+    error,
     raw: text,
   };
 }
