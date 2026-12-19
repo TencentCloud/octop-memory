@@ -24,6 +24,7 @@ from octop_memory.storage.backends.checkpoint_retention import (
     select_victim_ids,
     unwrap_messages_snapshot,
 )
+from octop_memory.storage.backends.postgres_checkpoint import CompatiblePostgresSaver
 from octop_memory.storage.backends.postgres_pool import CHECKPOINT_TABLES, maintenance_connection, resolve_table
 from octop_memory.storage.driver_errors import REPORTABLE_ERRORS
 
@@ -116,7 +117,7 @@ def read_delta_history(
     with connection as conn, conn.transaction():
         if pooled:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        reader = PostgresSaver(conn, serde=saver.serde)
+        reader = CompatiblePostgresSaver(conn, serde=saver.serde)
         target = reader.get_tuple(config) if "messages" in channels else None
         if target and target.parent_config is None and target.checkpoint.get(_SNAPSHOT_MARKER):
             # A caller can read the boundary tuple just before it is detached
@@ -409,7 +410,7 @@ def prune_postgres(
         ).fetchone()
         if not tables or not all(tables):
             return None
-        reader = PostgresSaver(conn)
+        reader = CompatiblePostgresSaver(conn)
         try:
             with conn.transaction():
                 if dry_run:

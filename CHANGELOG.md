@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- PostgreSQL chat resumes now stop with `CheckpointMessageError` if a message snapshot still contains the storage marker. Retries no longer write that marker into later checkpoints (#121).
+
 ## [1.0.9] - 2026-12-16
 
 ### Added
