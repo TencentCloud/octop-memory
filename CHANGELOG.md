@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- PostgreSQL JSONL imports now skip existing primary keys by default and continue importing later rows when retrying a partial restore.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added
