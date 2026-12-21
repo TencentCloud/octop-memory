@@ -42,6 +42,7 @@ from octop_memory.pipeline.recall.cache import RecallCache
 from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
+from octop_memory.ports.llm.reasoning import configure_reasoning
 from octop_memory.storage.backends import SearchIndexUpgradeRequired
 from octop_memory.storage.driver_errors import REPORTABLE_ERRORS
 from octop_memory.types import Candidate, RawEvent
@@ -117,6 +118,8 @@ class MemoryRuntime:
         self._config = coerce_runtime_config(config)
         self._llm = llm if llm is not None else _build_llm_client(self._config.llm)
         self._llm_configured = not isinstance(self._llm, NoopLLMClient)
+        if self._llm_configured:
+            self._llm = configure_reasoning(self._llm, self._extraction_cfg().get("reasoning"))
         self._manual_documents_provider = manual_documents_provider
         # session_id → ids of raw events already fed to the extractor.
         # See _MAX_TRACKED_SESSIONS for why this exists.
@@ -621,7 +624,20 @@ class MemoryRuntime:
         swallowed so it can never fail the extraction it is recording.
         """
         promotion = response.get("promotion") or {}
+        stages = [response, response.get("episodes") or {}]
+        recovery = [
+            warning
+            for stage in stages
+            if not stage.get("failure_reason")
+            for warning in stage.get("warnings", [])
+            if warning.startswith(
+                ("output length limit: budget ", "output length limit: split ", "input context limit: split ")
+            )
+        ]
         stats: dict[str, Any] = {
+            "budget_retries": sum(": budget " in item for item in recovery),
+            "batch_splits": sum(": split " in item for item in recovery),
+            "episode_failed": bool(stages[1].get("failure_reason")),
             "session_id": response.get("session_id"),
             "events_considered": response.get("events_considered", 0),
             "events_extracted": response.get("events_extracted", 0),
@@ -656,11 +672,10 @@ class MemoryRuntime:
             name="max_candidates",
         )
         cfg_max_tokens = extraction_cfg.get("max_tokens")
-        max_tokens = (
-            _coerce_positive_int(params.get("max_tokens"), default=int(cfg_max_tokens), name="max_tokens")
-            if cfg_max_tokens is not None
-            else _coerce_positive_int_or_none(params.get("max_tokens"), name="max_tokens")
-        )
+        requested = params.get("max_tokens")
+        if requested in (None, "auto"):
+            requested = cfg_max_tokens
+        max_tokens = _coerce_positive_int_or_none(None if requested == "auto" else requested, name="max_tokens")
 
         events = self._memory.list_raw(session_id=session_id, limit=10_000)
         seen = self._seen_ids_for(session_id)
