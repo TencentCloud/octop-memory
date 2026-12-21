@@ -81,7 +81,7 @@ class ParseResult:
 # JSON extraction — handle code fences and surrounding noise
 # ---------------------------------------------------------------------------
 
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(?=\{)", re.IGNORECASE)
 _YEAR_IN_NAME_RE = re.compile(r"\b(20\d{2}|19\d{2})\b")
 """Regex to detect year numbers in subject.name (signals event-type entity name)."""
 
@@ -102,10 +102,9 @@ def extract_json_blob(raw: str) -> str:
     if not text:
         raise ExtractorParseError("LLM returned empty string")
 
-    # Step 1: strip ``` fences if present.
-    fence_match = _CODE_FENCE_RE.search(text)
-    if fence_match:
-        text = fence_match.group(1).strip()
+    # Let the brace scanner find the end: quoted evidence can contain literal fences.
+    if not text.startswith("{") and (fence_match := _JSON_FENCE_RE.search(text)):
+        text = text[fence_match.end() :]
 
     # Step 2: if there's prose before the first '{', try to crop.
     if not text.startswith("{"):
