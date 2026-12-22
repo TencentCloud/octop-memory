@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- `portable adopt --dry-run` checks for prior migrations without creating the target database or initializing a namespace.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added

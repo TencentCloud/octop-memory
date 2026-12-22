@@ -7,7 +7,7 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Generator, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
@@ -58,6 +58,30 @@ VACUUM still holds an exclusive lock for the whole rewrite; hosts should
 disable writes for that agent while compacting. This only covers short
 overlaps (prune commits, WAL checkpoint).
 """
+
+
+def read_migration_journal(db_path: Path, namespace: str) -> list[JournalEntry]:
+    """Read prior adoptions without bootstrapping the database or namespace."""
+    if str(db_path) == ":memory:":
+        return []
+    try:
+        db_path.stat()
+    except FileNotFoundError:
+        return []
+
+    table = f"{normalize_namespace(namespace)}_journal"
+    # Use a normal read-only connection, not immutable=1: a migration may still be in the WAL.
+    uri = db_path.absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)) as conn:
+        conn.row_factory = sqlite3.Row
+        # A namespace rename can preserve mixed case in the physical table name.
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE", (table,)
+        ).fetchone()
+        if not exists:
+            return []
+        rows = conn.execute(f"SELECT * FROM {table} WHERE action = 'migration_in' ORDER BY timestamp DESC")
+        return [SqliteMemoryBackend._row_to_journal(row) for row in rows]
 
 
 def locked_sqlite_operation[**P, R](
