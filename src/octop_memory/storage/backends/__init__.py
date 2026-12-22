@@ -115,8 +115,14 @@ class MemoryBackend(Protocol):
     Implementations: SqliteMemoryBackend, PostgresMemoryBackend, QdrantMemoryBackend.
     """
 
-    def transaction(self) -> AbstractContextManager[None]:
+    def transaction(self, *, write: bool = False) -> AbstractContextManager[None]:
         """Context manager that wraps multiple writes in a single atomic transaction.
+
+        Pass ``write=True`` when the block reads then writes based on what it
+        read (check-then-insert): SQLite then takes the write lock up front so a
+        concurrent writer waits instead of failing to upgrade a stale read. It
+        only applies to the outermost call, so nested callers must pass it too.
+        PostgreSQL ignores it (it serializes with advisory locks instead).
 
         Usage::
 
@@ -222,14 +228,15 @@ class MemoryBackend(Protocol):
     # Candidates --------------------------------------------------------
 
     def find_duplicate_candidate(self, assertion: str, raw_event_ids: list[str], subject_name: str) -> bool:
-        """Whether this assertion was already promoted for the same events.
+        """Whether this assertion was already stored for the same events.
 
-        Whether a ``promoted`` candidate already has this assertion + subject
-        and the exact same ``raw_event_ids`` set.
+        Whether a candidate in any status except ``extractor_failed`` already
+        has this assertion + subject and the exact same ``raw_event_ids`` set.
 
-        Guards against re-extracting an old raw event after a restart. Only
-        ``promoted`` rows count, so identical ``pending`` content is not
-        silently skipped.
+        Guards against re-extracting an old raw event after a restart or a
+        concurrent retry, and preserves the existing review decision. Call it
+        inside the transaction that inserts, so backends can serialize the
+        check-then-insert (PostgreSQL takes an advisory lock here).
         """
         ...
 

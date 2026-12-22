@@ -28,6 +28,10 @@
 - 收到明确的截断信号后，提炼可拆小批次并在限定次数内重试，保留来源 ID 和输出上限。候选提炼失败时不推进游标，CLI 提炼和历史回填避免写入不完整的会话结果（#126）。
 - 宿主可用 `Memory.checkpoint_activity`、`acheckpoint_activity` 和 `checkpoint_maintenance` 协调检查点访问。维护时通过 PostgreSQL 咨询锁或 SQLite 进程内锁和文件锁跳过忙碌线程。异步取消时等待已接收的写入完成，并拒绝迟到的写入。`backup_postgres_checkpoints(..., thread_id=...)` 可导出单个已核验线程（#119）。
 
+### 修复
+
+- 重复提炼同一批原始事件不再重新打开或重复生成候选。已忽略、待处理和待复核的候选保留原决定，提炼只晋升实际入库的候选；多个进程并发重试同一批事件时，SQLite 和 PostgreSQL 均只入库一次（#27，@16bitOni）。
+
 ## [1.0.8] - 2026-12-02
 
 ### 新增
