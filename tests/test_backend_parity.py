@@ -1130,6 +1130,55 @@ def _make_digest(**overrides: Any) -> DigestRecord:
 # ---------------------------------------------------------------------------
 
 
+class TestImportConflictParity:
+    @pytest.fixture
+    def dump(self, tmp_path: Path) -> Path:
+        from contextlib import closing
+
+        from octop_memory.operations.migration.export import export_namespace
+
+        path = tmp_path / "events.jsonl"
+        with closing(Memory("source", backend_config={"db_path": str(tmp_path / "source.sqlite")})) as source:
+            # Raw events are exported newest first. The conflict must precede a new row.
+            now = _now()
+            source.add_raw_batch(
+                [
+                    _make_raw(id="existing", timestamp=now, content="incoming"),
+                    _make_raw(id="new", timestamp=now - timedelta(seconds=1), content="later row"),
+                ]
+            )
+            export_namespace(source, path, tables=("raw_events",))
+        return path
+
+    @pytest.mark.parametrize("outer_transaction", [False, True])
+    def test_retry_keeps_existing_and_imports_later_rows(
+        self, backend: Any, dump: Path, outer_transaction: bool
+    ) -> None:
+        from contextlib import nullcontext
+
+        from octop_memory.operations.migration.import_ import import_namespace
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        original = _make_raw(id="existing", content="keep me")
+        memory.add_raw_batch([original])
+        with backend.transaction() if outer_transaction else nullcontext():
+            summary = import_namespace(memory, dump)
+            assert summary.errors == []
+            assert summary.skipped == {"raw_events": 1}
+            assert summary.applied == {"raw_events": 1}
+        assert memory.get_raw("existing") == original
+        assert memory.get_raw("new").content == "later row"
+
+    def test_raise_stops_before_later_rows(self, backend: Any, dump: Path) -> None:
+        from octop_memory.operations.migration.import_ import import_namespace
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        memory.add_raw_batch([_make_raw(id="existing")])
+        with pytest.raises(_expect_duplicate(backend)):
+            import_namespace(memory, dump, on_conflict="raise")
+        assert memory.get_raw("new") is None
+
+
 class TestRawEventParity:
     def test_round_trip_preserves_every_field(self, backend: Any) -> None:
         event = _make_raw()
