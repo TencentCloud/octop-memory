@@ -38,7 +38,9 @@ from octop_memory.operations.migration.portable.sources import (
     configured_openclaw_db_path,
     configured_openclaw_namespace,
 )
+from octop_memory.storage.backends.sqlite import read_migration_journal
 from octop_memory.storage.driver_errors import DRIVER_ERRORS, REPORTABLE_ERRORS
+from octop_memory.types import JournalEntry
 
 _PKG_ERRORS: tuple[type[BaseException], ...] = (*REPORTABLE_ERRORS, zipfile.BadZipFile)
 
@@ -85,23 +87,13 @@ def _build_target_namespace(host_kind: str, source_name: str) -> str:
     return f"{prefix}{name}"
 
 
-def _check_already_adopted(target_memory: Memory, source_namespace: str, packed_at: str) -> str | None:
-    """Check whether the target journal already has a migration_in record with the same source_namespace + packed_at.
-
-    Returns the already-migrated timestamp string, or None if not yet migrated.
-    """
-    try:
-        for entry in target_memory.list_journal(limit=10**9):
-            if entry.action == "migration_in":
-                after = entry.after or {}
-                if after.get("source_namespace") == source_namespace and after.get("packed_at") == packed_at:
-                    return entry.timestamp.isoformat() if entry.timestamp else packed_at
-    except DRIVER_ERRORS:
-        logger.warning(
-            "failed to check whether %s was already adopted",
-            source_namespace,
-            exc_info=True,
-        )
+def _check_already_adopted(entries: list[JournalEntry], source_namespace: str, packed_at: str) -> str | None:
+    """Return the timestamp of the latest matching adoption, if any."""
+    for entry in entries:
+        if entry.action == "migration_in":
+            after = entry.after or {}
+            if after.get("source_namespace") == source_namespace and after.get("packed_at") == packed_at:
+                return entry.timestamp.isoformat() if entry.timestamp else packed_at
     return None
 
 
@@ -152,8 +144,6 @@ def _write_migration_journal(
     if dry_run:
         return
     try:
-        from octop_memory.types import JournalEntry
-
         entry = JournalEntry(
             id=f"migration_in_{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}",
             timestamp=datetime.now(UTC),
@@ -291,16 +281,24 @@ def adopt(
     if progress:
         progress(0, -1, "checking")
 
-    # Open the target Memory (dry_run also needs to check the already-migrated state)
-    resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
-    target_memory = Memory(
-        namespace=target_namespace,
-        backend="sqlite",
-        backend_config={"db_path": str(resolved_db_path)},
-    )
+    if dry_run:
+        # Opening Memory would create the database and initialize the namespace.
+        already_at = _check_already_adopted(
+            read_migration_journal(resolved_db_path, target_namespace), source_namespace, packed_at
+        )
+    else:
+        resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
+        target_memory = Memory(
+            namespace=target_namespace,
+            backend="sqlite",
+            backend_config={"db_path": str(resolved_db_path)},
+        )
+        try:
+            already_at = _check_already_adopted(target_memory.list_journal(limit=10**9), source_namespace, packed_at)
+        except DRIVER_ERRORS:
+            logger.warning("failed to check whether %s was already adopted", source_namespace, exc_info=True)
+            already_at = None
 
-    # Idempotency detection: check whether it has already been migrated
-    already_at = _check_already_adopted(target_memory, source_namespace, packed_at)
     if already_at:
         print(
             f"[portable] already adopted at {already_at}, skipping.",

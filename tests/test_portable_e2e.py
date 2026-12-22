@@ -11,6 +11,7 @@ Covers:
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -226,6 +227,11 @@ def test_adopt_idempotent_skip(src_info: SourceInfo, tmp_path: Path) -> None:
     assert result2.already_adopted
     assert result2.applied == 0
 
+    preview = adopt(pkg_path, "openclaw:openclaw__test_idem", dry_run=True, target_db_path=target_db)
+    assert preview.dry_run and preview.already_adopted
+    assert preview.already_adopted_at == result2.already_adopted_at
+    assert preview.applied == preview.skipped == 0
+
     # Verify the target db row count is unchanged.
     conn = sqlite3.connect(result1.target_db_path)
     count_after_2nd = conn.execute(f"SELECT COUNT(*) FROM {result1.target_namespace}_raw_events").fetchone()[0]
@@ -238,15 +244,45 @@ def test_adopt_idempotent_skip(src_info: SourceInfo, tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_adopt_dry_run(src_info: SourceInfo, tmp_path: Path) -> None:
+def test_adopt_dry_run_after_namespace_rename(src_info: SourceInfo, tmp_path: Path) -> None:
+    from octop_memory.operations.migration.rename import apply_rename, plan_rename
+
+    pkg_path = tmp_path / "test.hmpkg"
+    pack(src_info, out=pkg_path)
+    target_db = tmp_path / "memory.sqlite"
+    adopt(pkg_path, "hermes:original", target_db_path=target_db)
+    apply_rename(plan_rename(target_db, src_namespace="original", dst_namespace="MiXeD"))
+
+    preview = adopt(pkg_path, "hermes:mixed", dry_run=True, target_db_path=target_db)
+    retry = adopt(pkg_path, "hermes:mixed", target_db_path=target_db)
+    assert retry.already_adopted and preview.already_adopted
+    assert preview.already_adopted_at == retry.already_adopted_at
+
+
+def test_adopt_dry_run_missing_target(src_info: SourceInfo, tmp_path: Path) -> None:
+    pkg_path = tmp_path / "test.hmpkg"
+    packed = pack(src_info, out=pkg_path)
+    target_db = tmp_path / "missing" / "memory.sqlite"
+
+    preview = adopt(pkg_path, "hermes:preview", dry_run=True, target_db_path=target_db)
+
+    assert preview.dry_run and not preview.already_adopted
+    assert preview.applied == packed.total_rows > 0
+    assert preview.target_db_path == str(target_db)
+    assert not target_db.parent.exists()
+
+
+@pytest.mark.parametrize("existing_namespace", ["openclaw__test_dry", "other"])
+def test_adopt_dry_run(src_info: SourceInfo, tmp_path: Path, existing_namespace: str) -> None:
     """dry-run mode should not write to the target db."""
     pkg_path = tmp_path / "test.hmpkg"
     pack(src_info, out=pkg_path)
 
     target_db = tmp_path / "dryrun_target" / "memory.sqlite"
     target_db.parent.mkdir(parents=True)
-    Memory("openclaw__test_dry", backend_config={"db_path": str(target_db)})
-    with sqlite3.connect(str(target_db)) as conn:
+    with closing(Memory(existing_namespace, backend_config={"db_path": str(target_db)})) as memory:
+        memory.add_raw("existing fact", event_type="user_message")
+    with closing(sqlite3.connect(str(target_db))) as conn:
         before = list(conn.iterdump())
 
     summary = adopt(
@@ -260,7 +296,7 @@ def test_adopt_dry_run(src_info: SourceInfo, tmp_path: Path) -> None:
     assert summary.applied > 0  # Estimated row count.
 
     assert summary.target_db_path == str(target_db)
-    with sqlite3.connect(str(target_db)) as conn:
+    with closing(sqlite3.connect(str(target_db))) as conn:
         assert list(conn.iterdump()) == before
 
 
