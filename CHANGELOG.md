@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- Terminal hooks now decode the declared JSON/SSE format and correlate JSON-RPC replies, including notifications, primers and multiline events. Comments, malformed bodies, missing/other request IDs and RPC/tool failures cannot advance either upload path's saved progress.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added
