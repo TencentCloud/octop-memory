@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- `portable pack --from host:name` now prefers an exact agent name or namespace over an earlier partial namespace match.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added

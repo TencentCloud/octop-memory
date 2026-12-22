@@ -60,20 +60,18 @@ def _resolve_source(source: SourceInfo | str) -> SourceInfo:
     host_kind = host_kind.strip().lower()
     name = name.strip()
 
-    # First, try to find a match in list_sources
-    all_sources = list_sources()
-    for src in all_sources:
-        if src.host_kind == host_kind:
-            if not name:
-                return src
-            # Match against agent_name or namespace
-            if src.agent_name.lower() == name.lower():
-                return src
-            if src.namespace.lower() == name.lower():
-                return src
-            # Also match when name is contained in namespace (e.g. agent_zywztd_ contains zywztd)
-            if name.lower() in src.namespace.lower():
-                return src
+    # A partial namespace match must not shadow a later exact agent or namespace.
+    needle = name.lower()
+    partial: SourceInfo | None = None
+    for src in list_sources():
+        if src.host_kind != host_kind:
+            continue
+        if not name or src.agent_name.lower() == needle or src.namespace.lower() == needle:
+            return src
+        if partial is None and needle in src.namespace.lower():
+            partial = src
+    if partial is not None:
+        return partial
 
     # If not found, try constructing the path directly
     if host_kind in HOST_DEFAULT_PATHS:
