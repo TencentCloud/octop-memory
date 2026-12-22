@@ -3,7 +3,7 @@
 Streaming reader matched against :mod:`octop_memory.operations.migration.export`.
 Robust against:
 
-- gzipped files (``.gz`` suffix)
+- gzipped files (``.gz`` suffix or gzip header)
 - mid-file partial dumps (no ``__footer__``) — we still apply what we
   saw; counts get returned regardless
 - header-version mismatch — strict refuse with a clear error
@@ -24,6 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, Literal, TextIO, cast
 
@@ -77,12 +78,14 @@ class ImportSummary:
 
 @contextmanager
 def _open_input(path: Path) -> Iterator[TextIO]:
-    if path.suffix == ".gz":
-        with gzip.open(path, "rt", encoding="utf-8") as fp:
-            yield fp
-    else:
-        with path.open("r", encoding="utf-8") as fp:
-            yield fp
+    with path.open("rb") as raw:
+        # Explicit --gzip exports keep the requested filename, even without .gz.
+        if path.suffix == ".gz" or raw.peek(2).startswith(b"\x1f\x8b"):
+            with gzip.open(raw, "rt", encoding="utf-8") as fp:
+                yield fp
+        else:
+            with TextIOWrapper(raw, encoding="utf-8") as text:
+                yield text
 
 
 def _iter_records(fp: TextIO) -> Iterator[tuple[int, str, Any]]:
@@ -341,7 +344,7 @@ def import_namespace(
     Args:
         memory: target backend (already opened against the destination
             namespace).
-        in_path: source file. ``.gz`` suffix triggers gzip read.
+        in_path: source file. A ``.gz`` suffix or gzip header triggers decompression.
         on_conflict: behaviour when a row's PK already exists in the
             target. See :data:`OnConflict`.
         expect_namespace: if set, raise if the dump's header advertises

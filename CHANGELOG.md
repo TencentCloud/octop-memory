@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- `import` now recognizes backups created with `export --gzip` even when the filename does not end in `.gz`.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added
