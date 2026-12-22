@@ -56,6 +56,11 @@ class TestExtractJsonBlob:
         wrapped = '```json\n{"candidates": []}\n```'
         assert extract_json_blob(wrapped) == '{"candidates": []}'
 
+    @pytest.mark.parametrize("wrapper", ["{}", "```json\n{}\n```"])
+    def test_preserves_code_fences_in_quoted_evidence(self, wrapper: str) -> None:
+        payload = json.dumps({"candidates": [{"quote": "```python\nprint(1)\n```"}]})
+        assert extract_json_blob(wrapper.format(payload)) == payload
+
     def test_strips_bare_fence(self) -> None:
         wrapped = '```\n{"a": 1}\n```'
         assert extract_json_blob(wrapped) == '{"a": 1}'

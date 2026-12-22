@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve quoted code blocks when extracting memory candidates from JSON responses.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added
