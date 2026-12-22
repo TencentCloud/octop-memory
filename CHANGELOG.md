@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Changed
+
+- Host-file search excerpts now show the first literal query match when it falls beyond the opening preview.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added
