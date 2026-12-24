@@ -4155,6 +4155,135 @@ class TestRecallQuality:
 
 
 class TestHistoryEvidence:
+    @pytest.mark.parametrize("quoted", ["raw-1", "reply"])
+    def test_searched_atoms_and_leaf_recheck_withdrawn_reply_parent(self, backend: Any, quoted: str) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.pipeline.recall import recall_for_prompt, recall_multi_source
+        from octop_memory.pipeline.recall.cache import RecallCache
+
+        start = _now()
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        cache = RecallCache()
+        backend.save_raw(_make_raw(content="My label is verdigris.", timestamp=start))
+        backend.save_raw(
+            _make_raw(
+                id="reply",
+                event_type="assistant_message",
+                content="I noted your verdigris label.",
+                timestamp=start + timedelta(seconds=1),
+            )
+        )
+        backend.save_atom(
+            _make_atom(
+                assertion="The label is verdigris.",
+                quote_event_id=quoted,
+                raw_event_ids=[quoted],
+                verbatim_quote=memory.get_raw(quoted).content,
+            )
+        )
+        backend.save_node(
+            MemoryNode(
+                id="green-leaf",
+                parent_id=None,
+                level="leaf",
+                content="",
+                topic=None,
+                conversation_id=None,
+                created_at=start,
+                updated_at=start,
+                atom_id="atom-1",
+            )
+        )
+
+        def hits() -> list[list[str]]:
+            return [
+                [n.atom_id for n in memory.recall("verdigris")],
+                [s.source_id for s in service.recall("verdigris").snippets],
+                [s.source_id for s in recall_multi_source(memory, "verdigris", sources=("atom",)).snippets],
+                [
+                    s.source_id
+                    for s in recall_for_prompt(
+                        memory, "verdigris", thread_id="test", cache=cache, atom_only=False
+                    ).snippets
+                ],
+                [h["source_id"] for h in service.search("verdigris", corpus="all")["hits"]],
+            ]
+
+        from octop_memory.application.path_projection import raw_to_path
+        from octop_memory.application.runtime import _NotFoundError
+
+        assert hits() == [["atom-1"]] * 5
+        links = ["atom/atom-1.md", raw_to_path(memory.get_raw("raw-1")), raw_to_path(memory.get_raw("reply"))]
+        for path in links:
+            assert "verdigris" in service.get(path)["excerpt"]
+        backend.save_raw(
+            _make_raw(
+                id="withdraw",
+                content="Please forget that my label is verdigris.",
+                session_id="different",
+                thread_id="different",
+                timestamp=start + timedelta(seconds=2),
+            )
+        )
+        assert hits() == [[]] * 5
+        assert service.search("verdigris", corpus="memory")["hits"] == []
+        assert service.search("verdigris", corpus="evidence")["hits"] == []
+        for path in [*links, raw_to_path(memory.get_raw("withdraw"))]:
+            with pytest.raises(_NotFoundError):
+                service.get(path, start=1, lines=1)
+        # A policy check must not delete an original or rewrite a stored leaf.
+        assert memory.get_raw(quoted).content
+        assert backend.get_node("green-leaf").content == "The label is verdigris."
+
+    def test_raw_only_search_cache_and_reply_policy_keep_new_evidence(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.pipeline.recall import recall_for_prompt, recall_multi_source
+        from octop_memory.pipeline.recall.cache import RecallCache
+
+        start = _now()
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        cache = RecallCache()
+
+        def send(key: str, msg: str, tick: int, role: str = "user_message", **opts: Any) -> None:
+            backend.save_raw(
+                _make_raw(id=key, event_type=role, content=msg, timestamp=start + timedelta(seconds=tick), **opts)
+            )
+
+        def cached() -> set[str]:
+            return {
+                s.source_id
+                for s in recall_for_prompt(
+                    memory, "lapis", thread_id="search-thread", cache=cache, atom_only=False
+                ).snippets
+            }
+
+        send("first", "My label is lapis.", 0)
+        send("echo", "I noted lapis.", 1, "assistant_message")
+        assert cached() == {"first", "echo"}
+        send("remove", "Please forget that my label is lapis.", 2)
+        send("ack", "I will forget lapis.", 3, "assistant_message")
+        assert not cached()
+        assert not recall_multi_source(memory, "lapis").snippets
+        for corpus in ("memory", "all", "evidence"):
+            assert not service.search("lapis", corpus=corpus)["hits"]
+        send("other-user", "My label is lapis.", 0, user="other", session_id="elsewhere")
+        send("later", "My label is lapis.", 4)
+        send("ordinary", "What about tomorrow?", 5)
+        send("other-reply", "The lapis display opens tomorrow.", 6, "assistant_message")
+        allowed = {"other-user", "later", "other-reply"}
+        for corpus in ("memory", "all", "evidence"):
+            found = {x["source_id"] for x in service.search("lapis", corpus=corpus)["hits"]}
+            assert found and found <= allowed
+        assert {s.source_id for s in recall_multi_source(memory, "lapis", limit=10).snippets} == allowed
+        assert not service.search("Please forget that my label is lapis.")["hits"]
+        assert memory.get_raw("remove") is not None
+        from octop_memory.application.path_projection import raw_to_path
+
+        for key in allowed:
+            assert "lapis" in service.get(raw_to_path(memory.get_raw(key)))["excerpt"]
+
     """Original dialogue is available only through an explicit tool invocation."""
 
     def test_role_path_relevance_and_thread_scope(self, backend: Any) -> None:

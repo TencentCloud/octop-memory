@@ -34,6 +34,7 @@ from octop_memory.core import Memory
 from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import (
     MANUAL_DOCUMENTS_RECALL_KEY,
+    eligible_history,
     eligible_origins,
     is_runtime_error,
     withdrawal_target,
@@ -166,7 +167,7 @@ def recall_multi_source(
     nothing matches — adapters MUST handle empty by injecting nothing,
     NOT by injecting a placeholder.
     """
-    if not query.strip():
+    if not query.strip() or withdrawal_target(query):
         return RecallResult(snippets=[], rendered="")
     if not sources:
         return RecallResult(snippets=[], rendered="")
@@ -192,7 +193,10 @@ def recall_multi_source(
 
         if source == "atom":
             atoms = _multi_token_atoms(memory, or_tokens, limit=limit)
+            allowed = eligible_origins(memory.backend, atoms)
             for a in atoms:
+                if a.id not in allowed:
+                    continue
                 if len(snippets) >= limit:
                     break
                 snippet = _atom_to_snippet(a, per_snippet_chars=per_snippet_chars)
@@ -212,7 +216,7 @@ def recall_multi_source(
             if wanted == 0:
                 continue
             events = _multi_token_raw(memory, or_tokens, limit=wanted * 2)
-            for e in events:
+            for e in eligible_history(memory.backend, events):
                 if is_runtime_error(e) or e.payload.get("manual_document_evidence"):
                     continue
                 if len(snippets) >= limit:
@@ -350,6 +354,7 @@ def recall_for_prompt(
     min_token_coverage: float = 0.0,
     total_budget_tokens: int = 1500,
     total_budget_ms: int = 200,
+    stage_timings_ms: dict[str, float] | None = None,
     cache: object | None = None,
     now: datetime | None = None,
     context_entity_ids: tuple[str, ...] = (),
@@ -398,6 +403,7 @@ def recall_for_prompt(
         min_token_coverage=min_token_coverage,
         total_budget_tokens=total_budget_tokens,
         total_budget_ms=total_budget_ms,
+        stage_timings_ms=stage_timings_ms,
         cache=cache,
         now=now,
         context_entity_ids=context_entity_ids,
@@ -418,6 +424,7 @@ def recall_with_status(
     atom_only: bool,
     total_budget_ms: int,
     min_token_coverage: float,
+    stage_timings_ms: dict[str, float] | None = None,
     session_id: str | None = None,
     weights: tuple[float, float, float, float, float] | None = None,
     per_entity_cap: int = 3,
@@ -429,8 +436,10 @@ def recall_with_status(
     manual_context: dict[str, str] | None = None,
 ) -> tuple[RecallResult, bool]:
     """Return the current call's result and whether any source ran out of time."""
-    sw = Stopwatch(total_budget_ms=total_budget_ms)
-    if not query or not query.strip() or limit <= 0 or (atom_only and withdrawal_target(query)):
+    if stage_timings_ms is not None:
+        stage_timings_ms.clear()
+    sw = Stopwatch(total_budget_ms=total_budget_ms, splits=stage_timings_ms if stage_timings_ms is not None else {})
+    if not query or not query.strip() or limit <= 0 or withdrawal_target(query):
         return RecallResult(snippets=[], rendered=""), False
 
     try:
@@ -573,7 +582,8 @@ def _recall_for_prompt_impl(
             # A direct caller may opt into caching a complete historical search.
             # Runtime tools bypass this cache. Never serve a removed quotation.
             keys = _session_scope_keys(thread_id=thread_id, session_id=session_id)
-            records = {e.id: e for e in memory.get_raw_events_by_ids([s.source_id for s in hit.snippets])}
+            archived = memory.get_raw_events_by_ids([s.source_id for s in hit.snippets])
+            records = {e.id: e for e in eligible_history(memory.backend, archived)}
             if all(
                 (event := records.get(s.source_id)) is not None
                 and not is_runtime_error(event)
@@ -626,18 +636,27 @@ def _recall_for_prompt_impl(
         manual_context=manual_context,
         min_token_coverage=floor,
     )
+    atoms = [c.raw_payload for c in candidates if isinstance(c.raw_payload, AtomCard)]
+    if "vector" in sources and atoms:
+        # An Atom may have been retired while we waited for the optional
+        # provider. Discard stale lexical votes as well as vector hits.
+        live = memory.live_atoms_by_id([a.id for a in atoms])
+        atoms = [a for a in atoms if live.get(a.id) == a]
+    allowed = eligible_origins(memory.backend, atoms)
     origins: dict[str, str] = {}
     if scope is not None:
-        atoms = [c.raw_payload for c in candidates if isinstance(c.raw_payload, AtomCard)]
-        if "vector" in sources and atoms:
-            # An Atom may have been retired while we waited for the optional
-            # provider. Discard stale lexical votes as well as vector hits.
-            live = memory.live_atoms_by_id([a.id for a in atoms])
-            atoms = [a for a in atoms if live.get(a.id) == a]
-        allowed = eligible_origins(memory.backend, atoms)
         origins = {key: value for key, value in allowed.items() if value}
-        candidates = [c for c in candidates if c.source_id in allowed]
-        candidates = [c for c in candidates if scope.permits(c.text)]
+        candidates = [c for c in candidates if c.source_id in allowed and scope.permits(c.text)]
+    else:
+        # Explicit searches can see raw dialogue but must apply the same
+        # withdrawal checks before a durable hit suppresses raw fallback.
+        events = [c.raw_payload for c in candidates if isinstance(c.raw_payload, RawEvent)]
+        visible = {e.id for e in eligible_history(memory.backend, events)}
+        candidates = [
+            c
+            for c in candidates
+            if (c.layer != "atom" or c.source_id in allowed) and (c.layer != "raw" or c.source_id in visible)
+        ]
     if decision.contextual:
         # Do not re-introduce a namesake through cross-owner lexical hits.
         candidates = [c for c in candidates if c.entity_id in decision.resolved_entity_ids]

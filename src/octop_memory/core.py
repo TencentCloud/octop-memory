@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from octop_memory.domain import codex_review
 from octop_memory.domain.capture import receipt_key, stored_event_key, verify_capture_revision
-from octop_memory.domain.retention import eligible_origins
+from octop_memory.domain.retention import eligible_origins, withdrawal_target
 from octop_memory.storage.backends import (
     _UNSET,
     CodexReviewBackend,
@@ -393,8 +393,13 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         return True
 
     def recall(self, query: str, *, limit: int = 5) -> list[MemoryNode]:
-        """Recall canonical atoms projected as their tree leaves."""
-        return self._backend.search_memories(query, limit=limit)
+        """Recall eligible canonical atoms projected as their tree leaves."""
+        if withdrawal_target(query):
+            return []
+        nodes = self._backend.search_memories(query, limit=limit)
+        live = self.live_atoms_by_id([n.atom_id for n in nodes if n.atom_id])
+        allowed = eligible_origins(self._backend, list(live.values()))
+        return [n for n in nodes if n.atom_id and n.atom_id in allowed and n.content == live[n.atom_id].assertion]
 
     # ------------------------------------------------------------------
     # L0 Raw events (M1)

@@ -70,6 +70,7 @@ class ManagedEmbedding:
                 model,
                 size,
                 max_length=config.get("max_length", 256),
+                query_max_length=config.get("query_max_length"),
                 threads=config.get("threads", 2),
                 revision=str(config.get("revision", "1")),
                 query_prefix=config.get("query_prefix", ""),

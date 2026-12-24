@@ -46,11 +46,16 @@ class OnnxEmbeddingProvider:
         query_prefix: str = "",
         document_prefix: str = "",
         max_length: int = 256,
+        query_max_length: int | None = None,
         threads: int = 2,
         revision: str = "1",
     ):
         if type(max_length) is not int or not 8 <= max_length <= 8192:
             raise ValueError("embedding.max_length must be an integer in [8,8192]")
+        if query_max_length is not None and (
+            type(query_max_length) is not int or not 8 <= query_max_length <= max_length
+        ):
+            raise ValueError("embedding.query_max_length must be an integer in [8, max_length]")
         if type(threads) is not int or not 1 <= threads <= 16:
             raise ValueError("embedding.threads must be an integer in [1,16]")
         if not isinstance(query_prefix, str) or not isinstance(document_prefix, str):
@@ -82,9 +87,21 @@ class OnnxEmbeddingProvider:
         if len(output.shape) != 3 or (isinstance(output.shape[2], int) and output.shape[2] != vector_size):
             raise ValueError("Expected ONNX token embeddings matching embedding.dimensions")
         self._output = output.name
-        self._tokenizer = tokens.Tokenizer.from_file(str(tokenizer_path))
-        self._tokenizer.no_padding()
-        self._tokenizer.enable_truncation(max_length=max_length)
+
+        def tokenizer(length: int) -> Any:
+            instance = tokens.Tokenizer.from_file(str(tokenizer_path))
+            instance.no_padding()
+            instance.enable_truncation(max_length=length)
+            return instance
+
+        self._tokenizer = tokenizer(max_length)
+        # Query-only truncation changes no stored vectors. Avoid mutating
+        # tokenizer state while an extraction worker is embedding a document.
+        self._query_tokenizer = (
+            self._tokenizer
+            if query_max_length is None or query_max_length == max_length
+            else tokenizer(query_max_length)
+        )
         self._size = vector_size
         self._query_prefix = query_prefix
         self._document_prefix = document_prefix
@@ -103,15 +120,15 @@ class OnnxEmbeddingProvider:
         return self._size
 
     def embed(self, text: str) -> list[float]:
-        return self._encode(self._document_prefix + text)
+        return self._encode(self._document_prefix + text, self._tokenizer)
 
     def embed_query(self, text: str) -> list[float]:
-        return self._encode(self._query_prefix + text)
+        return self._encode(self._query_prefix + text, self._query_tokenizer)
 
-    def _encode(self, text: str) -> list[float]:
+    def _encode(self, text: str, tokenizer: Any) -> list[float]:
         np = self._np
         try:
-            tokens = self._tokenizer.encode(text)
+            tokens = tokenizer.encode(text)
         except Exception as exc:
             # The Rust tokenizer exposes some failures as a plain Exception.
             raise RuntimeError("Local embedding tokenization failed") from exc

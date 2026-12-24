@@ -148,6 +148,31 @@ class ReplyParentReader(Protocol):
     def reply_parent_ids(self, reply_ids: Sequence[str]) -> dict[str, str]: ...
 
 
+def _read_controls(
+    source: object, event_ids: Sequence[str], possible_replies: Sequence[str]
+) -> tuple[dict[str, RecallOrigin], dict[str, str]]:
+    """Read only origin status and reply links, including a parent outside the selected results."""
+    if not event_ids or not isinstance(source, OriginReader):
+        return {}, {}
+    # Both built-in backends resolve only assistant events, within a single
+    # host, thread and session. No message body is returned by either read.
+    parents = (
+        source.reply_parent_ids(possible_replies) if possible_replies and isinstance(source, ReplyParentReader) else {}
+    )
+    cited = list(dict.fromkeys((*event_ids, *parents.values())))
+    return source.recall_origins(cited), parents
+
+
+def eligible_history(source: object, events: list[RawEvent]) -> list[RawEvent]:
+    """Screen explicit search results, preserving the original event order and content."""
+    if not events:
+        return []
+    replies = [e.id for e in events if e.event_type == "assistant_message"]
+    origins, parents = _read_controls(source, [e.id for e in events], replies)
+    hidden = {k for k, o in origins.items() if o.withdrawn}
+    return extraction_evidence(events, hidden_ids=hidden, reply_parents=parents)
+
+
 def eligible_origins(source: object, atoms: Sequence[AtomCard]) -> dict[str, str | None]:
     """Apply the same provenance checks before prompt injection and vector export.
 
@@ -156,12 +181,12 @@ def eligible_origins(source: object, atoms: Sequence[AtomCard]) -> dict[str, str
     """
     if not atoms:
         return {}
-    provenance: dict[str, RecallOrigin] = {}
-    if isinstance(source, OriginReader):
-        event_ids = dict.fromkeys(ref for a in atoms for ref in (*a.raw_event_ids, a.quote_event_id) if ref)
-        if event_ids:
-            provenance = source.recall_origins(list(event_ids))
+    ids = list(dict.fromkeys(ref for a in atoms for ref in (*a.raw_event_ids, a.quote_event_id) if ref))
+    provenance, parents = _read_controls(source, ids, ids)
     withdrawn = {k for k, origin in provenance.items() if origin.withdrawn}
+    # An assistant paraphrase can be the only cited source on an older
+    # Atom. A retraction of its parent must cover that derived vote too.
+    withdrawn.update(reply for reply, parent in parents.items() if parent in withdrawn)
     allowed: dict[str, str | None] = {}
     for atom in atoms:
         if atom.deprecated_at or is_withdrawal_atom(atom):

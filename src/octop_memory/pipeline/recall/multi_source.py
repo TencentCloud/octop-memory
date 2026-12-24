@@ -112,6 +112,9 @@ def gather_candidates(
     # Its facts still need to match the rest of the question. Raw and
     # cross-owner candidates must match against the full query.
     owner = entity_anchor_ids[0] if len(entity_anchor_ids) == 1 else None
+    # An explicit switch to an unknown project must not broaden a tool
+    # query into all known projects with a similar field. Automatic
+    # recall checks the visible text in PromptScope instead.
     hint = project_hint(parsed.text) if not entity_anchor_ids and prompt_scope is None else None
     required_name = re.compile(r"(?<![a-z0-9_-])" + re.escape(hint) + r"(?![a-z0-9_-])", re.I) if hint else None
     owner_terms = (

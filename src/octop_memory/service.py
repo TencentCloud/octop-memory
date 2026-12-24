@@ -60,6 +60,7 @@ class MemoryService:
     supports_recall_time = True
     supports_recall_entity_context = True
     supports_recall_entity_cap = True
+    supports_recall_stage_timings = True
     supports_evidence_search = True
     supports_extraction_rules = True
     supports_adaptive_extraction = True
@@ -107,6 +108,7 @@ class MemoryService:
         now: datetime | None = None,
         context_entity_ids: tuple[str, ...] = (),
         per_entity_cap: int = DEFAULT_PER_ENTITY_CAP,
+        stage_timings_ms: dict[str, float] | None = None,
     ) -> RecallResult:
         """Recall canonical atoms as prompt-injectable text.
 
@@ -126,6 +128,9 @@ class MemoryService:
         argument from untrusted query text. It is not an access control list.
         ``per_entity_cap`` limits repeats for one owner. Raise it deliberately
         for histories about a single owner, within the same total prompt budget.
+        Pass a separate ``stage_timings_ms`` dict per call to capture cumulative
+        elapsed milliseconds at pipeline boundaries. The dict is cleared on
+        entry. Labels ending in ``_timeout`` record missed deadlines.
         ``manual_context`` is the actual session document snapshot; duplicates
         are suppressed only against that supplied context.
         """
@@ -140,6 +145,7 @@ class MemoryService:
             now=now,
             context_entity_ids=context_entity_ids,
             per_entity_cap=per_entity_cap,
+            stage_timings_ms=stage_timings_ms,
         )
 
     def set_manual_review_scheduler(self, scheduler: Callable[[], None] | None) -> None:

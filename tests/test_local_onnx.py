@@ -21,6 +21,7 @@ def encoder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state = SimpleNamespace(
         path=str(tmp_path),
         calls=[],
+        lengths=[],
         kinds=["input_ids", "attention_mask", "token_type_ids"],
         hidden=np.asarray([[[3, 0], [0, 4], [1000, 2000]]], dtype=np.float32),
         shape=[None, None, 2],
@@ -57,10 +58,11 @@ def encoder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             pass
 
         def enable_truncation(self, max_length: int) -> None:
-            assert max_length == 256
+            self.max_length = max_length
 
         def encode(self, text: str) -> Any:
             state.calls.append(text)
+            state.lengths.append(self.max_length)
             if state.error == "tokenization":
                 raise Exception("native tokenizer failed")
             return SimpleNamespace(ids=[1, 2, 0], attention_mask=[1, 1, 0], type_ids=[0, 0, 0])
@@ -79,6 +81,26 @@ def test_local_model_is_required(tmp_path: Path) -> None:
     for kwargs in [{"max_length": 7}, {"threads": True}, {"query_prefix": 42}]:
         with pytest.raises(ValueError):
             OnnxEmbeddingProvider(str(tmp_path), 8, **kwargs)
+
+
+@pytest.mark.parametrize("invalid", [0, 7, True, 256.0, 257, "128"])
+def test_invalid_query_limit_is_rejected_before_loading(tmp_path: Path, invalid: Any) -> None:
+    with pytest.raises(ValueError, match="query_max_length"):
+        OnnxEmbeddingProvider(str(tmp_path), 8, query_max_length=invalid)
+
+
+def test_query_limit_leaves_documents_and_collection_identity_intact(encoder: SimpleNamespace) -> None:
+    base = OnnxEmbeddingProvider(encoder.path, 2)
+    fast = OnnxEmbeddingProvider(encoder.path, 2, query_max_length=128)
+    assert base._query_tokenizer is base._tokenizer
+    assert fast._query_tokenizer is not fast._tokenizer
+    assert base.identity == fast.identity
+    assert base._session is fast._session
+    fast.embed("before")
+    fast.embed_query("short")
+    fast.embed("after")
+    base.embed_query("normal")
+    assert encoder.lengths == [256, 128, 256, 256]
 
 
 def test_cpu_mask_pooling_and_generation_identity(encoder: SimpleNamespace) -> None:

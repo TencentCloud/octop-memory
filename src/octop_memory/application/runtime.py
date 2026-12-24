@@ -33,7 +33,14 @@ from octop_memory.application.path_projection import (
     render_raw_md,
     slice_lines,
 )
-from octop_memory.domain.retention import OriginReader, ReplyParentReader, extraction_evidence, is_runtime_error
+from octop_memory.domain.retention import (
+    OriginReader,
+    ReplyParentReader,
+    eligible_history,
+    eligible_origins,
+    extraction_evidence,
+    is_runtime_error,
+)
 from octop_memory.pipeline.episode import EpisodeExtractor
 from octop_memory.pipeline.extractor import CandidateExtractor
 from octop_memory.pipeline.page.regenerator import regenerate_dirty
@@ -987,7 +994,9 @@ class MemoryRuntime:
         if ref.kind == "atom":
             assert ref.id is not None
             atom = self._memory.get_atom(ref.id)
-            if atom is None:
+            # Links may have been issued before a retraction. Apply policy
+            # before rendering or slicing, just as for a new search.
+            if atom is None or atom.id not in eligible_origins(self._memory.backend, [atom]):
                 raise _NotFoundError(f"atom {ref.id!r} not found")
             return render_atom_md(atom), {
                 "id": atom.id,
@@ -1008,7 +1017,7 @@ class MemoryRuntime:
         if ref.kind == "raw":
             assert ref.id is not None
             event = self._memory.get_raw(ref.id)
-            if event is None:
+            if event is None or not eligible_history(self._memory.backend, [event]):
                 raise _NotFoundError(f"raw event {ref.id!r} not found")
             return render_raw_md(event), {
                 "id": event.id,

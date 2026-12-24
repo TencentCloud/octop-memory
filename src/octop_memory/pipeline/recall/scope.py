@@ -77,8 +77,9 @@ _GENERIC_PROJECTS = {
 # Unresolved names are significant in workplace lookups. Restrict title-case
 # and unsegmented Han guesses to strong syntax and a specific business field.
 _WORK_ITEM = re.compile(
-    r"\b(?:invoices?|receipts?|backups?|log files?|reports?|attachments?|uploads?|tasks?|"
+    r"\b(?:invoices?|receipts?|backups?|logs?|log files?|reports?|attachments?|uploads?|tasks?|"
     r"tickets?|requests?|deployments?|releases?|alerts?|accounts?|vendors?|budgets?|servers?|"
+    r"loading (?:bays?|docks?)|warehouses?|gateways?|"
     r"orders?|support|downloads?|badges?|billing|dashboards?|storage|access|maintenance)\b",
     re.I,
 )
@@ -137,9 +138,27 @@ _ENVIRONMENTS = (
 )
 
 
+# An address may be a physical location or a network endpoint. Require a
+# locative statement, address label or recognizable value. "How to address
+# an issue" and questions about changing addresses are not value lookups.
+_ADDRESS_REQUEST = re.compile(
+    r"\b(?:the|my|your|its|our|shipping|postal|delivery|mailing|ip|street|billing) address"
+    r"(?=\s+(?:of|for|at|on|to)\b|[?.! ]*$)|(?<!邮箱)(?<!邮件)地址\s*(?:是|为|呢|在哪|[?？]?$)",
+    re.I,
+)
+_ADDRESS_VALUE = re.compile(
+    r"\b(?:address(?:es)?|location|located|street|avenue|road|boulevard|lane|highway)\b"
+    r"|\b\d+\s+[\w.' -]{1,48}\s+(?:st|ave|rd|blvd|ln|dr|hwy|drive|way)\b"
+    r"|(?:https?|sftp|ftp|s3)://|\b(?:\d{1,3}\.){3}\d{1,3}\b"
+    r"|[\w-]+(?:\.[\w-]+)*\.(?:org|com|net|io|cn|edu|gov|dev|app|internal|local)\b|地址|位于|坐落|[路街巷道]\s*\d+\s*号|网址|域名",
+    re.I,
+)
+
+
 # Avoid treating a question about an unknown property as an overview of
 # its owner. A value (currency or physical units) can stand in for a label.
 _PROPERTY_HINTS = (
+    (_ADDRESS_REQUEST, _ADDRESS_VALUE),
     (
         re.compile(r"\bbudgets?\b|预算|经费", re.I),
         re.compile(r"\bbudgets?\b|allocat|[$¥￥€£]|\d\s*(?:元|万|USD)|预算|经费|拨款", re.I),
