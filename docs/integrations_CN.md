@@ -77,6 +77,24 @@ Python Runtime 的 `extraction.max_tokens` 支持 `null`、`"auto"` 或正整数
 }
 ```
 
+本地 CPU 推理可将同一配置指向可信的模型目录，无须 API Key，组件不下载模型。除 Chroma 索引外，环境中需有 `onnxruntime`、`tokenizers` 和 `numpy`。目录中应包含 `tokenizer.json`，以及 `onnx/model.onnx` 或 `model.onnx`。`dimensions` 填模型的实际隐藏层宽度。
+
+```json
+{
+  "embedding": {
+    "enabled": true,
+    "provider": "onnx",
+    "model": "/path/to/trusted-model",
+    "dimensions": 768,
+    "directory": "./example-vectors",
+    "max_length": 256,
+    "threads": 2
+  }
+}
+```
+
+模型需接收 int64 的 `input_ids`、`attention_mask`，可选 `token_type_ids`，第一个输出为逐 token 向量。编码器按掩码做均值池化，再做 L2 归一化。请选用适配这种池化方式的模型。可选的 `query_prefix`、`document_prefix` 会原样拼接在文本前，含空格。更换外部权重文件或在原位置替换模型时，显式更新 `revision`。默认余弦阈值为 `0.75`，调整前需同时测试应命中与应留空的查询。阈值越低，越容易混入无关记忆。
+
 Python 传入 `Memory(..., embedding_config=config["embedding"])`，CLI 和内置 MCP 服务读取顶层的 `embedding`。通过 `MemoryService.recall()` 或 MCP `memory_search` 查询，用 `memory_get` 回读路径。宿主释放实例时调用 `memory.close()`。
 
 补建时指定服务实际使用的数据库及空间。PostgreSQL 将下例的 `--db ./example.db` 替换成指向目标库的 `--backend postgres --dsn "$TEST_POSTGRES_DSN"`。
@@ -87,6 +105,10 @@ octop-memory --config config.json --namespace example --db ./example.db db sync-
 ```
 
 新增写入在主库提交后同步。导入、恢复备份、端点故障或补建中断后可重跑命令，已写入且仍有效的指纹会被跳过。检查 pending、failed、stale 计数。本地 Chroma 目录按单进程写入部署，运行独立修复 CLI 前先停止使用该目录的 MCP 服务。更换模型时，用新配置补建并核对新索引，再用新配置重启服务。模型名不变但权重更新时递增 `revision`。设置 `enabled` 为 false 并重新打开实例即可关闭。主动搜索默认给向量阶段 1500 毫秒，可通过 `query_budget_ms` 调整。自动预取沿用 200 毫秒总预算，模型响应过慢时可能只得到关键词结果。余弦阈值 `min_similarity` 需结合所用模型的正例和无答案样本校准。
+
+Python 宿主调用 `MemoryService.recall` 时，可传入带时区的 `now` 确定相对日期，也可用 `context_entity_ids` 传入当前命名空间内已核验的参与者 ID。遇到重名，仅在这些 ID 中恰有一个匹配时消歧。禁止使用模型输出或问题正文推断 ID，它们也不承担访问控制。历史回放需同时传入当时的数据库快照，单独传 `now` 无法还原历史。单实体上限 `per_entity_cap` 默认为 3，适当提高有助于组合单个对象的多条证据，全局条数与 token 预算仍然生效。
+
+自动召回在有效 Atom 内融合关键词和可选的语义排名。明确的遗忘请求不作为事实证据。对新采集、符合窄规则的撤回指令，自动召回及向量建索引可屏蔽该用户此前完全对应的陈述。原始记录仍然保留，主动查证、历史索引、近义改写需单独处理。详见[适用边界](agent/KNOWN_RISKS.md#retrieval-quality-and-validation)。
 
 ## JSON-RPC bridge
 

@@ -43,37 +43,13 @@ def test_bilingual_recall_runner(recall_report):
         assert sum(row["group"] == group and row["language"] == "zh" for row in rows) == 3
 
 
-class KnownFalseInjection(AssertionError):
-    """The specific same-project weekly-report recall reported in issue #85."""
-
-
-KNOWN_FAILURES = {"n07", "n09"}
-
-
-@pytest.mark.parametrize(
-    "qid",
-    [
-        pytest.param(
-            f"n{i:02}",
-            marks=pytest.mark.xfail(
-                reason="Issue #85: same-project weekly-report false injection (a1)",
-                raises=KnownFalseInjection,
-                strict=True,
-            ),
-        )
-        if f"n{i:02}" in KNOWN_FAILURES
-        else f"n{i:02}"
-        for i in range(1, 13)
-    ],
-)
+@pytest.mark.parametrize("qid", [f"n{i:02}" for i in range(1, 13)])
 def test_negative_recall_abstains(recall_report, qid):
-    """All negative cases still expect no memory; only the reported symptom is allowed."""
+    """All negative cases must abstain, including the two regressions in #85."""
     matching = [row for row in recall_report["questions"] if row["qid"] == qid]
     assert len(matching) == 1
     row = matching[0]
     assert row["gold"] is None
-    if qid in KNOWN_FAILURES and row["hits"] == ["a1"] and not row["off_project"]:
-        raise KnownFalseInjection(f"{qid}: unexpected weekly-report recall")
     assert row["hits"] == [], f"{qid}: expected no memory, got {row['hits']!r}"
 
 

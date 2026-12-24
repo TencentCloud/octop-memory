@@ -107,6 +107,15 @@ Reopen instances to apply settings. Inspect or reconcile with `db sync-embedding
 provide keyset scans and defer projection I/O until the outer transaction commits.
 [Setup and maintenance](../integrations.md#atom-embeddings)
 
+The same optional section accepts `provider` (default `openai`, also `openai-compatible`, `openai_compatible`, or `onnx`).
+For `onnx`, `model` is a trusted directory with `tokenizer.json` and `onnx/model.onnx` or `model.onnx`.
+`storage/vector/onnx.py` uses a CPU session and normalized, masked mean pooling. The graph must emit
+token-level embeddings. `threads` controls intra-op threads (integer 1–16, default 2), `max_length`
+limits input tokens including prefixes (integer 8–8192, default 256). Both `query_prefix` and
+`document_prefix` default to empty strings. No HTTP key is needed. Local graph and tokenizer paths,
+sizes and mtimes, prefixes, length and explicit revision participate in projection identity.
+Restart and resync when changing generations. Bump `revision` for changes to external weights.
+
 ### Recall threshold and result limits
 
 `recall.min_token_coverage` sets the minimum fraction of distinct query terms a candidate must cover.
@@ -116,7 +125,7 @@ qualifies. Numbers count as terms, including a port written beside Han text. At 
 satisfy the name or alias. Coverage for those candidates uses the remaining query terms. Searching only
 the project name can therefore return its facts even when their text omits the name.
 
-Coverage is checked during gathering. Only eligible hits can use an entity slot, suppress a similar
+Coverage is checked during gathering. Managed semantic hits use the configured cosine floor in place of lexical coverage. Only eligible hits can use an entity slot, suppress a similar
 candidate, or block explicit raw fallback. A rejected atom leaves its cited raw evidence eligible for
 explicit search under the usual session and manual-document exclusions. Results can be empty, and a
 higher threshold can discard useful paraphrases.
@@ -126,6 +135,7 @@ higher threshold can discard useful paraphrases.
 | Standalone MCP `memory_search` | Set `recall.min_token_coverage` in the server JSON. The registry shares it across served spaces. Accepted range is `0.0`–`1.0` inclusive. Missing, invalid, or out-of-range runtime values use `0.0`. | Restart the memory service. The default `atom` search uses the floor. Explicit `raw` searches use a separate raw-event lookup. |
 | Python `MemoryService.search()` / bridge `memory_search` | Set `recall.min_token_coverage` in the configuration passed to the service or runtime. | Applies to that instance's recall pipeline. The thread cache distinguishes the effective threshold and result limit. |
 | Python `MemoryService.recall()` | Pass `min_token_coverage=0.05` on the call. Omitting it uses `0.0` even when a service search threshold is configured. | That call only. |
+| Python `MemoryService.recall()` context | Optional `now` (default current UTC, naive treated as UTC), `context_entity_ids` (default empty tuple, verified participants in this namespace), `per_entity_cap` (positive integer, default 3). | Per request. The caller supplies the history visible to this clock. Hosts must explicitly forward these options. |
 | Result count | Standalone MCP defaults to `max_results=8`. The Codex prompt hook requests `corpus="atom"` and reads `OCTOP_RECALL_MAX_RESULTS` from its environment, default `5`. Both counts are positive integers. | Per request. A higher cap allows more hits that qualify. |
 
 For standalone MCP, merge this field into the existing server configuration (by default
@@ -353,6 +363,22 @@ An explicit empty dictionary is valid resolved state and does not restart review
 Recall deduplicates against the actual session's `manual_context` and suppresses conflicting old-atom raw fallback and stale pages awaiting regeneration.
 Adoption checks the last reconciliation version; hosts should supply current `manual_documents` to catch changes not yet reconciled.
 
+### Withdrawal and speaker provenance
+
+Both backends persist a cutoff in namespace metadata with the raw append for recognized direct user
+withdrawals of up to 512 target characters. `domain/retention.py` uses an opaque key derived from the
+host, author (or anonymous session and thread), and case-folded statement with outer punctuation trimmed.
+A later restatement is eligible. The batch origin read inspects at most 513 characters of each already
+cited user message. It exposes a session ID and a withdrawal flag. It performs no raw search.
+`MemoryRuntime` checks delayed extractions against stored receipts and adjacent turns before filtering
+the pending batch. Cursors still cover skipped turns. The extractor and episode pipeline also screen direct
+controls in their input. No destructive erase or historic receipt backfill occurs.
+
+A host can supply a verified `payload.speaker` mapping with `entity_type="Person"` and `name`. Extraction
+can refine an explicit, matching named User subject to Person only when the quoted event is cited, the
+literal quote occurs in it, and the cited speaker evidence agrees. It does not infer speakers from text,
+rename owners, or repair historical Atoms.
+
 ### Runtime error isolation
 
 Online capture, Candidate/Episode extraction, promotion, and raw prompt recall exclude errors by structured provenance only,
@@ -385,13 +411,21 @@ Ordinary page apply retains legacy backend signatures; explicit version conditio
 
 ## Recall and reads
 
-`pipeline/recall/names.py` resolves the longest known name or alias at each mention using one batched lookup. An ambiguous mention suppresses automatic atom injection. With a unique anchor, `multi_source._gather_atoms` searches both the owner's atoms and the global topic index. A global hit owned elsewhere must explicitly mention the requested entity in its assertion or quotation. Reciprocal rank fusion combines both lists before existing reranking and budgeting. A topic without an anchor searches globally. Date restrictions apply before the backend candidate limit.
+`pipeline/recall/names.py` resolves the longest known name or alias at each mention using one batched lookup. An ambiguous mention suppresses automatic atom injection unless the caller supplies exactly one matching participant ID. A contextual match restricts candidates to resolved owners. With a unique anchor, `multi_source._gather_atoms` searches both the owner's atoms and the global topic index. A global hit owned elsewhere must explicitly mention the requested entity in its assertion or quotation. Reciprocal rank fusion combines both lists before existing reranking and budgeting. A topic without an anchor searches globally. Date restrictions apply before the backend candidate limit.
 
 `pipeline/recall/fields.py` identifies supported combinations of subject and requested value from the residual query. It expands the existing lexical searches and requires a matching value in the assertion. Scoped cross-owner field hits require a reference to the target in the evidence for that value. Extractor v2.5 accepts optional `search_phrases` in the candidate payload. Promotion copies bounded phrases into the atom index. Replacing an assertion discards its generated phrases.
 
 `pipeline/lifecycle/dreaming.py` audits a cursor-bounded page of active atoms. The idle worker, background `review_new_memory`, and CLI `entity dream` reuse it. Journal entries under `entity_review` identify the source atom, quote, owner and suggested matches. Inspect them with `journal list --action entity_review`. Name-only evidence cannot change ownership. Candidate approval accepts an explicit entity ID for reviewed ambiguities.
 
-Main pipeline: cache → parse → route → atom-only source restriction → gather with coverage check → raw policy → rerank → diversify → suppress → budget → render.
+Prompt recall follows parse → resolve → scoped cache check → source restrictions → gather → provenance and scope checks → rerank → select within budget → render.
+`relevance.py` bounds lexical expansion, combines local concept coverage with independent lexical and vector votes,
+and adds soft date and value cues. A single month supports ranking. Recognized day windows are half-open, based
+on caller-local boundaries then converted to UTC. `fields.py` checks visible handles, product names and
+environment conflicts. Duplicate or over-budget candidates consume no owner quota. Comparison and total
+questions can favor complementary quote sessions. Generic overviews and explicit ranking weights preserve their priors.
+Automatic recall rechecks active candidates after a vector read. The optional thread cache checks live sources
+on hits and is bypassed for vector stores. SQL reads and vector reads use separate bounded workers.
+Tool searches keep their multi-layer rules.
 `recall_for_prompt(atom_only=True)` is the automatic-injection default, gathering atom and optional vector atom hits only.
 No atom match returns empty; raw, page_headline, and episode cannot fill the prompt. Service, Hermes prefetch, and CLI use this default.
 Runtime `memory_search` explicitly passes `atom_only=False` for ordinary tools and preserves configurable raw fallback and host Markdown.

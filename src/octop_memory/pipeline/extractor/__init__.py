@@ -26,7 +26,8 @@ import logging
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.retention import extraction_evidence
 from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
 from octop_memory.pipeline.extractor.parser import (
     ExtractorParseError,
@@ -84,6 +85,40 @@ class ExtractionResult:
     cap_warning: str | None = None
     failure_reason: str | None = None
     llm_calls: int = 0
+
+
+def _speaker_type(candidate: Candidate, evidence: dict[str, RawEvent]) -> Candidate:
+    """Respect typed transcript speakers before the singleton User rule.
+
+    A colon in message text or a model-suggested ID cannot establish a role.
+    Limit correction to a literal quote from the named Person. Never rename
+    the account, merge existing profiles or change generic "User".
+    """
+    if candidate.subject_entity_type != "User" or candidate.quote_event_id not in candidate.raw_event_ids:
+        return candidate
+    quote = evidence.get(candidate.quote_event_id)
+    if not quote or quote.event_type != "user_message" or candidate.verbatim_quote not in quote.content:
+        return candidate
+    name = normalize_alias(candidate.subject_name)
+    if name in {"", "user", "i", "me", "myself", "用户", "我", "本人"}:
+        return candidate
+    speaker = quote.payload.get("speaker")
+    if not isinstance(speaker, dict) or speaker.get("entity_type") != "Person":
+        return candidate
+    raw_name = speaker.get("name")
+    if not isinstance(raw_name, str) or normalize_alias(raw_name) != name:
+        return candidate
+    for ref in candidate.raw_event_ids:
+        event = evidence.get(ref)
+        other = event.payload.get("speaker") if event else None
+        if (
+            isinstance(other, dict)
+            and isinstance(other.get("name"), str)
+            and normalize_alias(other["name"]) == name
+            and other.get("entity_type") != "Person"
+        ):
+            return candidate
+    return replace(candidate, subject_entity_type="Person")
 
 
 def _serialize_events_for_prompt(events: list[RawEvent]) -> str:
@@ -214,11 +249,7 @@ class CandidateExtractor:
         the batch crosses sessions (heavy-cadence extraction in M4) or
         when you want to override.
         """
-        events = [
-            event
-            for event in events
-            if not is_runtime_error(event) and not event.payload.get("manual_document_evidence")
-        ]
+        events = extraction_evidence(events)
         if not events:
             return ExtractionResult(candidates=[])
 
@@ -261,7 +292,11 @@ class CandidateExtractor:
                 # caller retries them. Processing the remaining batches now
                 # would only burn calls the retry discards anyway.
                 break
-        return _merge_results(results)
+        combined = _merge_results(results)
+        if any("speaker" in event.payload for event in events):
+            evidence = {event.id: event for event in events}
+            combined.candidates = [_speaker_type(c, evidence) for c in combined.candidates]
+        return combined
 
     def _call_with_retry(
         self,

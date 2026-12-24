@@ -31,7 +31,7 @@ from octop_memory.application.path_projection import (
     render_raw_md,
     slice_lines,
 )
-from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.retention import OriginReader, extraction_evidence, is_runtime_error
 from octop_memory.pipeline.episode import EpisodeExtractor
 from octop_memory.pipeline.extractor import CandidateExtractor
 from octop_memory.pipeline.page.regenerator import regenerate_dirty
@@ -706,7 +706,19 @@ class MemoryRuntime:
             keep_rules=keep_rules,
             skip_rules=skip_rules,
         )
-        result = extractor.extract(new_events, session_id=session_id)
+        # Include preceding turns when identifying an acknowledgement that
+        # arrived after the last incremental cursor. The cursor still advances
+        # over every raw event once extraction succeeds.
+        hidden: set[str] = set()
+        source = self._memory.backend
+        # A user may have withdrawn a short, exact statement in another
+        # session before the original session was extracted or retried.
+        ids = [event.id for event in new_events if event.user and event.event_type == "user_message"]
+        if ids and isinstance(source, OriginReader):
+            hidden = {key for key, ref in source.recall_origins(ids).items() if ref.withdrawn}
+        eligible = {event.id for event in extraction_evidence(events, hidden_ids=hidden)}
+        evidence = [event for event in new_events if event.id in eligible]
+        result = extractor.extract(evidence, session_id=session_id)
         response["warnings"] = result.warnings
         response["cap_warning"] = result.cap_warning
         response["llm_calls"] = result.llm_calls
@@ -772,7 +784,7 @@ class MemoryRuntime:
                     keep_rules=keep_rules,
                     skip_rules=skip_rules,
                 )
-                ep_result = ep_extractor.extract(new_events, session_id=session_id)
+                ep_result = ep_extractor.extract(evidence, session_id=session_id)
                 if ep_result.episodes:
                     self._memory.add_episodes(ep_result.episodes)
                 response["episodes"] = {

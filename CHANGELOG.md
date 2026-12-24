@@ -11,6 +11,16 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Added
+
+- Optional local ONNX mean-pooled embeddings for the managed Chroma projection. Existing embedding providers and the disabled default are preserved.
+- Optional `now`, `context_entity_ids` and `per_entity_cap` keywords on `MemoryService.recall` for local calendar boundaries, verified name disambiguation and per-owner allocation.
+
+### Changed
+
+- Combine lexical, temporal and optional semantic evidence for automatic Atom recall. Apply entity limits after duplicate suppression and budget checks. Keep exact identifiers distinct and limit background reads after timeouts.
+- Filter explicit user withdrawals during extraction, prompt recall and indexing. New exact-statement cutoffs use namespace metadata without deleting raw history. Structured speaker metadata can disambiguate a quoted speaker during extraction.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added

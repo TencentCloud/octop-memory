@@ -1,0 +1,217 @@
+"""Deterministic controls for the shared, bounded prompt recall path."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from octop_memory.domain.retention import withdrawal_target
+from octop_memory.pipeline.recall.budget import make_budget_state
+from octop_memory.pipeline.recall.diversify import select_for_prompt
+from octop_memory.pipeline.recall.fields import PromptScope, identifiers
+from octop_memory.pipeline.recall.parser import mentioned_month, parse_query, topic_terms
+from octop_memory.pipeline.recall.relevance import apply_relevance, expanded_terms
+from octop_memory.pipeline.recall.rerank import RankedSnippet, RerankCandidate, score_candidate
+from octop_memory.pipeline.recall.suppress import near_duplicate
+
+NOW = datetime(2025, 3, 10, 7, 15, tzinfo=timezone(timedelta(hours=8)))
+
+
+@pytest.mark.parametrize(
+    "text, start, end",
+    [
+        ("yesterday", "03-08T16:00", "03-09T16:00"),
+        ("前天的会议", "03-07T16:00", "03-08T16:00"),
+        ("上周末", "03-07T16:00", "03-09T16:00"),
+        ("last weekend", "03-07T16:00", "03-09T16:00"),
+        ("last week", "03-02T16:00", "03-09T16:00"),
+        ("this week", "03-09T16:00", "03-10T16:00"),
+        ("上个月", "01-31T16:00", "02-28T16:00"),
+        ("this month", "02-28T16:00", "03-10T16:00"),
+        ("在2025-02-10的发布", "02-09T16:00", "02-10T16:00"),
+        ("在2025年2月10日的发布", "02-09T16:00", "02-10T16:00"),
+    ],
+)
+def test_local_calendar(text: str, start: str, end: str) -> None:
+    window = parse_query(text, now=NOW).time_window
+    assert window is not None
+    assert window.start == datetime.fromisoformat(f"2025-{start}+00:00")
+    assert window.end == datetime.fromisoformat(f"2025-{end}+00:00")
+
+
+def test_local_day_spans_dst_and_does_not_reinterpret_named_history() -> None:
+    ny = ZoneInfo("America/New_York")
+    window = parse_query("yesterday", now=datetime(2025, 3, 10, 12, tzinfo=ny)).time_window
+    assert window and window.start and window.end
+    assert window.end - window.start == timedelta(hours=23)
+    assert parse_query("上次的发布计划", now=NOW).time_window is None
+    assert parse_query("上次", now=NOW).time_window is not None
+    assert parse_query("2025-02-29", now=NOW).time_window is None
+    assert parse_query("9999-12-31", now=NOW).time_window is None
+    before = parse_query("before today", now=NOW).time_window
+    assert before and before.start is None and before.end == datetime(2025, 3, 9, 16, tzinfo=UTC)
+
+
+def test_terms_are_bounded_preserve_identifiers_and_exclude_glue() -> None:
+    assert topic_terms(parse_query("What is the budget for it?")) == ("budget",)
+    assert topic_terms(parse_query("What did they like?")) == ("like",)
+    terms = expanded_terms(("buy", "books", "INV-302", "r2d2", "running"))
+    assert {"bought", "buy books", "book", "INV-302", "r2d2", "run"} <= set(terms)
+    assert not {"r2d2s", "INV-302s"} & set(terms)
+    many = tuple(f"code{i}" for i in range(120))
+    assert expanded_terms(many) == many[:96]
+    assert identifiers("工单 INC-52") != identifiers("工单 INC-520")
+    assert identifiers("PR #33") == identifiers("issue 33") != identifiers("port 33")
+    assert identifiers("端口是 8088") == identifiers("port 8088") == {"port:8088"}
+    assert identifiers("保留 30 天，日期 2025-03-12") == set()
+
+
+def _hit(key: str, text: str, score: float, entity: str = "owner") -> RankedSnippet:
+    return RankedSnippet(RerankCandidate(key, "atom", text, NOW, entity_id=entity), score)
+
+
+def test_a_single_month_is_a_local_ranking_hint_only() -> None:
+    window = mentioned_month("in March 2025", NOW)
+    assert window and window.start == datetime(2025, 2, 28, 16, tzinfo=UTC)
+    assert window.end == datetime(2025, 3, 31, 16, tzinfo=UTC)
+    assert mentioned_month("在2025年3月的会议", NOW) == window
+    for query in ["before March 2025", "after Mar. 2025", "2025年3月以来", "March 2025 or April 2025"]:
+        assert mentioned_month(query, NOW) is None
+    timely, late, old = [_hit(k, "project", 0).candidate for k in ("timely", "late", "old")]
+    timely.occurred_at = window.start
+    late.occurred_at = window.end
+    old.occurred_at = window.start - timedelta(seconds=1)
+    for candidate in (timely, late, old):
+        candidate.lexical_rank = 0
+    apply_relevance([timely, late, old], ("project",), "project in March 2025", now=NOW)
+    assert timely.retrieval_score == pytest.approx(1)
+    assert late.retrieval_score == pytest.approx(0.85)
+    assert old.retrieval_score == pytest.approx(0.7)
+
+
+def test_rank_agreement_is_not_a_second_candidate() -> None:
+    both = _hit("both", "agreement", 0.1).candidate
+    lex = _hit("lex", "lexical", 0.1).candidate
+    vec = _hit("vec", "semantic", 0.1).candidate
+    both.lexical_rank, both.vector_rank = 1, 1
+    lex.lexical_rank = 0
+    vec.rank_index = 40
+    vec.vector_rank = 0
+    apply_relevance([lex, vec, both], ("subject",), "subject")
+    assert score_candidate(both, now=NOW).score > score_candidate(lex, now=NOW).score
+    assert score_candidate(vec, now=NOW).factors["bm25"] == pytest.approx(0.45)
+    apply_relevance([lex, both], ("subject",), "subject")
+    assert all(0 <= score_candidate(hit, now=NOW).score <= 1 for hit in (lex, both))
+    apply_relevance([lex], ("subject",), "subject")
+    assert lex.retrieval_score == 1
+
+
+def test_quota_only_charged_after_budget_and_duplicate_checks() -> None:
+    series = [
+        _hit("huge", "abc " * 300, 1),
+        _hit("one", "project release schedule", 0.9),
+        _hit("duplicate", "project release schedule", 0.8),
+        _hit("two", "approval owner", 0.7),
+        _hit("three", "release checklist", 0.6),
+    ]
+    selected = select_for_prompt(
+        series, cap=2, limit=5, threshold=0.85, budget=make_budget_state(total_tokens=100), origins={}
+    )
+    assert [s.candidate.source_id for s in selected] == ["one", "two"]
+    assert not near_duplicate("主服务版本号为1.2.30", "主服务版本号为1.2.03", 0.85)
+    assert not near_duplicate("部门预算最终确认报销", "部门预算最终确认不报销", 0.85)
+
+
+def test_complementary_sessions_cannot_outrank_strong_evidence_or_break_cap() -> None:
+    series = [
+        _hit("one", "first appointment", 1.0),
+        _hit("two", "opening hours", 0.92),
+        _hit("three", "second visit", 0.88),
+        _hit("weak", "nearby pharmacy", 0.1),
+    ]
+    selected = select_for_prompt(
+        series,
+        cap=3,
+        limit=5,
+        threshold=0.85,
+        budget=make_budget_state(total_tokens=1500),
+        origins={"one": "a", "two": "a", "three": "b", "weak": "c"},
+    )
+    assert [s.candidate.source_id for s in selected] == ["one", "three", "two"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Don't forget to buy milk",
+        "Please forget to email her",
+        "I forgot my glasses.",
+        'She said "please forget my number".',
+        "Explain the phrase forget that",
+        "别忘了周一提交周报",
+        "我忘记密码了",
+        "忘记密码了怎么找回？",
+        "忘记密码怎么办",
+        "Forget-me-not is a flower.",
+        "请提醒我别忘记交材料",
+    ],
+)
+def test_ordinary_speech_is_not_a_withdrawal(text: str) -> None:
+    assert withdrawal_target(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Please forget that I wear glasses.",
+        "Could you please forget about the old address?",
+        "Remove my old number from your memory.",
+        "请忘掉我的旧电话号码",
+        "不要再记住我的旧地址",
+    ],
+)
+def test_user_controls_are_not_ordinary_facts(text: str) -> None:
+    assert withdrawal_target(text)
+
+
+@pytest.mark.parametrize(
+    "query,evidence,permitted",
+    [
+        ("Who handles alerts for project BlueSky?", "The RedOak on-call group handles alerts.", False),
+        ("Who handles alerts for project BlueSky?", "The BlueSkyEast on-call group handles alerts.", False),
+        ("Who handles alerts for project BlueSky?", "BlueSky uses an on-call group for alerts.", True),
+        ("这个项目何时上线？", "下周一上线", True),
+        ("上次说的那个项目，发版了么？", "下周一上线", True),
+        ("白鹭项目的发版节奏？", "黄鹂项目每周发版", False),
+        ("production deployment plan", "A staggered pre-production deployment.", False),
+        ("staging deployment plan", "A staggered pre-production deployment.", True),
+        ("测试环境的备份", "生产环境每日备份", False),
+        ("生产环境和测试环境比较", "每天对测试环境做一次备份", True),
+        ("贵司的文档有更新吗？", "昨天更新了操作手册", True),
+    ],
+)
+def test_prompt_scope(query: str, evidence: str, permitted: bool) -> None:
+    assert PromptScope.parse(query, query.casefold()).permits(evidence) is permitted
+
+
+def test_alias_does_not_have_to_occur_in_the_displayed_fact() -> None:
+    assert PromptScope.parse("What changed in BlueSky?", "what changed in        ?").permits("The shipping rate rose.")
+
+
+def test_sql_stage_does_not_wait_for_worker_shutdown_on_timeout() -> None:
+    from threading import Event
+    from time import monotonic
+
+    from octop_memory.pipeline.recall.timeout import TimeoutExceededError, with_deadline
+
+    release = Event()
+    start = monotonic()
+    try:
+        with pytest.raises(TimeoutExceededError):
+            with_deadline(lambda: release.wait(2), stage="atom", budget_ms=15)
+        assert monotonic() - start < 0.5
+        assert with_deadline(lambda: 42, stage="atom", budget_ms=250) == 42
+    finally:
+        release.set()

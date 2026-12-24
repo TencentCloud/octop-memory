@@ -391,3 +391,27 @@ host ceilings fixed. When reported reasoning consumes all output tokens, stop bu
 Growing or splitting in that case can repeat the same cost without producing any structured output.
 Adapters opt in to task preferences and may apply them after routing. Legacy clients keep their signature.
 Missing usage details leave the ordinary bounded recovery path in effect.
+
+## ADR-057: Fuse evidence before allocating automatic prompt slots (local implementation)
+
+A flat rank offset can bury even the best semantic candidate below weak lexical hits. Keep one
+candidate per Atom with an independent rank for each retrieval path. Combine rank votes on the same
+scale with topical coverage, then apply small value and calendar cues. Preserve explicit caller
+weights and the broad-query recency prior. Charge owner quotas only for facts that fit the budget.
+A comparison may favor an unrepresented quote session. This cost is bounded by the candidate pool.
+A host may supply trusted participants to resolve a name collision. Frequency cannot establish identity.
+
+Revalidate live evidence after optional vector I/O. Separate bounded pools allow a timed-out stage
+to stop blocking the caller without creating an unbounded backlog. Local ONNX is opt-in under the
+derived projection in ADR-048. Retrieval alone cannot measure answer quality. Revisit weights and
+thresholds using paired coverage, precision controls and latency on fresh, representative histories.
+
+## ADR-058: Exclude direct withdrawals using source provenance (local implementation)
+
+A quotation of a forget request can survive as a positive assertion. Recheck cited sources at
+extraction, projection and prompt time. For new captures, atomically store the latest cutoff for a
+bounded exact statement scoped by host and author or anonymous conversation. Preserve raw evidence,
+allow later statements, and keep model-generated paraphrases out of the matching rule. A semantic
+match cannot establish consent to erase data. Receipts add a metadata write on matching turns and
+a batched lookup on affected read paths. Revisit coverage, key retention, and explicit tool behavior
+before extending this into an erasure workflow. See [limits](KNOWN_RISKS.md#retrieval-quality-and-validation).

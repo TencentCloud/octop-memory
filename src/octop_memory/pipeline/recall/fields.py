@@ -5,6 +5,98 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from octop_memory.domain.alias import normalize_alias
+
+# A number in an order, ticket, endpoint or release is part of its identity.
+# Deliberately exclude ordinary quantities, calendar dates and natural-language
+# comparisons. Entity names already consumed by the router are absent here.
+_IDENTIFIER = re.compile(
+    r"(?<![a-z0-9_-])(?:[a-z][a-z0-9_]*-\d+|v\d+(?:\.\d+){1,3}|"
+    r"\d+\.\d+\.\d+(?:\.\d+)?)(?![a-z0-9_-]|\.\d)"
+)
+_LABELLED_NUMBER = re.compile(
+    r"(?:(?P<port>(?<![a-z0-9_])port|端口(?:号)?)|(?<![a-z0-9_])(?:issue|pr|ticket)\s*#?|#|工单(?:号)?)"
+    r"\s*(?:是|为|is\b)?\s*[:=]?\s*(?P<number>\d+)(?![a-z0-9])"
+)
+
+
+def identifiers(text: str) -> set[str]:
+    """Literal mention keys. Do not treat 80, 8080 and ABC-80 as interchangeable."""
+    normalized = normalize_alias(text)
+    values = {
+        key.removeprefix("v") if key.startswith("v") and "." in key else key for key in _IDENTIFIER.findall(normalized)
+    }
+    for match in _LABELLED_NUMBER.finditer(normalized):
+        values.add(("port:" if match["port"] else "#") + match["number"])
+    return values
+
+
+# A product token can be present before a host has created an Entity for
+# it. Do not substitute the closest known project's facts just because
+# they have a similar field. Avoid treating ordinary capitalized words
+# (dates, sentence starts, personal names) as product identifiers.
+_PRODUCT = re.compile(
+    r"(?<![a-zA-Z0-9_])(?:"
+    r"(?i:(?:using|does|for|in|on|with|from|our|the)\s+)[A-Za-z][a-z]+[A-Z][A-Za-z0-9]+|"
+    r"(?i:project\s+)[A-Z][a-zA-Z0-9-]+|"
+    r"[A-Z][a-zA-Z0-9-]+(?=\s*(?:的?\s*(?:预发|生产|测试|开发|正式)环境|\s+(?i:portal|app|website|service)\b)))"
+    r"(?![a-zA-Z0-9_])"
+)
+_NAMED_PROJECT = re.compile(r"(?:^|[，、\s])(?:请问|关于|对于)?([㐀-鿿]{2,6})项目")
+_GENERIC_PROJECTS = {"这个", "那个", "我们", "当前", "上次", "上个", "其他", "我的", "所有", "这些", "哪些", "之前的"}
+
+_ENVIRONMENTS = (
+    re.compile(r"预发布?环境|预发(?!布)|\b(?:staging|pre-?prod(?:uction)?)\b", re.I),
+    re.compile(r"生产环境|正式环境|线上环境|(?<!pre-)\bprod(?:uction)?\b", re.I),
+    re.compile(r"测试环境|\b(?:test|qa) env(?:ironment)?\b", re.I),
+    re.compile(r"开发环境|\bdev(?:elopment)? env(?:ironment)?\b", re.I),
+)
+
+
+def _environments(text: str) -> set[int]:
+    return {i for i, pattern in enumerate(_ENVIRONMENTS) if pattern.search(text)}
+
+
+@dataclass(frozen=True)
+class PromptScope:
+    """Exact constraints apply equally to lexical and vector prompt hits."""
+
+    handles: set[str]
+    products: tuple[re.Pattern[str], ...]
+    environments: set[int]
+
+    @classmethod
+    def parse(cls, query: str, topic: str) -> PromptScope:
+        # The router removed resolved entity names from the normalized topic.
+        # Aliases stay usable even when absent from the displayed assertion.
+        query = " ".join(query.split())
+        names = {normalize_alias(m[0].split()[-1]) for m in _PRODUCT.finditer(query)}
+        names.update(
+            name
+            for name in _NAMED_PROJECT.findall(query)
+            if name not in _GENERIC_PROJECTS and not name.endswith(("那个", "这个", "哪个", "的", "这些", "那些"))
+        )
+        products = tuple(
+            re.compile(r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])")
+            for name in sorted(names)
+            if name in topic
+        )
+        return cls(identifiers(topic), products, _environments(topic))
+
+    def permits(self, text: str) -> bool:
+        # Questions comparing two handles may require separate facts.
+        if self.handles and self.handles.isdisjoint(identifiers(text)):
+            return False
+        if self.products:
+            normalized = normalize_alias(text)
+            if not any(p.search(normalized) for p in self.products):
+                return False
+        if self.environments:
+            other = _environments(text)
+            if other and self.environments.isdisjoint(other):
+                return False
+        return True
+
 
 @dataclass(frozen=True)
 class Vocabulary:
@@ -24,9 +116,19 @@ _WEEKLY = _vocab(
     "周报",
     "每周总结",
     "weekly report",
+    "weekly reports",
+    "weekly update",
+    "weekly updates",
+    "weekly summary",
+    "weekly summaries",
 )
 _MONTHLY = _vocab(
-    r"月报|(?:每月|本月)(?:的)?(?:工作)?(?:报告|汇总|总结|小结)|\bmonthly (?:report|summary)", "月报", "monthly report"
+    r"月报|(?:每月|本月)(?:的)?(?:工作)?(?:报告|汇总|总结|小结)|\bmonthly (?:report|summary)",
+    "月报",
+    "monthly report",
+    "monthly reports",
+    "monthly summary",
+    "monthly summaries",
 )
 
 # Contact roles are independent of the field (e.g. phone or e-mail).

@@ -605,3 +605,41 @@ def test_budget_growth_shares_json_repair_allowance() -> None:
 
     result = CandidateExtractor(llm=Client(), max_retries=1).extract([_make_event("e", "short")])
     assert result.llm_calls == 2 and "parse failed" in (result.failure_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("speaker", "expected"),
+    [
+        ({"name": "Riley", "entity_type": "Person"}, "Person"),
+        ({"name": "RILEY", "entity_type": "Person"}, "Person"),
+        ({"name": "Riley", "entity_type": "User"}, "User"),
+        ({"name": "Another", "entity_type": "Person"}, "User"),
+        ({"name": "Riley"}, "User"),
+        ("Riley", "User"),
+        (None, "User"),
+    ],
+)
+def test_named_transcript_speaker_keeps_person_type(speaker: object, expected: str) -> None:
+    event = _make_event("raw-1", "Riley: I am a bus driver.")
+    if speaker is not None:
+        event.payload["speaker"] = speaker
+    client = MockLLMClient(
+        default_response=_candidate_payload(
+            subject={"name": "Riley", "entity_type": "User"},
+            verbatim_quote="I am a bus driver.",
+            assertion="Riley is a bus driver.",
+        )
+    )
+    item = CandidateExtractor(llm=client).extract([event]).candidates[0]
+    assert item.subject_entity_type == expected
+    assert item.subject_name == "Riley" and item.target_entity_id is None
+
+
+def test_transcript_metadata_cannot_reassign_the_account_or_an_unverified_quote() -> None:
+    event = _make_event("raw-1", "Riley: I am a bus driver.")
+    for subject, quote in [("User", "I am a bus driver."), ("Riley", "I am a pilot.")]:
+        event.payload["speaker"] = {"name": subject, "entity_type": "Person"}
+        client = MockLLMClient(
+            default_response=_candidate_payload(subject={"name": subject, "entity_type": "User"}, verbatim_quote=quote)
+        )
+        assert CandidateExtractor(llm=client).extract([event]).candidates[0].subject_entity_type == "User"

@@ -96,6 +96,24 @@ Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL).
 }
 ```
 
+For offline CPU inference, point the same section at a trusted local model directory. No API key or download is required. The environment needs `onnxruntime`, `tokenizers` and `numpy` in addition to the Chroma index. The directory must contain `tokenizer.json` and either `onnx/model.onnx` or `model.onnx`. Set `dimensions` to the graph's actual hidden width.
+
+```json
+{
+  "embedding": {
+    "enabled": true,
+    "provider": "onnx",
+    "model": "/path/to/trusted-model",
+    "dimensions": 768,
+    "directory": "./example-vectors",
+    "max_length": 256,
+    "threads": 2
+  }
+}
+```
+
+The graph must accept int64 `input_ids` and `attention_mask`, optionally `token_type_ids`, and return per-token embeddings in the first output. The encoder uses masked mean pooling and L2 normalization. Choose a model designed for this pooling. Optional `query_prefix` and `document_prefix` are prepended verbatim, including whitespace. Explicitly bump `revision` for external data files or in-place model changes. Calibrate the cosine floor on both known matches and queries with no relevant facts before changing the default `0.75`. Lower thresholds can admit unrelated facts.
+
 Pass the inner object as `Memory(..., embedding_config=config["embedding"])` in Python. The CLI and built-in MCP read the top-level section. Search through `MemoryService.recall()` or MCP `memory_search`; a returned path opens with `memory_get`. Call `memory.close()` when the host releases its instance.
 
 Use the same database and namespace as the service for maintenance. For PostgreSQL, replace `--db ./example.db` with `--backend postgres --dsn "$TEST_POSTGRES_DSN"` pointing at the intended database.
@@ -106,6 +124,10 @@ octop-memory --config config.json --namespace example --db ./example.db db sync-
 ```
 
 New writes update the projection after relational commit. After an import, restore, outage or interrupted rebuild, rerun the sync and inspect pending, failed and stale counts. Each batch skips persisted fingerprints already current. Use one process to write a local Chroma directory at a time. Stop its MCP service before running the standalone repair CLI against that directory. To change models, build and verify the new generation with the new config, then restart the service with that config. Explicitly bump `revision` when replacing weights under the same model name. To disable semantic recall, set `enabled` to false and reopen the instance. An explicit search allows 1500 ms for the vector stage by default. Adjust `query_budget_ms` for the endpoint. Automatic prefetch retains its 200 ms total budget and may return only keyword hits on a slow model response. Tune `min_similarity` with labeled retrieval and no-answer cases for the selected model.
+
+Python hosts can pass a timezone-aware `now` to `MemoryService.recall` to anchor relative dates, plus `context_entity_ids` containing verified participant IDs from that namespace. A name collision is resolved only if exactly one matching entity is among the supplied IDs. Never populate them from model output or the query. They do not authorize access. To replay a past query, supply the database snapshot visible at that time. `now` alone cannot restore history. `per_entity_cap` defaults to 3. Raising it can help combine facts about one subject but still respects the global result and token limits.
+
+Automatic recall combines lexical and optional semantic ranks across eligible Atoms. A direct request to forget something is not evidence of that fact. New, narrowly recognized requests can suppress earlier exact user statements at automatic recall and indexing. This safeguard leaves stored evidence intact. Raw records, explicit tools, historical projections, and similar paraphrases require separate handling. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
 
 ## JSON-RPC bridge
 

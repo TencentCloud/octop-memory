@@ -201,3 +201,143 @@ def test_explicit_atom_search_can_wait_longer_than_prefetch(setup_projection, mo
     assert runtime.memory_search(args)["hits"] == []
     assert [hit["source_id"] for hit in runtime.memory_search(args, active_search=True)["hits"]] == [target]
     mem.close()
+
+
+@pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
+def test_control_sources_never_sent_to_embedding_and_old_vectors_are_removed(setup_projection, monkeypatch):
+    from dataclasses import replace
+
+    from octop_memory.storage.vector.managed import revision
+
+    ns, backend, settings, config = setup_projection
+    calls = []
+
+    def embed(self, text):
+        calls.append(text)
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(OpenAIEmbeddingProvider, "embed", embed)
+    mem = Memory(ns, backend, settings, embedding_config=config)
+    try:
+        service = MemoryService(mem)
+        idx = mem.managed_embedding
+        clean = mem.store("Thursday reservation at noon").atom_id
+        atom = mem.get_atom(clean)
+        assert calls == [atom.assertion]
+        calls.clear()
+        control = mem.add_raw("Please forget my restaurant name.", event_type="user_message", session_id="source")
+        mixed = replace(
+            atom, id="mixed", raw_event_ids=[*atom.raw_event_ids, control.id], assertion="A sushi restaurant."
+        )
+        mem.add_atom(mixed)
+        assert not service.recall("Please forget Thursday's reservation.").snippets
+        assert not calls
+        assert idx.index.indexed_ids(0, 8) == [clean]
+        idx.index.upsert(mixed.id, [1.0, 0.0], {"revision": revision(mixed.assertion)})
+        assert idx.sync(1, status_only=True)["stale"] == 1
+        assert idx.sync(1)["removed"] == 1
+        assert idx.sync(1)["current"] == 1
+        assert not calls
+        assert idx.index.indexed_ids(0, 8) == [clean]
+        assert {s.source_id for s in service.recall("restaurant").snippets} == {clean}
+        assert calls == ["restaurant"]
+    finally:
+        mem.close()
+
+
+@pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
+def test_deprecation_during_vector_read_also_removes_lexical_vote(setup_projection, monkeypatch):
+    ns, backend, settings, config = setup_projection
+    monkeypatch.setattr(OpenAIEmbeddingProvider, "embed", lambda self, text: [1.0, 0.0])
+    memory = Memory(ns, backend, settings, embedding_config=config)
+    try:
+        service = MemoryService(memory)
+        original = memory.store("Canary rollout uses a blue label.").atom_id
+        assert [s.source_id for s in service.recall("canary rollout").snippets] == [original]
+        revoked = []
+
+        def revoke_during_query(self, text):
+            revoked.append(memory.deprecate_atom(original))
+            return [1.0, 0.0]
+
+        monkeypatch.setattr(OpenAIEmbeddingProvider, "embed", revoke_during_query)
+        result = service.recall("canary rollout")
+        assert revoked == [True]
+        assert not result.snippets and not result.rendered
+    finally:
+        memory.close()
+
+
+@pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
+def test_exact_lookup_and_mutable_owner_context(setup_projection, monkeypatch):
+    ns, backend, settings, config = setup_projection
+    seen = []
+
+    def embed(self, text):
+        seen.append(text)
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(OpenAIEmbeddingProvider, "embed", embed)
+    memory = Memory(ns, backend, settings, embedding_config=config)
+    try:
+        service = MemoryService(memory)
+        first, _, _ = memory.create_atom("Request CAT-221 is ready.", entity_name="Wren")
+        memory.create_atom("Request CAT-2218 was approved.", entity_name="Firebird")
+        seen.clear()
+        assert [s.source_id for s in service.recall("Wren CAT-221 status?").snippets] == [first.id]
+        assert seen == []
+        assert service.recall("Wren").snippets and seen == []
+        assert service.recall("Wren request status").snippets[0].source_id == first.id
+        assert seen == ["request status"]
+        assert not service.recall("Wren CAT-228 status?").snippets
+        assert "wren" not in seen[-1].lower()
+        assert not service.recall("Please forget about Wren.").snippets
+        assert len(seen) == 2
+    finally:
+        memory.close()
+
+
+@pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
+def test_prior_withdrawn_fact_is_hidden_during_query_and_backfill(setup_projection, monkeypatch):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    ns, backend, settings, config = setup_projection
+    seen = []
+
+    def embed(self, text):
+        seen.append(text)
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(OpenAIEmbeddingProvider, "embed", embed)
+    mem = Memory(ns, backend, settings, embedding_config=config)
+    try:
+        text = "I use the blue shuttle."
+        event = mem.add_raw(text, event_type="user_message", user="operator", session_id="old")
+        seed = mem.get_atom(mem.store("Weekend visitors can park in the garage.").atom_id)
+        prior = replace(
+            seed, id="shuttle", quote_event_id=event.id, raw_event_ids=[event.id], verbatim_quote=text, assertion=text
+        )
+        mem.add_atom(prior)
+        idx = mem.managed_embedding
+        assert prior.id in idx.index.indexed_ids(0, 10)
+        mem.add_raw_batch(
+            [
+                replace(
+                    event,
+                    id="withdraw",
+                    session_id="new",
+                    content="Please forget that I use the blue shuttle.",
+                    timestamp=event.timestamp + timedelta(minutes=3),
+                )
+            ]
+        )
+        seen.clear()
+        assert prior.id not in [s.source_id for s in MemoryService(mem).recall("blue shuttle").snippets]
+        assert not idx.publish(prior, [1.0, 0.0])
+        assert idx.sync(1, status_only=True)["stale"] == 1
+        assert idx.sync(1)["removed"] == 1
+        assert idx.sync(1)["indexed"] == 0
+        assert seen == ["blue shuttle"]
+    finally:
+        mem.close()

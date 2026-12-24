@@ -1,4 +1,4 @@
-"""Latency timeout primitives (D43-A — 100ms soft / 200ms hard).
+"""Stage deadlines for recall (D43-A).
 
 The recall pipeline is on the user's per-turn critical path. Default
 budgets:
@@ -6,11 +6,11 @@ budgets:
 - **atom FTS** ≤ 50ms
 - **page lookup** ≤ 30ms
 - **raw FTS** ≤ 30ms
-- **total recall** ≤ 200ms (hard kill — return whatever's accumulated)
+- **total stage budget** 200ms (excludes cancellation of native calls)
 
 We expose two helpers:
 
-- :func:`with_deadline` — context manager that runs a callable inside
+- :func:`with_deadline` — helper that runs a callable inside
   a thread and aborts if it doesn't return within ``budget_ms``. The
   thread is allowed to finish in the background (we can't kill native
   SQLite calls cleanly), but we don't wait for it.
@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 DEFAULT_TOTAL_BUDGET_MS = 200
-"""Hard wall on the entire recall call."""
+"""Default shared budget for staged reads, including worker admission."""
 
 DEFAULT_ATOM_BUDGET_MS = 50
 DEFAULT_PAGE_BUDGET_MS = 30
@@ -51,51 +51,48 @@ class TimeoutExceededError(Exception):
         self.budget_ms = budget_ms
 
 
-def with_deadline[T](
-    fn: Callable[[], T],
-    *,
-    stage: str,
-    budget_ms: int,
-) -> T:
-    """Run ``fn()`` in a worker thread, abort if it exceeds ``budget_ms``.
+class _ReadPool:
+    """Admit only bounded, read-only work. A timed-out native read may finish later."""
 
-    Returns ``fn()``'s value on success. Raises :class:`TimeoutExceededError`
-    on timeout. The worker thread is left running in the background;
-    callers MUST tolerate the duplicate work (idempotent reads only).
+    def __init__(self, size: int, prefix: str):
+        self.workers = concurrent.futures.ThreadPoolExecutor(max_workers=size, thread_name_prefix=prefix)
+        self.slots = threading.BoundedSemaphore(size)
 
-    Single-shot per call: this allocates a fresh executor each time,
-    which is ~50us overhead — fine for the per-turn recall path.
-    """
-    if budget_ms <= 0:
-        # Caller has already burned the budget — short-circuit.
-        raise TimeoutExceededError(stage=stage, budget_ms=budget_ms)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(fn)
+    def run[T](self, fn: Callable[[], T], stage: str, budget_ms: int, *, wait: bool) -> T:
+        seconds = budget_ms / 1000.0
+        deadline = time.monotonic() + seconds
+        if seconds <= 0 or not self.slots.acquire(timeout=seconds if wait else 0):
+            raise TimeoutExceededError(stage, budget_ms)
         try:
-            return future.result(timeout=budget_ms / 1000.0)
+            if time.monotonic() >= deadline:
+                raise TimeoutExceededError(stage, budget_ms)
+            future = self.workers.submit(fn)
+        except BaseException:
+            self.slots.release()
+            raise
+        future.add_done_callback(lambda _: self.slots.release())
+        try:
+            return future.result(timeout=max(0.0, deadline - time.monotonic()))
         except concurrent.futures.TimeoutError as exc:
-            raise TimeoutExceededError(stage=stage, budget_ms=budget_ms) from exc
+            future.cancel()
+            raise TimeoutExceededError(stage, budget_ms) from exc
 
 
-# A timed-out embedding HTTP call may continue until its transport timeout.
-# Reserve a bounded slot before submission so concurrent recalls never queue stale requests.
-_VECTOR_WORKERS = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="memory-vector")
-_VECTOR_SLOTS = threading.BoundedSemaphore(4)
+# Do not use an executor context manager in the request path. Its shutdown
+# waits for the worker even when result(timeout=...) has already timed out.
+# Slow embedding connections must not consume the SQL reader slots.
+_READS = _ReadPool(16, "memory-lookup")
+_VECTORS = _ReadPool(4, "memory-vector")
+
+
+def with_deadline[T](fn: Callable[[], T], *, stage: str, budget_ms: int) -> T:
+    """Wait at most the stage budget, including waiting for a free SQL worker."""
+    return _READS.run(fn, stage, budget_ms, wait=True)
 
 
 def vector_with_deadline[T](fn: Callable[[], T], budget_ms: int) -> T:
-    if budget_ms <= 0 or not _VECTOR_SLOTS.acquire(blocking=False):
-        raise TimeoutExceededError("vector", budget_ms)
-    try:
-        future = _VECTOR_WORKERS.submit(fn)
-    except BaseException:
-        _VECTOR_SLOTS.release()
-        raise
-    future.add_done_callback(lambda _: _VECTOR_SLOTS.release())
-    try:
-        return future.result(timeout=budget_ms / 1000)
-    except concurrent.futures.TimeoutError as exc:
-        raise TimeoutExceededError("vector", budget_ms) from exc
+    """Immediately fall back to lexical recall when vector workers are saturated."""
+    return _VECTORS.run(fn, "vector", budget_ms, wait=False)
 
 
 @dataclass

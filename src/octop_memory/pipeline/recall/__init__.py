@@ -31,7 +31,12 @@ from typing import Literal
 
 from octop_memory.core import Memory
 from octop_memory.domain.raw_search import raw_search_text
-from octop_memory.domain.retention import MANUAL_DOCUMENTS_RECALL_KEY, is_runtime_error
+from octop_memory.domain.retention import (
+    MANUAL_DOCUMENTS_RECALL_KEY,
+    eligible_origins,
+    is_runtime_error,
+    withdrawal_target,
+)
 from octop_memory.pipeline.recall.rerank import RerankCandidate
 from octop_memory.pipeline.recall.suppress import manual_recall_policy
 from octop_memory.storage.driver_errors import DRIVER_ERRORS
@@ -336,6 +341,7 @@ def recall_for_prompt(
     total_budget_ms: int = 200,
     cache: object | None = None,
     now: datetime | None = None,
+    context_entity_ids: tuple[str, ...] = (),
     raw_policy: str = "fallback",
     atom_only: bool = True,
     manual_context: dict[str, str] | None = None,
@@ -372,6 +378,9 @@ def recall_for_prompt(
     if not query or not query.strip():
         return RecallResult(snippets=[], rendered="")
 
+    if limit <= 0 or (atom_only and withdrawal_target(query)):
+        return RecallResult(snippets=[], rendered="")
+
     try:
         return _recall_for_prompt_impl(
             memory,
@@ -387,6 +396,7 @@ def recall_for_prompt(
             total_budget_ms=total_budget_ms,
             cache=cache,
             now=now,
+            context_entity_ids=context_entity_ids,
             raw_policy=raw_policy,
             atom_only=atom_only,
             manual_context=manual_context,
@@ -411,40 +421,51 @@ def _recall_for_prompt_impl(
     total_budget_ms: int,
     cache: object | None,
     now: datetime | None,
+    context_entity_ids: tuple[str, ...],
     raw_policy: str,
     atom_only: bool,
     manual_context: dict[str, str] | None,
 ) -> RecallResult:
     from datetime import UTC
 
+    from octop_memory.domain.datetime import as_utc
     from octop_memory.pipeline.recall.budget import (
         DEFAULT_TOTAL_TOKENS,
-        estimate_tokens,
         make_budget_state,
     )
     from octop_memory.pipeline.recall.cache import RecallCache
-    from octop_memory.pipeline.recall.diversify import diversify
+    from octop_memory.pipeline.recall.diversify import select_for_prompt
+    from octop_memory.pipeline.recall.fields import PromptScope
     from octop_memory.pipeline.recall.multi_source import gather_candidates
-    from octop_memory.pipeline.recall.parser import parse_query
+    from octop_memory.pipeline.recall.parser import parse_query, topic_terms
+    from octop_memory.pipeline.recall.relevance import TOPICAL_WEIGHTS, apply_relevance, asks_for_multiple
     from octop_memory.pipeline.recall.rerank import DEFAULT_WEIGHTS, rerank
     from octop_memory.pipeline.recall.router import route
-    from octop_memory.pipeline.recall.suppress import suppress_duplicates
     from octop_memory.pipeline.recall.thread_state import push_query_mentions, push_recall_hits
     from octop_memory.pipeline.recall.timeout import Stopwatch
 
-    pin = now or datetime.now(UTC)
+    sw = Stopwatch(total_budget_ms=total_budget_ms)
+    clock = now or datetime.now(UTC)
+    pin = as_utc(clock)
+    parsed = parse_query(query, now=clock)
+    # Re-resolve before accepting a cache hit. A newly ambiguous name
+    # or a different thread focus must invalidate the previous result.
+    decision = route(memory, parsed, thread_id=thread_id, context_entity_ids=context_entity_ids)
 
     # 1. Cache lookup --------------------------------------------------
-    typed_cache: RecallCache | None = (
-        cache if isinstance(cache, RecallCache) and memory.managed_embedding is None else None
-    )
+    typed_cache: RecallCache | None = cache if isinstance(cache, RecallCache) and memory.vector_index is None else None
     manual_policy = memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY)
     floor = min_token_coverage if min_token_coverage > 0 else 0.0
     cache_thread = thread_id
-    if thread_id is not None:
+    if typed_cache is not None and thread_id is not None:
         cache_revision = json.dumps(
             {
                 "atom_only": atom_only,
+                "store": (memory.namespace, id(memory)),
+                "route": (decision.sources, decision.resolved_entity_ids, decision.topic, decision.contextual),
+                "tuning": (weights, per_entity_cap, suppress_threshold, total_budget_tokens, total_budget_ms),
+                "clock": pin.isoformat() if now is not None else None,
+                "window": str(parsed.time_window),
                 "raw_policy": raw_policy,
                 "min_token_coverage": floor,
                 "limit": limit,
@@ -459,13 +480,11 @@ def _recall_for_prompt_impl(
     if typed_cache is not None and cache_thread is not None:
         hit = typed_cache.get(thread_id=cache_thread, query=query)
         if hit is not None:
-            return hit
+            live = memory.live_atoms_by_id([s.source_id for s in hit.snippets])
+            eligible = eligible_origins(memory.backend, list(live.values()))
+            if all(s.source_id in eligible and live[s.source_id].assertion.strip() == s.text for s in hit.snippets):
+                return hit
 
-    sw = Stopwatch(total_budget_ms=total_budget_ms)
-
-    # 2-3. Parse + route -----------------------------------------------
-    parsed = parse_query(query, now=pin)
-    decision = route(memory, parsed, thread_id=thread_id)
     sources = tuple(
         s
         for s in decision.sources
@@ -499,6 +518,22 @@ def _recall_for_prompt_impl(
         manual_context=manual_context,
         min_token_coverage=floor,
     )
+    origins: dict[str, str] = {}
+    if atom_only:
+        atoms = [c.raw_payload for c in candidates if isinstance(c.raw_payload, AtomCard)]
+        if "vector" in sources and atoms:
+            # An Atom may have been retired while we waited for the optional
+            # provider. Discard stale lexical votes as well as vector hits.
+            live = memory.live_atoms_by_id([a.id for a in atoms])
+            atoms = [a for a in atoms if live.get(a.id) == a]
+        allowed = eligible_origins(memory.backend, atoms)
+        origins = {key: value for key, value in allowed.items() if value}
+        candidates = [c for c in candidates if c.source_id in allowed]
+        scope = PromptScope.parse(query, parsed.topic if parsed.topic is not None else query)
+        candidates = [c for c in candidates if scope.permits(c.text)]
+    if decision.contextual:
+        # Do not re-introduce a namesake through cross-owner lexical hits.
+        candidates = [c for c in candidates if c.entity_id in decision.resolved_entity_ids]
     candidates = _filter_prompt_raw(
         candidates,
         thread_id=thread_id,
@@ -510,35 +545,27 @@ def _recall_for_prompt_impl(
 
     # 6. Rerank --------------------------------------------------------
     use_weights = weights or DEFAULT_WEIGHTS
+    if atom_only and weights is None and (terms := topic_terms(parsed)):
+        apply_relevance(candidates, terms, parsed.text, now=clock)
+        use_weights = TOPICAL_WEIGHTS
+    if weights is not None or not asks_for_multiple(parsed.text):
+        origins = {}
     ranked = rerank(candidates, weights=use_weights, now=pin)
 
-    # 7. Diversify -----------------------------------------------------
-    diversified = diversify(ranked, cap=per_entity_cap, limit=None)
-
-    # 8. Suppress ------------------------------------------------------
-    suppressed = suppress_duplicates(diversified, threshold=suppress_threshold)
-
-    # 9. Budget enforcement -------------------------------------------
-    budget = make_budget_state(total_tokens=total_budget_tokens or DEFAULT_TOTAL_TOKENS)
+    # 7-9. Diversity, suppression and token budget share one accepted set.
+    selected = select_for_prompt(
+        ranked,
+        cap=per_entity_cap,
+        limit=limit,
+        threshold=suppress_threshold,
+        budget=make_budget_state(total_tokens=total_budget_tokens or DEFAULT_TOTAL_TOKENS),
+        origins=origins,
+    )
     accepted: list[RecallSnippet] = []
     hit_entity_ids: list[str] = []
-    for ranked_snippet in suppressed.kept:
-        if len(accepted) >= limit:
-            break
+    for ranked_snippet in selected:
         c = ranked_snippet.candidate
         text = c.text.strip()
-        if not text:
-            continue
-        bucket: str
-        if c.layer == "atom":
-            bucket = "atom"
-        elif c.layer == "page_headline":
-            bucket = "page_headline"
-        else:
-            bucket = "raw"
-        tokens_needed = estimate_tokens(text)
-        if not budget.try_charge(bucket, tokens_needed):  # type: ignore[arg-type]
-            continue
         accepted.append(
             RecallSnippet(
                 source_id=c.source_id,

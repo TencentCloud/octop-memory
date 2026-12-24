@@ -106,6 +106,19 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Retrieval quality and validation
 
+- Active Atom source coverage can exceed support in the displayed assertion. A session can contain unrelated turns.
+  Audit regressed pairs, held-out histories and answer quality separately. Comparison questions may still require more evidence than the configured total or owner cap.
+- Calendar filters use the stored occurrence time, which can differ from the time of the described event.
+  Caller-supplied participants and speaker metadata must come from a trusted source. They cannot repair existing misattribution.
+- Direct withdrawal controls are recognized heuristically in English and Chinese. Indirect references, composite
+  statements, changed wording, very long targets, missing evidence and historical controls without a cutoff can escape.
+  A command-like quotation can be suppressed incorrectly. Raw records, explicit evidence access, existing pages and
+  old generations can still contain the information. Sync the active projection after capture to remove stale entries.
+  Receipts persist in namespace metadata. Opaque hashes must still be protected like other store data.
+- Bounded workers can finish after a stage timeout and under load may skip useful vector results. The 200 ms
+  automatic stage budget does not bound all parsing, SQL validation, lock contention, or host operations.
+  Use trusted local model files and bump the generation for sidecar changes. Matching dimensions alone do not
+  establish pooling compatibility.
 - An unseen spelling can leave only a global topic match. Short overlapping terms may match the correct project but the wrong property. Widely paraphrased questions can still return no answer. The checked-in entity replay measures these separately.
 
 - Field rules cover file size limits, log/backup retention, weekly/monthly document formats, phone numbers and email addresses. Unrecognized fields use topical recall. Supported fields may abstain on unusual units, roles or values appearing only in a quote. Generated search phrases are optional indexing hints. Their quality depends on the extractor. The frozen replay uses legacy atoms and is a development regression set. Large concurrent workloads and real-world paraphrase coverage remain unmeasured.
@@ -113,8 +126,8 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 - PostgreSQL also matches Chinese substrings in legacy unsegmented atom text. The synthetic replay exercises this path but does not measure large-namespace latency under concurrent load.
 
 - Atom-only injection can return off-topic atoms. The optional [coverage floor](PROJECT_MAP.md#recall-threshold-and-result-limits)
-  uses lexical overlap. A low floor can admit a wrong port on a shared word, and a high floor can miss a
-  paraphrase. Independent durable-value checks and workload-specific negative-query evaluation remain follow-up work.
+  uses lexical overlap. Exact supported handles have a separate prompt check. A low floor can still admit an unrelated
+  property on a shared word. A high floor can miss a lexical paraphrase. Independent durable-value checks and workload-specific negative-query evaluation remain follow-up work.
 - Hermes captures raw without automatic extraction; its prefetch stays empty until canonical atoms exist through save or promotion.
 - Machine load affects recall wall-clock budgets. Distinguish scheduling jitter from actual retrieval regressions when investigating timeouts.
 - Managed local Chroma has a real-service synthetic evaluation for SQLite and PostgreSQL. One process owns

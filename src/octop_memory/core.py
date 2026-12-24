@@ -16,11 +16,13 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from octop_memory.domain import codex_review
 from octop_memory.domain.capture import receipt_key, stored_event_key, verify_capture_revision
+from octop_memory.domain.retention import eligible_origins
 from octop_memory.storage.backends import (
     _UNSET,
     CodexReviewBackend,
     MemoryBackend,
     RawCaptureBackend,
+    RecallBatchBackend,
     SearchIndexMaintenance,
     _Unset,
 )
@@ -829,6 +831,14 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 self._link_atom_to_tree(atom, parent_id=parent_id)
         if atom.deprecated_at is None:
             self._index_atom_vector(atom)
+
+    def live_atoms_by_id(self, atom_ids: Sequence[str]) -> dict[str, AtomCard]:
+        """Resolve derived or cached IDs against the current namespace."""
+        if not atom_ids:
+            return {}
+        if isinstance(self._backend, RecallBatchBackend):
+            return self._backend.live_atoms_by_id(atom_ids)
+        return {k: a for k in atom_ids if (a := self.get_atom(k)) and a.deprecated_at is None}
 
     def get_atom(self, atom_id: str) -> AtomCard | None:
         return self._backend.get_atom(atom_id)
@@ -2288,6 +2298,12 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
     def _write_atom_vector(self, atom: AtomCard, embedding: builtins.list[float] | None) -> None:
         if self._vector_index is None:
+            return
+        try:
+            if atom.id not in eligible_origins(self._backend, [atom]):
+                return
+        except DRIVER_ERRORS:
+            logger.warning("skipping vector export without source policy", exc_info=True)
             return
         vec = embedding
         if vec is None:

@@ -107,7 +107,48 @@ def _has_coreference(query: str) -> bool:
 # Time hint parser
 # ---------------------------------------------------------------------------
 
-_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_ISO_DATE_RE = re.compile(r"(?<![0-9A-Za-z])(\d{4})-(\d{2})-(\d{2})(?![0-9A-Za-z])")
+_HAN_DATE_RE = re.compile(r"(?<!\d)(\d{4})年(\d{1,2})月(\d{1,2})[日号]")
+_BEFORE_TODAY = re.compile(r"\bbefore today\b|(?:今天|今日)(?:之|以)?前", re.I)
+_MONTHS = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+]
+_MONTH_NUMBERS = {key: i for i, name in enumerate(_MONTHS, 1) for key in (name, name[:3])}
+_MONTH_YEAR = re.compile(
+    r"\b(" + "|".join(_MONTH_NUMBERS) + r")\.?,?\s+([12]\d{3})\b|(?<!\d)([12]\d{3})年(1[0-2]|0?[1-9])月",
+    re.I,
+)
+
+
+def mentioned_month(query: str, now: datetime) -> TimeWindow | None:
+    """A single month is a relevance cue, not proof of an event's recording date."""
+    matches = list(_MONTH_YEAR.finditer(query))
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    if re.search(r"\b(?:before|after|since|until)\s*$", query[: m.start()], re.I) or re.match(
+        r"(?:之前|之后|以前|以后|以来|前|后)", query[m.end() :]
+    ):
+        return None
+    year = int(m[2] or m[3])
+    month = _MONTH_NUMBERS[m[1].lower()] if m[1] else int(m[4])
+    local = datetime(year, month, 1, tzinfo=now.tzinfo or UTC)
+    end = (local + timedelta(days=32)).replace(day=1)
+    return TimeWindow(local.astimezone(UTC), end.astimezone(UTC), "month")
+
+
+_PREVIOUS_DAY = re.compile(r"\b(?:the )?day before yesterday\b|前天", re.I)
 
 
 def _parse_time_window(query: str, *, now: datetime) -> TimeWindow | None:
@@ -116,41 +157,50 @@ def _parse_time_window(query: str, *, now: datetime) -> TimeWindow | None:
     We deliberately stop at the first match — chains like "yesterday's
     last-week meeting" are too ambiguous to disambiguate without an LLM.
     """
-    lc = query.lower()
-    today_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
+    # Calendar boundaries are local to the caller. Convert each endpoint
+    # separately so a DST transition need not be exactly 24 hours.
+    local = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    today = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = today - timedelta(days=today.weekday())
+    tomorrow = today + timedelta(days=1)
 
-    # Order: more specific first.
-    if "yesterday" in lc or "昨天" in query or "昨日" in query:
-        end = today_start
-        start = today_start - timedelta(days=1)
-        return TimeWindow(start=start, end=end, label="yesterday")
+    def window(start: datetime, end: datetime, label: str) -> TimeWindow:
+        return TimeWindow(start=start.astimezone(UTC), end=end.astimezone(UTC), label=label)
 
-    if "today" in lc or "今天" in query or "今日" in query:
-        return TimeWindow(start=today_start, end=now + timedelta(seconds=1), label="today")
+    if _BEFORE_TODAY.search(query):
+        return TimeWindow(start=None, end=today.astimezone(UTC), label="before_today")
+    if _PREVIOUS_DAY.search(query):
+        return window(today - timedelta(days=2), today - timedelta(days=1), "day_before_yesterday")
+    if re.search(r"\byesterday\b|昨天|昨日", query, re.I):
+        return window(today - timedelta(days=1), today, "yesterday")
+    if re.search(r"\btoday\b|今天|今日", query, re.I):
+        return window(today, tomorrow, "today")
+    if re.search(r"\blast weekend\b|上周末|上个周末", query, re.I):
+        return window(monday - timedelta(days=2), monday, "last_weekend")
+    if re.search(r"\blast week\b|上周|上星期", query, re.I):
+        return window(monday - timedelta(days=7), monday, "last_week")
+    if re.search(r"\bthis week\b|本周|这周", query, re.I):
+        return window(monday, tomorrow, "this_week")
+    if re.search(r"\blast month\b|上个月|上月", query, re.I):
+        first = today.replace(day=1)
+        return window((first - timedelta(days=1)).replace(day=1), first, "last_month")
+    if re.search(r"\bthis month\b|本月|这个月", query, re.I):
+        return window(today.replace(day=1), tomorrow, "this_month")
 
-    if "last week" in lc or "上周" in query or "上星期" in query:
-        # Last 7 days ending now (sliding window — the "calendar week"
-        # interpretation is too locale-sensitive to do without config).
-        return TimeWindow(start=now - timedelta(days=7), end=now, label="last_week")
+    # A named "last time" query refers to the previous occurrence,
+    # which can be older than a day.
+    if "刚才" in query or "刚刚" in query or ("上次" in query and not topic_terms(ParsedQuery(text=query))):
+        return window(local - timedelta(days=1), local, "recent")
+    if "前几天" in query:
+        return window(today - timedelta(days=3), today, "recent")
 
-    if "this week" in lc or "本周" in query or "这周" in query:
-        return TimeWindow(start=now - timedelta(days=7), end=now, label="this_week")
-
-    if "last month" in lc or "上个月" in query or "上月" in query:
-        return TimeWindow(start=now - timedelta(days=30), end=now, label="last_month")
-
-    if "上次" in query or "前几天" in query or "刚才" in query or "刚刚" in query:
-        # Loose "recent" window: last 24h covers most recent-reference usages.
-        return TimeWindow(start=now - timedelta(days=1), end=now, label="recent")
-
-    # ISO date — accept a single yyyy-mm-dd as a 24h window.
-    m = _ISO_DATE_RE.search(query)
-    if m is not None:
+    m = _ISO_DATE_RE.search(query) or _HAN_DATE_RE.search(query)
+    if m:
         try:
-            day = datetime(int(m[1]), int(m[2]), int(m[3]), tzinfo=UTC)
-        except ValueError:
+            day = datetime(int(m[1]), int(m[2]), int(m[3]), tzinfo=local.tzinfo)
+            return window(day, day + timedelta(days=1), f"day:{m[0]}")
+        except (ValueError, OverflowError):
             return None
-        return TimeWindow(start=day, end=day + timedelta(days=1), label=f"day:{m[0]}")
 
     return None
 
@@ -260,20 +310,44 @@ def _entity_hints(query: str) -> tuple[str, ...]:
 # evidence. Dates are handled by the structured time window.
 _SCAFFOLD = re.compile(
     r"那个项目|这个项目|前面那个|进度怎么样|进度\s*$|最近怎么样|现在怎么样|怎么样|什么时候|为什么|"
-    r"是什么|是多少|什么|哪个|怎么|多少|多久|是否|了吗|聊过|我们|最近|上个月|上星期|上周|"
-    r"昨天|今天|本周|这周|上次|刚才|进展如何|的|呢|吗|谁|"
-    r"\b(?:that project|this project|that one|this one|the one|last week|last month|"
+    r"是什么|是多少|什么|哪个|怎么|多少|多久|是否|了吗|聊过|我们|最近|上个月|上月|本月|这个月|上星期|上个周末|上周末|上周|"
+    r"昨天|昨日|今天|今日|本周|这周|上次|前几天|刚才|刚刚|进展如何|的|呢|吗|谁|"
+    r"\b(?:that project|this project|that one|this one|the one|last weekend|last week|this week|last month|this month|"
     r"yesterday|today|what|which|when|who|how|was|were|is|are|the|it|about)\b",
     re.I,
 )
 
 
+# Remove low-information English glue only from the lexical subject.
+# Preserve the original query for names, semantic recall and explicit
+# coverage floors. Never treat negation as a stopword.
+_QUESTION_WORDS_TEXT = (
+    "a an the am is are was were be been being do did does doing done would could should can shall "
+    "will may might must how where when who whom which why what has had having have it this that "
+    "these those their his her our he she us him me my mine your yours we i you they them its and "
+    "as by in for of or with on at to from into out off than up down about there some any such also "
+    "yet then just please here tell give asked ask shared mentioned many much during both ever already "
+)
+_QUESTION_WORDS = frozenset(_QUESTION_WORDS_TEXT.split())
+
+# Generic predicates can be the whole subject ("What does she like?").
+# When specific concepts are present they would compete for the same FTS slots.
+_GENERIC_TEXT = (
+    "type types kind kinds different multiple thing things times example examples likely usually "
+    "go get make got like think recent recently currently ago last first start help previously "
+)
+_GENERIC = frozenset(_GENERIC_TEXT.split())
+
+
 def topic_terms(parsed: ParsedQuery) -> tuple[str, ...]:
     text = parsed.topic if parsed.topic is not None else parsed.text
     if parsed.time_window:
-        text = _ISO_DATE_RE.sub(" ", text)
+        for date_pattern in (_ISO_DATE_RE, _HAN_DATE_RE, _BEFORE_TODAY, _PREVIOUS_DAY):
+            text = date_pattern.sub(" ", text)
     text = _SCAFFOLD.sub(" ", text)
-    return tuple(dict.fromkeys((*_word_tokens(text), *re.findall(r"(?<!\w)\d+(?!\w)", text))))[:96]
+    terms = tuple(term for term in tokenize_text(text) if term not in _QUESTION_WORDS)
+    specific = tuple(term for term in terms if term not in _GENERIC)
+    return (specific or terms)[:96]
 
 
 def parse_query(query: str, *, now: datetime | None = None) -> ParsedQuery:
@@ -290,10 +364,15 @@ def parse_query(query: str, *, now: datetime | None = None) -> ParsedQuery:
     if not text:
         return ParsedQuery(text="")
     cur = now or datetime.now(UTC)
+    try:
+        window = _parse_time_window(text, now=cur)
+    except OverflowError:
+        # Calendar arithmetic at the representable datetime boundaries.
+        window = None
     return ParsedQuery(
         text=text,
         entity_hints=_entity_hints(text),
-        time_window=_parse_time_window(text, now=cur),
+        time_window=window,
         has_coreference=_has_coreference(text),
         raw_tokens=_word_tokens(text),
     )

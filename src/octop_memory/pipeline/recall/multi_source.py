@@ -16,11 +16,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
+from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.retention import is_runtime_error
-from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
+from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup, identifiers
 from octop_memory.pipeline.recall.parser import ParsedQuery, tokenize_text, topic_terms
+from octop_memory.pipeline.recall.relevance import expanded_terms, matches_topic
 from octop_memory.pipeline.recall.rerank import (
     RerankCandidate,
     from_atom,
@@ -82,7 +86,7 @@ def gather_candidates(
     out: list[RerankCandidate] = []
     manual_policy = manual_recall_policy(memory)
     raw_seen_ids: set[str] = set(manual_policy.get("demoted_raw_ids", []))
-    seen_atom_ids: set[str] = set()
+    atom_candidates: dict[str, RerankCandidate] = {}
     query_terms = frozenset(tokenize_text(parsed.text)) if min_token_coverage > 0 else frozenset()
     # For one resolved owner, the router already matched its name or alias.
     # Its facts still need to match the rest of the question. Raw and
@@ -104,18 +108,26 @@ def gather_candidates(
         out.append(candidate)
         return True
 
-    def add_atoms(atoms: Sequence[AtomCard], rank_offset: int, *, semantic: bool = False) -> None:
-        for idx, atom in enumerate(atoms, start=rank_offset):
-            if atom.id in seen_atom_ids:
-                continue
-            # Hidden manual duplicates also hide their evidence. An atom
-            # rejected only by coverage leaves its original evidence eligible.
-            if duplicates_manual_context(atom, manual_policy, manual_context) or admit(
-                from_atom(atom, rank_index=idx), semantic=semantic
-            ):
-                seen_atom_ids.add(atom.id)
+    def add_atoms(atoms: Sequence[AtomCard], *, vector: bool = False, semantic: bool = False) -> None:
+        for idx, atom in enumerate(atoms):
+            candidate = atom_candidates.get(atom.id)
+            if candidate is None:
+                if duplicates_manual_context(atom, manual_policy, manual_context):
+                    raw_seen_ids.add(atom.quote_event_id)
+                    raw_seen_ids.update(atom.raw_event_ids)
+                    continue
+                # Keep the legacy flat rank for explicit multi-layer search.
+                candidate = from_atom(atom, rank_index=idx + (per_source_limit if vector else 0))
+                if not admit(candidate, semantic=semantic):
+                    continue
+                atom_candidates[atom.id] = candidate
                 raw_seen_ids.add(atom.quote_event_id)
                 raw_seen_ids.update(atom.raw_event_ids)
+            # One vote per source. Agreement never consumes two prompt slots.
+            if vector and candidate.vector_rank is None:
+                candidate.vector_rank = idx
+            if not vector and candidate.lexical_rank is None:
+                candidate.lexical_rank = idx
 
     for source in sources:
         if stopwatch.expired:
@@ -135,7 +147,7 @@ def gather_candidates(
             except DRIVER_ERRORS:
                 _log.warning("recall atom gather failed", exc_info=True)
                 continue
-            add_atoms(atoms, rank_offset=0)
+            add_atoms(atoms)
             stopwatch.split("atom")
             continue
 
@@ -199,9 +211,30 @@ def gather_candidates(
             # embedding_provider.
             managed = memory.managed_embedding
             vector_budget = min(managed.query_budget_ms if managed else DEFAULT_ATOM_BUDGET_MS, stopwatch.remaining_ms)
+            vector_query = parsed
+            if managed and parsed.topic is not None:
+                required = identifiers(parsed.topic)
+                if required and atom_candidates:
+                    missing = required.copy()
+                    for candidate in atom_candidates.values():
+                        missing.difference_update(identifiers(candidate.text))
+                    if not missing:
+                        # Exact handles are verified against the visible assertion.
+                        # Never send a satisfied ID lookup to an embedding service.
+                        stopwatch.split("vector_exact")
+                        continue
+                if entity_anchor_ids:
+                    # We already constrain owner IDs in SQL. Embedding the name
+                    # again can make every unrelated fact about it look relevant.
+                    if not topic_terms(parsed):
+                        stopwatch.split("vector_overview")
+                        continue
+                    vector_query = replace(parsed, text=parsed.topic.strip())
             try:
                 vector_atoms = vector_with_deadline(
-                    lambda: _gather_vector_atoms(memory, parsed, limit=per_source_limit, anchor_ids=entity_anchor_ids),
+                    partial(
+                        _gather_vector_atoms, memory, vector_query, limit=per_source_limit, anchor_ids=entity_anchor_ids
+                    ),
                     budget_ms=vector_budget,
                 )
             except TimeoutExceededError:
@@ -210,7 +243,7 @@ def gather_candidates(
             except DRIVER_ERRORS:
                 _log.warning("recall vector gather failed", exc_info=True)
                 continue
-            add_atoms(vector_atoms, rank_offset=per_source_limit, semantic=managed is not None)
+            add_atoms(vector_atoms, vector=True, semantic=managed is not None)
             stopwatch.split("vector")
             continue
 
@@ -264,7 +297,11 @@ def _gather_atoms(
     """Score topical matches before truncating the entity and global pools."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
     lookup = field_lookup(topic)
-    terms = topic_terms(parsed)
+    subject = topic_terms(parsed)
+    # A second owner can itself be the object of a relationship. Retain
+    # names as lexical keys but require support beyond the Atom's own name.
+    relation = len(anchor_ids) > 1 and not lookup and bool(subject)
+    terms = expanded_terms(topic_terms(replace(parsed, topic=None)) if relation else subject)
     if lookup:
         terms = lookup.expand(topic, terms)
     start = parsed.time_window.start if parsed.time_window else None
@@ -278,6 +315,10 @@ def _gather_atoms(
         return [atom for atom in global_hits if not lookup or lookup.evidence(atom.assertion)]
     local_hits = memory.search_atom_terms(terms, entity_ids=anchor_ids, start=start, end=end, limit=limit)
     allowed = _scoped_atom_ids(memory, [*global_hits, *local_hits], anchor_ids, lookup)
+    if relation:
+        allowed.intersection_update(
+            _relation_hits(memory, [*global_hits, *local_hits], parsed.text, subject, anchor_ids)
+        )
     eligible = [atom for atom in global_hits if atom.id in allowed]
     local_hits = [atom for atom in local_hits if atom.id in allowed]
     # Equal source weights. A candidate retrieved through both paths gets
@@ -289,6 +330,34 @@ def _gather_atoms(
             atoms[atom.id] = atom
             scores[atom.id] = scores.get(atom.id, 0.0) + 1.0 / (60 + rank)
     return [atoms[aid] for aid in sorted(scores, key=lambda aid: -scores[aid])[:limit]]
+
+
+def _relation_hits(
+    memory: Memory, hits: Sequence[AtomCard], query: str, terms: tuple[str, ...], anchors: Sequence[str]
+) -> set[str]:
+    """Exclude owner-only noise when both names appear in the question."""
+    from octop_memory.domain.alias import normalize_alias
+    from octop_memory.pipeline.recall.names import mention_owners, mentions
+
+    text = normalize_alias(query)
+    owners = mention_owners(memory, [text])
+    names = {
+        name: owners[name]
+        for _, _, name in mentions(text, owners)
+        if len(owners[name]) == 1 and owners[name][0].id in anchors
+    }
+    ok = set()
+    for atom in {a.id: a for a in hits}.values():
+        if matches_topic(atom, terms):
+            ok.add(atom.id)
+            continue
+        evidence = normalize_alias(atom.assertion + " / " + atom.verbatim_quote)
+        linked = {names[name][0].id for _, _, name in mentions(evidence, names)}
+        if atom.entity_id in anchors:
+            linked.add(atom.entity_id)
+        if len(linked) > 1:
+            ok.add(atom.id)
+    return ok
 
 
 def _scoped_atom_ids(
@@ -418,7 +487,7 @@ def _gather_vector_atoms(
     Flow:
     1. embedding_provider.embed(query) -> query vector
     2. vector_index.search(vec, limit=limit) -> [atom_id, ...]
-    3. backend.get_atom(atom_id) x N -> [AtomCard, ...]
+    3. Batch read live atoms, discard stale projections and enforce scope.
     """
     vector_index = getattr(memory, "_vector_index", None)
     embedding_provider = getattr(memory, "_embedding_provider", None)
@@ -427,47 +496,50 @@ def _gather_vector_atoms(
         return []
 
     try:
-        query_vec = embedding_provider.embed(parsed.text)
+        encode = getattr(embedding_provider, "embed_query", None)
+        query_vec = encode(parsed.text) if callable(encode) else embedding_provider.embed(parsed.text)
     except vector_errors():
         _log.warning("recall vector embed failed", exc_info=True)
         return []
 
     try:
         managed = memory.managed_embedding
+        # The index does not know all SQL predicates. Leave bounded headroom
+        # for stale or out-of-scope hits without increasing the admitted pool.
+        fetch = limit + min(2 * limit, 64) if managed or anchor_ids or parsed.time_window else limit
         if managed is not None:
-            hits = managed.index.semantic_hits(query_vec, limit, managed.min_similarity)
+            hits = managed.index.semantic_hits(query_vec, fetch, managed.min_similarity)
         else:
-            hits = [(key, "") for key in vector_index.search(query_vec, limit=limit)]
+            hits = [(key, "") for key in vector_index.search(query_vec, limit=fetch)]
     except vector_errors():
         _log.warning("recall vector search failed", exc_info=True)
         return []
 
     atoms: list[AtomCard] = []
     window = parsed.time_window
+    hits = hits[:fetch]
+    live = memory.live_atoms_by_id([key for key, _ in hits])
+    seen: set[str] = set()
     for atom_id, digest in hits:
-        try:
-            atom = memory.get_atom(atom_id)
-            if atom is None or atom.deprecated_at is not None:
-                continue
-            if managed and digest != revision(atom.assertion):
-                continue
-            if anchor_ids and atom.entity_id not in anchor_ids:
-                continue
-            if window and (
-                (window.start and atom.occurred_at < window.start) or (window.end and atom.occurred_at >= window.end)
-            ):
-                continue
-            atoms.append(atom)
-        except DRIVER_ERRORS:
-            _log.warning("recall vector atom fetch failed for %r", atom_id, exc_info=True)
+        atom = live.get(atom_id)
+        if atom is None or atom_id in seen or (managed and digest != revision(atom.assertion)):
             continue
+        if anchor_ids and atom.entity_id not in anchor_ids:
+            continue
+        if window:
+            occurred = as_utc(atom.occurred_at)
+            if (window.start and occurred < window.start) or (window.end and occurred >= window.end):
+                continue
+        atoms.append(atom)
+        seen.add(atom_id)
     lookup = field_lookup(parsed.topic if parsed.topic is not None else parsed.text)
     if lookup and atoms:
         if not anchor_ids:
-            return [atom for atom in atoms if lookup.evidence(atom.assertion)]
-        allowed = _scoped_atom_ids(memory, atoms, anchor_ids, lookup)
-        return [atom for atom in atoms if atom.id in allowed]
-    return atoms
+            atoms = [atom for atom in atoms if lookup.evidence(atom.assertion)]
+        else:
+            allowed = _scoped_atom_ids(memory, atoms, anchor_ids, lookup)
+            atoms = [atom for atom in atoms if atom.id in allowed]
+    return atoms[:limit]
 
 
 def _gather_episodes(

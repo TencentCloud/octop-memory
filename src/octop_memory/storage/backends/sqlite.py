@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Concatenate
 
 from octop_memory.domain.datetime import as_utc, parse_datetime_utc
+from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
 from octop_memory.storage.backends import _UNSET, CodexReviewEvidence, SearchIndexUpgradeRequired, _Unset
 from octop_memory.storage.backends.fts_text import (
     FTS_TEXT_VERSION,
@@ -127,6 +128,10 @@ class SqliteMemoryBackend:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             register_fts_functions(conn)
+            # Older Atom timestamps can retain arbitrary offsets. Use UTC
+            # for half-open windows without rewriting stored evidence. SQLite
+            # date functions round fractional seconds at day boundaries.
+            conn.create_function("atom_utc", 1, lambda value: parse_datetime_utc(value).isoformat(), deterministic=True)
             return conn
         except Exception:
             conn.close()
@@ -973,6 +978,7 @@ class SqliteMemoryBackend:
                 json.dumps(event.payload, ensure_ascii=False),
             ),
         )
+        self._save_withdrawals([event])
         self._commit()
 
     @locked_sqlite_operation
@@ -1002,7 +1008,16 @@ class SqliteMemoryBackend:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             rows,
         )
+        self._save_withdrawals(events)
         self._commit()
+
+    def _save_withdrawals(self, events: Sequence[RawEvent]) -> None:
+        if receipts := withdrawal_receipts(events):
+            self._conn.executemany(
+                f"INSERT INTO {self._ns}_meta(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)",
+                receipts,
+            )
 
     @locked_sqlite_operation
     def claim_capture_keys(
@@ -1432,6 +1447,48 @@ class SqliteMemoryBackend:
         return self._row_to_atom(row) if row else None
 
     @locked_sqlite_operation
+    def live_atoms_by_id(self, atom_ids: Sequence[str]) -> dict[str, AtomCard]:
+        rows = self._conn.execute(
+            f"SELECT * FROM {self._ns}_atoms WHERE deprecated_at IS NULL AND id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(atom_ids)),),
+        )
+        return {row["id"]: self._row_to_atom(row) for row in rows}
+
+    @locked_sqlite_operation
+    def recall_origins(self, event_ids: Sequence[str]) -> dict[str, RecallOrigin]:
+        # Only inspect direct user controls on already-cited evidence. Never
+        # search for raw matches or return bodies from the policy lookup.
+        def lookup(keys: list[str]) -> dict[str, str]:
+            return dict(
+                self._conn.execute(
+                    f"SELECT key,value FROM {self._ns}_meta WHERE key IN (SELECT value FROM json_each(?))",
+                    (json.dumps(keys),),
+                )
+            )
+
+        rows = self._conn.execute(
+            "SELECT id,host,user,session_id,thread_id,timestamp,CASE WHEN event_type='user_message' "
+            "THEN substr(content,1,513) ELSE '' END AS hint "
+            f"FROM {self._ns}_raw_events WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(event_ids)),),
+        )
+        return origin_policy(
+            (
+                OriginInput(
+                    r["id"],
+                    r["host"],
+                    r["user"],
+                    r["session_id"],
+                    r["thread_id"],
+                    parse_datetime_utc(r["timestamp"]),
+                    r["hint"],
+                )
+                for r in rows
+            ),
+            lookup,
+        )
+
+    @locked_sqlite_operation
     def embedding_store_id(self, proposed: str) -> str:
         table = f"{self._ns}_meta"
         self._conn.execute(f"INSERT OR IGNORE INTO {table}(key, value) VALUES ('embedding.store_id', ?)", (proposed,))
@@ -1656,12 +1713,16 @@ class SqliteMemoryBackend:
         if entity_ids:
             clauses.append("a.entity_id IN (SELECT value FROM json_each(?))")
             params.append(json.dumps(list(entity_ids)))
-        if start is not None:
-            clauses.append("a.occurred_at >= ?")
-            params.append(start.isoformat())
-        if end is not None:
-            clauses.append("a.occurred_at < ?")
-            params.append(end.isoformat())
+        if start is not None or end is not None:
+            time_key = "CASE WHEN substr(a.occurred_at,-6)='+00:00' THEN a.occurred_at ELSE atom_utc(a.occurred_at) END"
+            if not terms:
+                order = time_key + " DESC"
+            if start is not None:
+                clauses.append(time_key + " >= ?")
+                params.append(as_utc(start).isoformat())
+            if end is not None:
+                clauses.append(time_key + " < ?")
+                params.append(as_utc(end).isoformat())
         rows = self._conn.execute(
             f"SELECT a.* FROM {table} WHERE {' AND '.join(clauses)} ORDER BY {order}, a.id LIMIT ?",
             [*params, limit],

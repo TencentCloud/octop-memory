@@ -46,17 +46,30 @@ def mentions(text: str, owners: dict[str, list[Entity]]) -> list[tuple[int, int,
     return accepted
 
 
-def resolve_mentions(memory: Memory, query: str) -> tuple[list[str], str, bool]:
+def resolve_mentions(
+    memory: Memory, query: str, *, context_entity_ids: tuple[str, ...] = ()
+) -> tuple[list[str], str, bool, bool]:
+    """Resolve names, reporting unresolved ambiguity and any use of trusted context.
+
+    A host may identify participants by stored ID. Only an exact, unique
+    intersection with an ambiguous name can disambiguate it. A recent
+    mention, one much larger profile, or a string in a message cannot.
+    """
     text = normalize_alias(query)
     owners = mention_owners(memory, [text])
     ids: dict[str, None] = {}
     residual = list(text)
     ambiguous = False
+    contextual = False
+    context = set(context_entity_ids)
     for start, end, name in mentions(text, owners):
         matches = owners[name]
+        if len(matches) > 1 and context:
+            matches = [e for e in matches if e.id in context]
+            contextual = True
         if len(matches) == 1:
             ids[matches[0].id] = None
         else:
             ambiguous = True
         residual[start:end] = " " * (end - start)
-    return list(ids), "".join(residual), ambiguous
+    return list(ids), "".join(residual), ambiguous, contextual

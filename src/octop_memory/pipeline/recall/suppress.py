@@ -72,7 +72,8 @@ class SuppressionResult:
     dropped: list[tuple[RankedSnippet, RankedSnippet]]
 
 
-_NON_WORD_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
+_TOKENS = re.compile(r"[㐀-鿿]|(?:(?![㐀-鿿])\w)+")
+_CONTRAST = re.compile(r"\d+(?:[.:-]\d+)*|\b(?:no|not|never|without|cannot|[a-z]+n't)\b|[不无禁止非未没]", re.I)
 
 
 def _tokenize(text: str) -> set[str]:
@@ -81,16 +82,7 @@ def _tokenize(text: str) -> set[str]:
     Coarse tokeniser for Jaccard. Split on non-word boundaries,
     lowercased, then explode multi-Han runs into single chars so
     Chinese substring overlap is captured."""
-    tokens: set[str] = set()
-    for piece in _NON_WORD_RE.split(text.lower()):
-        if not piece:
-            continue
-        # Split CJK runs into individual chars; keep ASCII as whole word.
-        if any("\u4e00" <= c <= "\u9fff" for c in piece):
-            tokens.update(c for c in piece if "\u4e00" <= c <= "\u9fff")
-        else:
-            tokens.add(piece)
-    return tokens
+    return set(_TOKENS.findall(text.lower()))
 
 
 def jaccard(a: str, b: str) -> float:
@@ -105,6 +97,11 @@ def jaccard(a: str, b: str) -> float:
     inter = len(ta & tb)
     union = len(ta | tb)
     return inter / union if union else 0.0
+
+
+def near_duplicate(a: str, b: str, threshold: float) -> bool:
+    """A changed number or a polarity reversal can carry the entire answer."""
+    return jaccard(a, b) >= threshold and _CONTRAST.findall(a.lower()) == _CONTRAST.findall(b.lower())
 
 
 def suppress_duplicates(
@@ -124,7 +121,7 @@ def suppress_duplicates(
     for snippet in ranked:
         loser_for: RankedSnippet | None = None
         for prior in kept:
-            if jaccard(snippet.candidate.text, prior.candidate.text) >= threshold:
+            if near_duplicate(snippet.candidate.text, prior.candidate.text, threshold):
                 loser_for = prior
                 break
         if loser_for is None:

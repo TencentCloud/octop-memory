@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, Self, runtime_checkable
 
+from octop_memory.domain.retention import OriginReader
 from octop_memory.types import (
     ActiveEntity,
     Alias,
@@ -106,6 +107,13 @@ class RawCaptureBackend(Protocol):
     def capture_history_pages(self, user: str, session: str) -> Iterator[list[RawEvent]]:
         """Stream old raws in stable order inside the receipt transaction."""
         ...
+
+
+@runtime_checkable
+class RecallBatchBackend(OriginReader, Protocol):
+    """Optional, namespace-scoped reads for the bounded recall pool."""
+
+    def live_atoms_by_id(self, atom_ids: Sequence[str]) -> dict[str, AtomCard]: ...
 
 
 @runtime_checkable

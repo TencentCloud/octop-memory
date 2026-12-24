@@ -11,11 +11,13 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from octop_memory.domain.retention import eligible_origins
+from octop_memory.storage.backends import RecallBatchBackend
 from octop_memory.storage.driver_errors import vector_errors
 
 if TYPE_CHECKING:
+    from octop_memory.storage.vector import EmbeddingProvider
     from octop_memory.storage.vector.chroma import ChromaVectorIndex
-    from octop_memory.storage.vector.embeddings import OpenAIEmbeddingProvider
     from octop_memory.types import AtomCard
 
 _log = logging.getLogger(__name__)
@@ -36,7 +38,7 @@ def revision(text: str) -> str:
 class ManagedEmbedding:
     source: AtomProjectionSource
     index: ChromaVectorIndex
-    provider: OpenAIEmbeddingProvider
+    provider: EmbeddingProvider
     min_similarity: float
     query_budget_ms: int
 
@@ -58,16 +60,36 @@ class ManagedEmbedding:
             raise ValueError("embedding.min_similarity must be in [-1,1] and query_budget_ms must be positive")
         if not timeout > 0 or not math.isfinite(timeout):
             raise ValueError("embedding.timeout_seconds must be finite and positive")
-        base_url = str(config.get("base_url", "https://api.openai.com/v1")).rstrip("/")
-        key_name = config.get("api_key_env", "OPENAI_API_KEY")
-        key = os.environ.get(key_name)
-        if not key:
-            raise ValueError(f"missing embedding credential in environment variable {key_name}")
-        provider = OpenAIEmbeddingProvider(
-            api_key=key, model=model, vector_size=size, base_url=base_url, timeout=timeout
-        )
+        provider: EmbeddingProvider
+        kind = config.get("provider", "openai")
+        endpoint: object
+        if kind == "onnx":
+            from octop_memory.storage.vector.onnx import OnnxEmbeddingProvider
+
+            local = OnnxEmbeddingProvider(
+                model,
+                size,
+                max_length=config.get("max_length", 256),
+                threads=config.get("threads", 2),
+                query_prefix=config.get("query_prefix", ""),
+                document_prefix=config.get("document_prefix", ""),
+            )
+            provider = local
+            endpoint = local.identity
+        elif kind in ("openai", "openai-compatible", "openai_compatible"):
+            base_url = str(config.get("base_url", "https://api.openai.com/v1")).rstrip("/")
+            key_name = config.get("api_key_env", "OPENAI_API_KEY")
+            key = os.environ.get(key_name)
+            if not key:
+                raise ValueError(f"missing embedding credential in environment variable {key_name}")
+            provider = OpenAIEmbeddingProvider(
+                api_key=key, model=model, vector_size=size, base_url=base_url, timeout=timeout
+            )
+            endpoint = base_url
+        else:
+            raise ValueError("embedding.provider must be openai or onnx")
         store = source.embedding_store_id(uuid.uuid4().hex)
-        identity = json.dumps([store, base_url, model, size, config.get("revision", "1")])
+        identity = json.dumps([store, endpoint, model, size, config.get("revision", "1")])
         index = ChromaVectorIndex(
             "atoms-" + revision(identity)[:48], persist_directory=config.get("directory", "~/.octop-memory/chroma")
         )
@@ -81,11 +103,11 @@ class ManagedEmbedding:
     def publish(self, atom: AtomCard, vector: list[float]) -> bool:
         """Recheck the immutable Atom after inference and after publishing a derived record."""
         live = self.source.get_atom(atom.id)
-        if live is None or live.deprecated_at is not None or live.assertion != atom.assertion:
+        if live is None or live.assertion != atom.assertion or atom.id not in eligible_origins(self.source, [live]):
             return False
         self.index.upsert(atom.id, vector, {"revision": revision(atom.assertion), "entity_id": atom.entity_id})
         live = self.source.get_atom(atom.id)
-        if live is None or live.deprecated_at is not None:
+        if live is None or live.assertion != atom.assertion or atom.id not in eligible_origins(self.source, [live]):
             self.index.remove(atom.id)
             return False
         return True
@@ -97,8 +119,12 @@ class ManagedEmbedding:
         counts = dict(indexed=0, current=0, removed=0, failed=0, pending=0, stale=0)
         after = ""
         while atoms := self.source.scan_live_atoms(after, limit=batch_size):
+            allowed = eligible_origins(self.source, atoms)
             revisions = self.index.revisions([atom.id for atom in atoms])
             for atom in atoms:
+                # Never send a legacy withdrawal request to the embedding provider.
+                if atom.id not in allowed:
+                    continue
                 digest = revision(atom.assertion)
                 if revisions.get(atom.id) == digest:
                     counts["current"] += 1
@@ -118,9 +144,13 @@ class ManagedEmbedding:
         offset = 0
         while ids := self.index.indexed_ids(offset, batch_size):
             kept = len(ids)
+            if isinstance(self.source, RecallBatchBackend):
+                current = list(self.source.live_atoms_by_id(ids).values())
+            else:
+                current = [a for key in ids if (a := self.source.get_atom(key)) is not None]
+            valid = eligible_origins(self.source, current)
             for atom_id in ids:
-                live = self.source.get_atom(atom_id)
-                if live is None or live.deprecated_at is not None:
+                if atom_id not in valid:
                     if status_only:
                         counts["stale"] += 1
                         continue

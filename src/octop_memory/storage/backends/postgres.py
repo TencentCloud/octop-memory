@@ -17,6 +17,7 @@ from psycopg.types.json import Jsonb
 
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.raw_search import IMAGE_BLOCK_TYPES, IMAGE_PAYLOAD_FIELDS, IMAGE_PLACEHOLDERS
+from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
 from octop_memory.storage.backends import _UNSET, CodexReviewEvidence, SearchIndexUpgradeRequired, _Unset
 from octop_memory.storage.backends.namespace import normalize_namespace
 from octop_memory.storage.backends.postgres_pool import acquire_pool
@@ -1228,6 +1229,7 @@ class PostgresMemoryBackend:
                     Jsonb(event.payload),
                 ),
             )
+            self._save_withdrawals(cur, [event])
 
     def save_raw_batch(self, events: list[RawEvent]) -> None:
         if not events:
@@ -1255,6 +1257,15 @@ class PostgresMemoryBackend:
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 rows,
+            )
+            self._save_withdrawals(cur, events)
+
+    def _save_withdrawals(self, cur: Any, events: Sequence[RawEvent]) -> None:
+        if receipts := withdrawal_receipts(events):
+            cur.executemany(
+                "INSERT INTO meta(key,value) VALUES (%s,%s) "
+                "ON CONFLICT(key) DO UPDATE SET value=GREATEST(meta.value,EXCLUDED.value)",
+                [(self._meta_key(key), stamp) for key, stamp in receipts],
             )
 
     def claim_capture_keys(
@@ -1648,6 +1659,32 @@ class PostgresMemoryBackend:
             )
             row = cur.fetchone()
         return self._row_to_atom(row) if row else None
+
+    def live_atoms_by_id(self, atom_ids: Sequence[str]) -> dict[str, AtomCard]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT * FROM atoms WHERE namespace = %s AND deprecated_at IS NULL AND id = ANY(%s)",
+                (self._ns, list(atom_ids)),
+            )
+            return {row["id"]: self._row_to_atom(row) for row in cur.fetchall()}
+
+    def recall_origins(self, event_ids: Sequence[str]) -> dict[str, RecallOrigin]:
+        # Only inspect direct user controls on already-cited evidence. Never
+        # search for raw matches or return bodies from the policy lookup.
+        with self._cursor() as cur:
+
+            def lookup(keys: list[str]) -> dict[str, str]:
+                names = {self._meta_key(k): k for k in keys}
+                cur.execute("SELECT key,value FROM meta WHERE key = ANY(%s)", (list(names),))
+                return {names[r["key"]]: r["value"] for r in cur.fetchall()}
+
+            cur.execute(
+                'SELECT id,host,"user",session_id,thread_id,timestamp,'
+                "CASE WHEN event_type='user_message' THEN left(content,513) ELSE '' END AS hint "
+                "FROM raw_events WHERE namespace = %s AND id = ANY(%s)",
+                (self._ns, list(event_ids)),
+            )
+            return origin_policy((OriginInput(**row) for row in cur.fetchall()), lookup)
 
     def embedding_store_id(self, proposed: str) -> str:
         key = self._meta_key("embedding.store_id")

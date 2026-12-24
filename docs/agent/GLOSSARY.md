@@ -18,9 +18,9 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | Entity / EntityPage / L3 | Entity anchor / versioned, regenerable consolidated page |
 | journal / L4 | Business decisions and selected lifecycle records; not a log of every SQL operation |
 | root / branch / leaf | Organization-tree levels; leaves reference facts through atom_id |
-| source | Recall candidate source: atom/raw by default, with conditional page_headline/vector sources |
+| source | Automatic prompts accept active Atoms, including semantic hits. Explicit search may include raw, page headlines and other configured sources |
 | host file / virtual path | Indexed snapshot of host Markdown / readable path projected from a database record; tool access does not imply prompt injection |
-| raw_policy | Controls raw participation in prompt recall; fallback is the default |
+| raw_policy | Explicit multi-source raw participation policy, default fallback. Automatic injection does not include raw |
 | extraction cursor | Meta key `extracted_ids/v1/<session>`; indicates candidate extraction committed, not that promotion/page/Episode stages all completed |
 | summary_version / mutation_version | Page generation/edit version / storage-managed mutation revision; the latter rejects stale generation writebacks |
 | manual_documents / manual_context | Current files for semantic governance / actual session snapshot for recall deduplication; governance does not refresh chat context |
@@ -30,5 +30,7 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | checkpoint_ns | LangGraph execution-flow namespace, distinct from the memory namespace |
 | retention / vacuum | Deleting history according to retention rules / maintaining physical storage space; not interchangeable |
 | Entity dreaming | Bounded background review of active atoms, ownership evidence and possible aliases. Findings live in the decision journal under `entity_review`. |
+| Withdrawal receipt | Scoped statement hash and user control time for excluding exact earlier evidence. Raw events are retained. |
+| Verified participant | Host-provided entity ID that can narrow an explicit name collision in the current namespace. It grants no access rights. |
 | VectorIndex | Optional retrieval augmentation; does not replace the relational backend |
 | ADR | Design decision with a stable number, rationale, costs, and supersession relationships |

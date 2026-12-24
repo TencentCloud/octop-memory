@@ -52,6 +52,7 @@ class RoutingDecision:
     added it to ``resolved_entity_ids`` when it does — exposed
     separately for diagnostics."""
     topic: str | None = None
+    contextual: bool = False
 
 
 def route(
@@ -59,6 +60,7 @@ def route(
     parsed: ParsedQuery,
     *,
     thread_id: str | None = None,
+    context_entity_ids: tuple[str, ...] = (),
 ) -> RoutingDecision:
     """Decide which recall sources to consult.
 
@@ -70,7 +72,9 @@ def route(
         return RoutingDecision(sources=())
 
     try:
-        resolved, topic, ambiguous = resolve_mentions(memory, parsed.text)
+        resolved, topic, ambiguous, contextual = resolve_mentions(
+            memory, parsed.text, context_entity_ids=context_entity_ids
+        )
     except DRIVER_ERRORS:
         _log.warning("recall entity lookup failed", exc_info=True)
         return RoutingDecision(sources=("raw",))
@@ -110,6 +114,7 @@ def route(
     return RoutingDecision(
         sources=sources,
         topic=topic,
+        contextual=contextual,
         resolved_entity_ids=tuple(resolved),
         coref_resolved_entity_id=coref_eid,
     )
