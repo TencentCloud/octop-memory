@@ -502,3 +502,17 @@ skip caching timed-out results and let callers collect per-call checkpoint timin
 text. Restrict optional ONNX truncation to queries, so an experiment on long inputs does not
 change document embeddings. Keep full-length queries by default. Use the Atom ID to order
 equal-distance neighbors within the returned set. No extra embedding or answer call is required.
+
+## ADR-062: Return source locations for explicit screen verification (local implementation)
+
+A captured accessibility snapshot can be much larger than a prompt. Generic archive scoring
+often selects navigation text from a different site. On an explicit evidence request with
+application context, probe quoted labels and nearby controls. Apply current access, conversation,
+time and withdrawal filters first. Use the title, navigation and nearby distinct terms to rank
+bounded verbatim excerpts. A recognized site conflict excludes the result. Preserve a linked
+Markdown line range only when it can be read back. Old answers and requests for previous advice
+use dialogue retrieval.
+
+No new browser capture, embedding calls, automatic sources, storage tables or writes.
+A role on a snapshot describes its recorder. It conveys no approval or evidence of a completed
+action. Compare site mixing, requested-label visibility and readback cost separately from QA.

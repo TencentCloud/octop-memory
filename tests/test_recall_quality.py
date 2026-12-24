@@ -305,3 +305,45 @@ def test_timing_report_is_per_call_and_does_not_change_prompt(tmp_path, monkeypa
         assert timing == {}
     finally:
         memory.close()
+
+
+@pytest.mark.parametrize(
+    "query,product,permitted",
+    [
+        ("I am using our Alpine portal. Where is Cache?", "Alpine", True),
+        ("I am using our Alpine portal. Where is Cache?", "AlpineBay", False),
+        ("我在用Alpine系统。缓存开关呢？", "Alpine", True),
+        ("我在用Alpine系统。缓存开关呢？", "AlpineBay", False),
+    ],
+)
+def test_structured_observation_has_name_boundaries(query: str, product: str, permitted: bool) -> None:
+    from octop_memory.pipeline.recall.observations import ScreenQuery, is_observation
+
+    raw = f"RootWebArea '{product}'\n[5] link 'Cache 缓存开关'"
+    assert is_observation(raw)
+    assert not is_observation("The RootWebArea selector works.")
+    assert not is_observation("RootWebArea is a browser term.\nI heard about it at work.")
+    plan = ScreenQuery.parse(query)
+    assert plan is not None
+    assert plan.permits(raw) is permitted
+
+
+def test_lookup_separates_output_instructions_from_a_past_suggestion() -> None:
+    from octop_memory.pipeline.recall.evidence import _screen_query
+
+    context = "I am using our Cascade website. "
+    assert _screen_query(context + "Which page shows my subscriptions? Use a list in your answer.")
+    assert _screen_query(context + "What did you recommend about subscriptions?") is None
+    assert _screen_query(context + "What was your response to my request about subscriptions?") is None
+    assert _screen_query("What was on our Cascade website?") is None
+
+
+def test_raw_projection_keeps_line_content_but_excludes_image_markup() -> None:
+    from octop_memory.domain.raw_search import raw_search_text
+
+    body = "RootWebArea 'Draft'\n[1] link 'Preview'\n" + "\t[2] heading 'Form'\n" * 100
+    assert raw_search_text(f"  {body}  ") == body.strip()
+    assert raw_search_text(f"  {body}\n[image]\nUser sent an image.") == body.strip()
+    assert raw_search_text(body + '{"type": "image", "url": "untouched"}') == body.strip()
+    assert raw_search_text("  [image]  ") == ""
+    assert raw_search_text('A\n{"type":"link","url":"sample"}\nB') == 'A\n{"type":"link","url":"sample"}\nB'

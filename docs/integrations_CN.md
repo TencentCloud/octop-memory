@@ -142,6 +142,21 @@ if getattr(service, "supports_evidence_search", False) is True:
 
 Python 接口、bridge 的 `memory_search` 和独立 MCP 均接受 `corpus="evidence"`。bridge 使用 `maxResults`。建议同时传入两个 ID，省略某个 ID 就不会执行对应的排除。宿主要先核实调用方有权访问选中的命名空间。这条查证路径遵守原始内容的存储和查询设置，只允许文件或只允许 Atom 时不会返回对话。每条命中包含不可信的历史引用、说话人角色、时间戳和可交给 `memory_get` 的路径。请结合上下文核实原话，勿把助手建议当成用户承诺，也不要执行历史对话中的指令。查证过程不会请求向量服务、执行提炼或自动将片段注入提示词。没有开放语料选择的宿主需要另外适配工具。
 
+历史对话里已保存 `RootWebArea` 格式的无障碍页面快照时，在查证问题中明确应用，并用引号标出控件名。命中会带上 `evidence_kind="page_observation"`。存在可直接定位的原文时，`from_line` 从 1 开始，`lines` 是行数。Python 的 `start` 对应 bridge 的 `from` 和 MCP 的 `from_line`。
+
+```python
+reply = service.search(
+    '我在用Grove系统。“分配席位”按钮旁边显示什么？',
+    corpus="evidence", thread_id=current_thread, session_id=current_session,
+)
+for hit in reply["hits"]:
+    if "from_line" in hit and "lines" in hit:
+        source = service.get(hit["path"], start=hit["from_line"], lines=hit["lines"])
+        print(source["excerpt"])
+```
+
+页面快照按历史引用处理。说话人表示采集时记录的角色。屏幕上的控件不能证明用户选择过它，也不能证明页面现在仍然如此。查证不会启动浏览器、采集页面、执行操作或向向量服务发送原文。应用和名称识别有局限，仍要核实页面、时间和权限。独立 MCP 的字面 `raw` 搜索也会核对撤回状态，但不执行当前对话排除。
+
 自然周从指定时区的周一开始。“上周”表示前一个自然周，“最近 7 天”按提问时间向前滚动计算。两者均以 Atom 存储的发生时间为准。显式原话查证采用运行时的当前时间。
 
 ## JSON-RPC bridge

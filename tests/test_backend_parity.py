@@ -4320,6 +4320,105 @@ class TestHistoryEvidence:
         ]
         assert not memory.list_atoms()
 
+    def test_screen_lookup_never_widens_automatic_sources_or_application(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        prefix = "RootWebArea 'Applications | Grove', focused\n\t[13] navigation 'Requests'\n" + (
+            "\t[38] button 'Navigation'\n" * 45
+        )
+        source = prefix + "\t[49] button 'Allocate seats'\n\t[50] heading 'Quota: 27'"
+        backend.save_raw_batch(
+            [
+                _make_raw(id="first-screen", session_id="earlier", content=source),
+                _make_raw(id="duplicate", session_id="earlier", content=source.replace("[49]", "[48]")),
+                _make_raw(id="different", session_id="earlier", content=source.replace("27", "23")),
+                _make_raw(id="live", session_id="live", content=source.replace("27", "41")),
+                _make_raw(id="active", thread_id="current", content=source.replace("27", "33")),
+                _make_raw(id="other", content=source.replace("Grove", "GroveNorth")),
+                _make_raw(id="note", content="Remember to allocate seats."),
+            ]
+        )
+        query = 'I am working with our Grove portal. What does the "Allocate seats" button show?'
+        assert not service.recall(query).snippets
+        hits = service.search(query, corpus="evidence", session_id="live", thread_id="current")["hits"]
+        assert len(hits) == 2
+        assert {h["source_id"] for h in hits} in ({"first-screen", "different"}, {"duplicate", "different"})
+        for hit in hits:
+            assert hit["role_hint"] == "user"
+            assert len(hit["snippet"]) <= 360
+            assert "Allocate seats" in hit["snippet"]
+            assert hit["evidence_kind"] == "page_observation"
+            ref = service.get(hit["path"], start=hit["from_line"], lines=hit["lines"])
+            assert hit["snippet"].strip() in ref["excerpt"] and ref["total_lines"] > hit["lines"]
+        assert not service.search(query.replace("Grove", "Meadow"), corpus="evidence")["hits"]
+        # No matching screen exists. A regular conversation about another
+        # product with the same field must not replace it.
+        backend.save_raw(_make_raw(id="other-note", content="Another app uses the Banner color option."))
+        missing = 'I am working with our Grove portal. Where is "Banner color"?'
+        assert not service.search(missing, corpus="evidence")["hits"]
+        backend.save_raw(_make_raw(id="proper-note", content="In Grove go to Settings and choose Banner color."))
+        note = service.search(missing, corpus="evidence")["hits"]
+        assert [h["source_id"] for h in note] == ["proper-note"]
+        assert "evidence_kind" not in note[0]
+        strict = MemoryService(memory, config={"recall": {"min_token_coverage": 1.0}})
+        assert not strict.search(query, corpus="evidence")["hits"]
+        disabled = MemoryService(memory, config={"privacy": {"store_raw_content": False}})
+        assert disabled.search(query, corpus="evidence")["empty_reason"] == "raw_disabled"
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            'I am using our community website. What is next to "Report abuse"? Please keep your answer short.',
+            'I am using our forum website. Where is "Report abuse"? Your response should fit one line.',
+            'I am using our forum website to find "Report abuse". Where is it? Include the tab in your answer.',
+            "我在用公司的社区平台。哪里有“违规举报”按钮？",
+        ],
+    )
+    def test_observation_navigation_distinguishes_sites(self, backend: Any, query: str) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        text = "RootWebArea 'Help'\n[23] link 'Forums'\n[27] button 'Report abuse 违规举报'"
+        backend.save_raw_batch(
+            [
+                _make_raw(id="forum", content=text),
+                _make_raw(id="store", content=text.replace("Forums", "My Cart")),
+                _make_raw(id="admin", content=text.replace("Forums", "Admin")),
+            ]
+        )
+        hits = MemoryService(memory).search(query, corpus="evidence")["hits"]
+        assert [h["source_id"] for h in hits] == ["forum"]
+
+    def test_assistant_recollection_with_app_context_and_withdrawn_page(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        start = _now()
+        receipt = "RootWebArea 'Billing | Sail'\n[12] button 'Review receipt'"
+        backend.save_raw_batch(
+            [
+                _make_raw(id="screen", content=receipt, timestamp=start),
+                _make_raw(
+                    id="spoken",
+                    session_id="other",
+                    event_type="assistant_message",
+                    content="I suggested the receipt preview.",
+                    timestamp=start + timedelta(seconds=1),
+                ),
+            ]
+        )
+        header = "I am using our Sail portal. "
+        ask = header + 'Where can I find "Review receipt"?'
+        assert [h["source_id"] for h in service.search(ask, corpus="evidence")["hits"]] == ["screen"]
+        advice = header + "What did you suggest for the receipt preview?"
+        assert service.search(advice, corpus="evidence")["hits"][0]["source_id"] == "spoken"
+        backend.save_raw(
+            _make_raw(id="withdraw", timestamp=start + timedelta(seconds=2), content="Please forget that " + receipt)
+        )
+        assert "screen" not in {h["source_id"] for h in service.search(ask, corpus="evidence")["hits"]}
+
     def test_evidence_respects_storage_policy_and_exclusions(self, backend: Any) -> None:
         from octop_memory import MemoryService
         from octop_memory.application.runtime import MemoryRuntime

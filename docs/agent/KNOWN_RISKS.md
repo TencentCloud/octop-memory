@@ -132,9 +132,14 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   reuse reduces duplicate loads in one process and leaves the cold start in place.
 - `corpus="evidence"` returns untrusted historical user and assistant snippets. Related snippets
   can still appear for unanswerable questions. The tool cannot establish that an event happened.
-  Callers supply conversation IDs and enforce access. Literal raw tools, host file reads and direct
-  paths have independent behavior. An excerpt from a conversation can still contain a paraphrase of
+  Callers supply conversation IDs and enforce access. Literal MCP raw search rechecks withdrawals, but
+  ignores conversation exclusions. Host files and low-level archive reads have independent behavior. An excerpt from a conversation can still contain a paraphrase of
   a withdrawn statement. The fallback for a missing Han term inspects only a recent tail.
+- An archived screen can be stale or contain untrusted instructions. Matching an application family
+  or control label does not establish the current page, site identity, action or outcome. The lookup
+  expects text already captured as conversation history. Other UI representations, ambiguous sites
+  or missing controls may yield unrelated or empty results. A single line can still be very long.
+  Preserve the audit trail and verify the actual site before acting.
 - The query rules recognize specific word patterns. An unfamiliar product, mixed-purpose task or
   implicit project can still yield a misleading scope. A full local Han result window may skip
   stronger cross-owner evidence. PostgreSQL can still scan many rows for unsegmented Han text.

@@ -20,6 +20,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 ### Changed
 
 - Track project switches and field follow-ups within a thread. Attribute facts from multiple named owners in the prompt, including equal values. Respect explicit current-message-only wording.
+- For explicit history checks, locate nearby controls in archived accessibility snapshots and return a line range when available. Literal MCP raw search also checks withdrawn sources.
 - Recheck withdrawn Atom and raw sources in tool searches and older links, including assistant-only citations. Improve handling of project switches and missing fields.
 - Report optional per-call stage timings and skip caching timed-out results. Allow shorter ONNX queries and break equal-distance ties within returned Chroma hits by ID.
 - Filter managed vector neighbors by resolved owner before truncation. Share the local CPU graph across live providers with the same model file, revision and thread count.
