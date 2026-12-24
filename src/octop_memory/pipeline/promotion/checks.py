@@ -322,7 +322,8 @@ def check_entity(
             kind="promote", reason=f"entity resolved by name or alias {normalized!r}", entity_id=owners[0].id
         )
 
-    # 3. LLM disambiguation (M2.5b) — one call total per candidate.
+    # 3. Count the lookup even if the hook abstains or handles a client error.
+    llm_calls = 0
     if llm_hook is not None:
         existing = resolver.list_entities(
             entity_type=candidate.subject_entity_type,
@@ -339,6 +340,7 @@ def check_entity(
             ]
             if pairs:
                 allowed_ids = {pid for pid, _ in pairs}
+                llm_calls = 1
                 picked = llm_hook.resolve_entity_match(
                     candidate_subject=subject,
                     candidate_entity_type=candidate.subject_entity_type,
@@ -351,7 +353,7 @@ def check_entity(
                         kind="needs_review",
                         reason=f"possible entity alias {subject!r}; review match with {picked}",
                         entity_id=picked,
-                        llm_calls=1,
+                        llm_calls=llm_calls,
                     )
 
     # 4. New entity
@@ -360,6 +362,7 @@ def check_entity(
         reason=f"no existing entity matched {subject!r}; will create",
         new_entity_canonical_name=subject,
         new_entity_type=candidate.subject_entity_type,
+        llm_calls=llm_calls,
     )
 
 

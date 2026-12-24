@@ -18,6 +18,14 @@ switch variants. The follow-up suite matched each of 46 expected sets, with and 
 optional vectors. In 24 fixed tool probes, the unknown switch now returns no matches,
 with the other 23 outputs unchanged. Other validation notes refer to the parent branches.
 
+**Entity lookup counts.** For the combined candidate, `promotion.llm_calls` now counts an
+attempt even when no alias is selected or the client fails. Promotion decisions, cursor behavior
+and the number of requests are unchanged. The 142 focused checks passed on SQLite and PostgreSQL,
+including the service total, mixed batches and cursor retries. Replaying 2,661 archived candidate
+records with a fixed client and fixed promotion IDs preserved both sets of 1,527 rendered results.
+Two PostgreSQL history searches missed late terms in a loaded full run. All 107 related tests
+passed on rerun. Check partial results under a short deadline before integration.
+
 **Earlier integration checks (before the combined candidate).**
 
 **Evaluation ownership.** [Evaluation PR #2](https://github.com/Bosheng0422/octop-memory-eval/pull/2)

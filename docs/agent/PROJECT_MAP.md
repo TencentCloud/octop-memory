@@ -344,6 +344,9 @@ counts actual extraction attempts and skips promotion of a failed session, leavi
 This helper has no incremental cursor. Backfill throttles session starts, not individual model calls.
 
 Promotion, page regeneration, and Episode extraction follow the candidate/cursor commit, outside that transaction.
+Promotion `llm_calls` counts attempted entity lookups, including abstentions, invalid answers and
+handled client errors. Rule-only resolutions count zero. The extract total includes those attempts.
+A hook invocation can wrap provider retries, so use provider records for billing.
 The cursor certifies candidate extraction, not every downstream stage. Pending candidates can resume through promote.
 Episodes use the same raw input and an independent prompt; their failures are nonfatal enrichment failures.
 `extract_run` overwrites `last_extract_run` meta only; it does not append journal rows, and the old heartbeat setting no longer controls writes.

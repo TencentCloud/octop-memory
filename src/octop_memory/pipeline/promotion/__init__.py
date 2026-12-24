@@ -75,7 +75,8 @@ class PromotionResult:
 
     Counts are derived from ``decisions`` but pre-computed for
     convenience in tests / CLI summaries. ``llm_calls`` is the **total**
-    consumed by this batch (each candidate is capped at 1 individually).
+    number of hook calls attempted by this batch, including abstentions
+    and handled errors (at most one per candidate).
     """
 
     decisions: list[CandidateDecision] = field(default_factory=list)

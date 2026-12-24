@@ -1274,6 +1274,44 @@ class TestRawEventParity:
 # ---------------------------------------------------------------------------
 
 
+class TestPromotionMetering:
+    def test_mixed_batch_counts_an_inconclusive_lookup_only_once(self, backend: Any) -> None:
+        from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
+        from octop_memory.ports.llm import MockLLMClient
+
+        memory = Memory(namespace="metering", backend=backend)
+        batch = []
+        # The first owner needs no lookup. Only the new second owner can
+        # trigger a model call. The duplicate and conflict are rule-only.
+        for i, (owner, fact) in enumerate(
+            [
+                ("Green", "Green uses SQLite."),
+                ("Blue", "项目用 PostgreSQL"),
+                ("Blue", "项目用 PostgreSQL"),
+                ("Blue", "项目不用 PostgreSQL"),
+            ]
+        ):
+            ev = memory.add_raw(fact, event_type="user_message", session_id="s")
+            batch.append(
+                _make_candidate(
+                    id=f"claim-{i}",
+                    subject_name=owner,
+                    assertion=fact,
+                    verbatim_quote=fact,
+                    quote_event_id=ev.id,
+                    raw_event_ids=[ev.id],
+                    session_id="s",
+                )
+            )
+        memory.add_candidates(batch)
+        client = MockLLMClient(default_response='{"entity_id": null}')
+        result = memory.promote_candidates(batch, llm_hook=ModelEscalationHook(client))
+        assert (result.promoted, result.merged, result.conflicts) == (2, 1, 1)
+        assert len(memory.list_atoms()) == 2
+        assert result.llm_calls == len(client.calls) == 1
+        assert [item.outcome.llm_calls for item in result.decisions] == [0, 1, 0, 0]
+
+
 class TestCandidateParity:
     def test_round_trip(self, backend: Any) -> None:
         backend.save_candidate(_make_candidate())
