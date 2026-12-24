@@ -32,6 +32,7 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | Entity dreaming | Bounded background review of active atoms, ownership evidence and possible aliases. Findings live in the decision journal under `entity_review`. |
 | Evidence corpus | Explicit search of eligible dialogue quotations, carrying speaker and path. A hit signals retrieval, not endorsement. |
 | Withdrawal receipt | Scoped statement hash and user control time for excluding exact earlier evidence. Raw events are retained. |
+| Thread focus | Recently resolved entities for one conversation. A recognized switch clears old focus and a tie cannot resolve a bare pronoun. |
 | Verified participant | Host-provided entity ID that can narrow an explicit name collision in the current namespace. It grants no access rights. |
 | VectorIndex | Optional retrieval augmentation; does not replace the relational backend |
 | ADR | Design decision with a stable number, rationale, costs, and supersession relationships |

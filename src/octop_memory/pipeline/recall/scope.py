@@ -6,14 +6,17 @@ import re
 from dataclasses import dataclass
 
 from octop_memory.domain.alias import normalize_alias
+from octop_memory.pipeline.recall.names import project_hint
 from octop_memory.pipeline.recall.parser import split_interface
 
 # A number in an order, ticket, endpoint or release is part of its identity.
 # Deliberately exclude ordinary quantities, calendar dates and natural-language
 # comparisons. Entity names already consumed by the router are absent here.
 _IDENTIFIER = re.compile(
-    r"(?<![a-z0-9_-])(?:[a-z][a-z0-9_]*-\d+|v\d+(?:\.\d+){1,3}|"
-    r"\d+\.\d+\.\d+(?:\.\d+)?)(?![a-z0-9_-]|\.\d)"
+    r"(?<![a-z0-9_.-])(?:[a-z][a-z0-9_]*-\d+|"
+    r"(?:v\d+(?:\.\d+){1,3}|\d+(?:\.\d+){2,3})"
+    r"(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?(?:\+[a-z0-9]+(?:[.-][a-z0-9]+)*)?)"
+    r"(?![a-z0-9_-]|\.\d)"
 )
 _LABELLED_NUMBER = re.compile(
     r"(?:(?P<port>(?<![a-z0-9_])port|端口(?:号)?)|(?<![a-z0-9_])(?:issue|pr|ticket)\s*#?|#|工单(?:号)?)"
@@ -210,6 +213,8 @@ class PromptScope:
         # Aliases stay usable even when absent from the displayed assertion.
         query = " ".join(query.split())
         names = {normalize_alias(m[0].split()[-1]) for m in _PRODUCT.finditer(query)}
+        if hint := project_hint(query):
+            names.add(hint)
         if _WORK_ITEM.search(query):
             names.update(m[1].lower() for m in _WORK_NAME.finditer(query) if m[1].lower() not in _CALENDAR_WORDS)
         if match := _HAN_OWNER.search(query):

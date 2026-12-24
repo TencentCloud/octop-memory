@@ -26,13 +26,14 @@ from octop_memory.application.path_projection import (
     PathRef,
     excerpt_metadata,
     parse_path,
+    raw_event_path,
     raw_to_path,
     render_atom_md,
     render_page_md,
     render_raw_md,
     slice_lines,
 )
-from octop_memory.domain.retention import OriginReader, extraction_evidence, is_runtime_error
+from octop_memory.domain.retention import OriginReader, ReplyParentReader, extraction_evidence, is_runtime_error
 from octop_memory.pipeline.episode import EpisodeExtractor
 from octop_memory.pipeline.extractor import CandidateExtractor
 from octop_memory.pipeline.page.regenerator import regenerate_dirty
@@ -762,9 +763,18 @@ class MemoryRuntime:
         # A user may have withdrawn a short, exact statement in another
         # session before the original session was extracted or retried.
         ids = [event.id for event in new_events if event.user and event.event_type == "user_message"]
+        # A delayed assistant response may quote a previously processed
+        # statement. The old parent can acquire a withdrawal receipt after
+        # the cursor advances, including from a different session.
+        parents: dict[str, str] = {}
+        if incremental and seen and isinstance(source, ReplyParentReader):
+            replies = [event.id for event in new_events if event.event_type == "assistant_message"]
+            if replies:
+                parents = source.reply_parent_ids(replies)
+                ids = list(dict.fromkeys([*ids, *parents.values()]))
         if ids and isinstance(source, OriginReader):
             hidden = {key for key, ref in source.recall_origins(ids).items() if ref.withdrawn}
-        eligible = {event.id for event in extraction_evidence(events, hidden_ids=hidden)}
+        eligible = {event.id for event in extraction_evidence(events, hidden_ids=hidden, reply_parents=parents)}
         evidence = [event for event in new_events if event.id in eligible]
         result = extractor.extract(evidence, session_id=session_id)
         response["warnings"] = result.warnings
@@ -1324,7 +1334,7 @@ def _project_snippet_path(snip: Any) -> str:
         return f"atom/{source_id}.md"
     # The current runtime recall path emits atom/raw snippets.
     date = (timestamp_iso[:_ISO_DATE_LEN]) if len(timestamp_iso) >= _ISO_DATE_LEN else "unknown"
-    return f"raw/{date}/{source_id}.md"
+    return raw_event_path(date, source_id)
 
 
 __all__ = [

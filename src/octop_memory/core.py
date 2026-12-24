@@ -1253,45 +1253,39 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         return self._backend.update_entity_canonical_name(entity_id, canonical_name)
 
     def merge_entity(self, source_id: str, target_id: str) -> int:
-        """Migrate all atoms under the source entity to the target entity and record a journal entry.
+        """Move or deduplicate current facts in one transaction and refresh their projection.
 
-        Execution order:
-        1. Call ``backend.migrate_atoms_to_entity`` to migrate atoms in bulk (transactional).
-        2. Update ``atom_count``: target entity +N, source entity reset to 0.
-        3. Write a journal entry (``action="entity_merge"``).
-        4. Mark the target entity's ``EntityPage`` dirty.
-
-        Returns the number of atoms actually migrated.
+        A self-merge is a no-op. Return the number of live facts actually
+        moved, excluding duplicates superseded by a target fact.
         """
+        if source_id == target_id:
+            return 0
         now = datetime.now(UTC)
-        migrated = self._backend.migrate_atoms_to_entity(source_id, target_id)
-
-        if migrated > 0:
-            # Update atom_count: target +N, source reset to 0
-            self._backend.bump_entity_atom_count(target_id, delta=migrated, last_promoted_at=now)
-            # Subtract the migrated count from the source entity's atom_count (reset to 0)
-            source_entity = self._backend.get_entity(source_id)
-            if source_entity is not None and source_entity.atom_count > 0:
-                self._backend.bump_entity_atom_count(
-                    source_id,
-                    delta=-source_entity.atom_count,
+        with self._backend.transaction():
+            if self._backend.get_entity(target_id) is None:
+                raise ValueError("The merge target entity does not exist")
+            migrated = self._backend.migrate_atoms_to_entity(source_id, target_id)
+            if migrated:
+                self._backend.bump_entity_atom_count(target_id, delta=migrated, last_promoted_at=now)
+            # All live source facts have either moved or become duplicates.
+            source = self._backend.get_entity(source_id)
+            if source is not None and source.atom_count > 0:
+                self._backend.bump_entity_atom_count(source_id, delta=-source.atom_count)
+            self._backend.append_journal(
+                JournalEntry(
+                    id=str(uuid.uuid4()),
+                    timestamp=now,
+                    action="entity_merge",
+                    actor="rule",
+                    target_entity_id=target_id,
+                    note=f"entity_merge: source={source_id} target={target_id} migrated_atoms={migrated}",
                 )
-
-        # Write a journal entry (record the merge regardless of whether any atoms were migrated)
-        self._backend.append_journal(
-            JournalEntry(
-                id=str(uuid.uuid4()),
-                timestamp=now,
-                action="entity_merge",
-                actor="rule",
-                target_entity_id=target_id,
-                note=(f"entity_merge: source={source_id} target={target_id} migrated_atoms={migrated}"),
             )
-        )
-
-        # Mark the target entity's EntityPage dirty
-        self._backend.mark_entity_page_dirty(target_id, when=now)
-
+            self._backend.mark_entity_page_dirty(target_id, when=now)
+            if source is not None:
+                self._backend.mark_entity_page_dirty(source_id, when=now)
+            if projection := self.managed_embedding:
+                self._after_vector_commit(lambda: projection.refresh_owner(source_id))
         return migrated
 
     # ------------------------------------------------------------------
@@ -1401,6 +1395,10 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         )
         self._backend.upsert_active_entity(record)
         self._backend.evict_active_entities(thread_id, keep=keep)
+
+    def _clear_active_entities(self, thread_id: str) -> None:
+        """Forget this thread's pronoun targets without touching any facts."""
+        self._backend.evict_active_entities(thread_id, keep=0)
 
     def list_active_entities(
         self,

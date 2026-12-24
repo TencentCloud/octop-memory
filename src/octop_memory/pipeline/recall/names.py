@@ -46,9 +46,52 @@ def mentions(text: str, owners: dict[str, list[Entity]]) -> list[tuple[int, int,
     return accepted
 
 
+# Keep unfamiliar project identifiers in strongly marked positions.
+# Do not infer a project from an arbitrary capitalized word in prose.
+_PROJECT_CONTEXT = re.compile(
+    r"\b(?:projects?|repos?|repositories|repository|pull requests?|branches|branch|releases?|deployments?|"
+    r"runners?|builds?|ports?|budgets?|rollouts?|reviewers?|maintainers?|owners?)\b",
+    re.I,
+)
+_PROJECT_HINT = re.compile(
+    r"^(?:切换?到|改问|换到|[Ss]witch to )\s*([A-Za-z][A-Za-z0-9_.-]+)(?=\s|的|[,，。？\uff01?!]|$)"
+    r"|^(?:项目|仓库|[Pp]roject |[Rr]epo )?([A-Za-z][A-Za-z0-9_.-]+?)\s*(?=的|项目|仓库)"
+    r"|^([A-Z][a-zA-Z0-9_.-]+|[a-z]+[-_][a-z0-9_-]+)\s+(?=(?:[Pp][Rr]|[Ii]ssue)\s*#?\d|#\d)"
+    r"|\b(?:for|of) (?P<suffix>[A-Z][A-Za-z0-9_-]+)\s*[?.!]*$"
+    r"|^([㐀-鿿]{2,8})(?=(?:项目|仓库)的)"
+)
+
+
+def project_hint(query: str) -> str | None:
+    match = _PROJECT_HINT.search(query)
+    if not match or (match["suffix"] and not _PROJECT_CONTEXT.search(query)):
+        return None
+    key = normalize_alias(next(s for s in match.groups() if s))
+    if key in {
+        "check",
+        "review",
+        "open",
+        "merge",
+        "see",
+        "revert",
+        "fix",
+        "pr",
+        "issue",
+        "the",
+        "api",
+        "那个",
+        "这个",
+        "上述",
+        "同一",
+        "同一个",
+    }:
+        return None
+    return key
+
+
 def resolve_mentions(
     memory: Memory, query: str, *, context_entity_ids: tuple[str, ...] = ()
-) -> tuple[list[str], str, bool, bool]:
+) -> tuple[dict[str, str], str, bool, bool]:
     """Resolve names, reporting unresolved ambiguity and any use of trusted context.
 
     A host may identify participants by stored ID. Only an exact, unique
@@ -57,7 +100,7 @@ def resolve_mentions(
     """
     text = normalize_alias(query)
     owners = mention_owners(memory, [text])
-    ids: dict[str, None] = {}
+    labels: dict[str, str] = {}
     residual = list(text)
     ambiguous = False
     contextual = False
@@ -68,8 +111,8 @@ def resolve_mentions(
             matches = [e for e in matches if e.id in context]
             contextual = True
         if len(matches) == 1:
-            ids[matches[0].id] = None
+            labels[matches[0].id] = name
         else:
             ambiguous = True
         residual[start:end] = " " * (end - start)
-    return list(ids), "".join(residual), ambiguous, contextual
+    return labels, "".join(residual), ambiguous, contextual

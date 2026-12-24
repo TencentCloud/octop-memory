@@ -75,6 +75,7 @@ def select_for_prompt(
     threshold: float,
     budget: BudgetState,
     origins: dict[str, str],
+    labels: dict[str, str] | None = None,
 ) -> list[RankedSnippet]:
     """Charge diversity, duplicate and token budgets only to visible facts.
 
@@ -84,6 +85,7 @@ def select_for_prompt(
     """
     if cap < 1:
         raise ValueError(f"cap must be >= 1, got {cap}")
+    labels = labels or {}
     kept: list[RankedSnippet] = []
     counts: Counter[str] = Counter()
     used: set[str] = set()
@@ -103,10 +105,16 @@ def select_for_prompt(
         if c.entity_id is not None and counts[c.entity_id] >= cap:
             continue
         text = c.text.strip()
-        if not text or any(near_duplicate(text, p.candidate.text, threshold) for p in kept):
+        # Identical values for two requested owners are separate evidence.
+        prefix = labels.get(c.entity_id or "", "")
+        if not text or any(
+            near_duplicate(text, p.candidate.text, threshold)
+            for p in kept
+            if not (prefix and p.candidate.entity_id in labels and p.candidate.entity_id != c.entity_id)
+        ):
             continue
         bucket: BudgetBucket = c.layer if c.layer in ("atom", "page_headline") else "raw"
-        if not budget.try_charge(bucket, estimate_tokens(text)):
+        if not budget.try_charge(bucket, estimate_tokens(prefix + text)):
             continue
         kept.append(hit)
         if c.entity_id is not None:

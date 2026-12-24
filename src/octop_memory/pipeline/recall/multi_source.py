@@ -316,7 +316,7 @@ def _gather_atoms(
 ) -> list[AtomCard]:
     """Score topical matches before truncating the entity and global pools."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
-    lookup = field_lookup(topic)
+    lookup = field_lookup(topic, scoped=bool(anchor_ids))
     subject = topic_terms(parsed)
     # A second owner can itself be the object of a relationship. Retain
     # names as lexical keys but require support beyond the Atom's own name.
@@ -360,8 +360,9 @@ def _gather_atoms(
     if not anchor_ids:
         return [atom for atom in search(()) if not lookup or lookup.evidence(atom.assertion)]
     local_hits = search(anchor_ids)
-    # A saturated CJK owner lookup supplies a full window. Keep searching
-    # across owners if an exact constraint is missing.
+    # A common Han bigram can fill the local window before a more
+    # specific reference on a different entity (e.g. its maintainer)
+    # is seen. Probe the missing terms, not another full common window.
     if (
         compact != terms
         and len(local_hits) == limit
@@ -370,8 +371,15 @@ def _gather_atoms(
         and prompt_scope
         and all(prompt_scope.permits(a.assertion) for a in local_hits)
     ):
-        return local_hits
-    global_hits = search(())
+        covered = "\n".join(
+            value for a in local_hits for value in (a.assertion, a.verbatim_quote, *a.search_terms)
+        ).lower()
+        missing = tuple(term for term in compact if term not in covered)
+        if not missing:
+            return local_hits
+        global_hits = memory.search_atom_terms(missing, start=start, end=end, limit=limit)
+    else:
+        global_hits = search(())
     allowed = _scoped_atom_ids(memory, [*global_hits, *local_hits], anchor_ids, lookup)
     if relation:
         allowed.intersection_update(
@@ -566,7 +574,7 @@ def _gather_vector_atoms(
         # for stale or out-of-scope hits without increasing the admitted pool.
         fetch = limit + min(2 * limit, 64) if managed or anchor_ids or parsed.time_window else limit
         if managed is not None:
-            hits = managed.index.semantic_hits(query_vec, fetch, managed.min_similarity)
+            hits = managed.index.semantic_hits(query_vec, fetch, managed.min_similarity, entity_ids=anchor_ids)
         else:
             hits = [(key, "") for key in vector_index.search(query_vec, limit=fetch)]
     except vector_errors():
@@ -590,7 +598,7 @@ def _gather_vector_atoms(
                 continue
         atoms.append(atom)
         seen.add(atom_id)
-    lookup = field_lookup(parsed.topic if parsed.topic is not None else parsed.text)
+    lookup = field_lookup(parsed.topic if parsed.topic is not None else parsed.text, scoped=bool(anchor_ids))
     if lookup and atoms:
         if not anchor_ids:
             atoms = [atom for atom in atoms if lookup.evidence(atom.assertion)]

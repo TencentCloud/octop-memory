@@ -19,9 +19,16 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
+- Track project switches and field follow-ups within a thread. Attribute facts from multiple named owners in the prompt, including equal values. Respect explicit current-message-only wording.
+- Filter managed vector neighbors by resolved owner before truncation. Share the local CPU graph across live providers with the same model file, revision and thread count.
 - Distinguish calendar and rolling dates. Check project scope, environments and requested fields for prompt hits, look up exact identifiers early, and reduce lexical ranking work for common English and Chinese terms on both SQL backends.
 - Combine lexical, temporal and optional semantic evidence for automatic Atom recall. Apply entity limits after duplicate suppression and budget checks. Keep exact identifiers distinct and limit background reads after timeouts.
 - Filter explicit user withdrawals during extraction, prompt recall and indexing. New exact-statement cutoffs use namespace metadata without deleting raw history. Structured speaker metadata can disambiguate a quoted speaker during extraction.
+
+### Fixed
+
+- Preserve externally assigned dialogue IDs when a search hit is opened with `memory_get`.
+- Roll back entity merges on journal failure, update both owner counts and refresh derived owner metadata after commit. Recheck cached ownership before returning a hit.
 
 ## [1.0.9] - 2026-12-16
 

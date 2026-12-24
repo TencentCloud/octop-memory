@@ -1668,6 +1668,23 @@ class PostgresMemoryBackend:
             )
             return {row["id"]: self._row_to_atom(row) for row in cur.fetchall()}
 
+    def reply_parent_ids(self, reply_ids: Sequence[str]) -> dict[str, str]:
+        """Resolve the preceding user turn in the same conversation without retrieving text."""
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT r.id, (SELECT p.id FROM raw_events p
+                        WHERE p.namespace=r.namespace AND p.host=r.host
+                          AND p.session_id IS NOT DISTINCT FROM r.session_id
+                          AND p.thread_id IS NOT DISTINCT FROM r.thread_id
+                          AND p.event_type='user_message' AND p.timestamp <= r.timestamp
+                        ORDER BY p.timestamp DESC, p.id DESC LIMIT 1) AS parent
+                    FROM raw_events r WHERE r.namespace=%s AND r.id=ANY(%s)
+                        AND r.event_type='assistant_message'
+                        AND (coalesce(r.session_id,'') <> '' OR coalesce(r.thread_id,'') <> '')""",
+                (self._ns, list(reply_ids)),
+            )
+            return {r["id"]: r["parent"] for r in cur.fetchall() if r["parent"]}
+
     def recall_origins(self, event_ids: Sequence[str]) -> dict[str, RecallOrigin]:
         # Only inspect direct user controls on already-cited evidence. Never
         # search for raw matches or return bodies from the policy lookup.
@@ -1791,6 +1808,7 @@ class PostgresMemoryBackend:
         clauses = ["a.namespace = %s", "a.deprecated_at IS NULL"]
         args: list[object] = [self._ns]
         prepare = join = ""
+        match = ""
         han = [term for term in terms if re.search(r"[㐀-鿿]", term)]
         latin = [term for term in terms if term not in han]
         scores: list[str] = []
@@ -1803,7 +1821,7 @@ class PostgresMemoryBackend:
             join = "CROSS JOIN lexical"
             prefix.extend(latin)
             if not han:
-                clauses.append("a.fts_tsv @@ lexical.q")
+                match = " AND a.fts_tsv @@ lexical.q"
                 scores.append("ts_rank(a.fts_tsv, lexical.q)")
             else:
                 scores.append("CASE WHEN a.fts_tsv @@ lexical.q THEN ts_rank(a.fts_tsv, lexical.q) ELSE 0 END")
@@ -1837,7 +1855,7 @@ class PostgresMemoryBackend:
             args.append(end)
         score = " + ".join(scores) if scores else "a.occurred_at"
         select = (
-            f"SELECT a.*, {score} AS relevance FROM atoms a {join} WHERE {' AND '.join(clauses)} "
+            f"SELECT a.*, {score} AS relevance FROM atoms a {join} WHERE {' AND '.join(clauses)}{match} "
             "ORDER BY relevance DESC, a.id LIMIT %s"
         )
         if han:
@@ -1847,6 +1865,24 @@ class PostgresMemoryBackend:
         with self._cursor() as cur:
             cur.execute(prepare + select, [*prefix, *args, limit])
             rows = cur.fetchall()
+            # simple can absorb surrounding Han or full-width punctuation
+            # into an identifier. Only retry a missed literal-only probe.
+            # Keep the indexed path for ordinary and successful lookups.
+            if (
+                not rows
+                and match
+                and len(latin) <= 16
+                and all(len(t) <= 96 and re.fullmatch(r"[a-zA-Z0-9_.+-]+", t) and re.search(r"\d", t) for t in latin)
+            ):
+                values = "|".join(re.escape(t) for t in latin)
+                pattern = rf"(?<![a-z0-9_-])(?:{values})(?![a-z0-9_-]|\.[0-9])"
+                cur.execute(
+                    f"SELECT a.* FROM atoms a WHERE {' AND '.join(clauses)} "
+                    "AND octet_length(a.assertion) <> length(a.assertion) "
+                    "AND a.assertion ~* %s ORDER BY a.occurred_at DESC, a.id LIMIT %s",
+                    [*args, pattern, limit],
+                )
+                rows = cur.fetchall()
         return [self._row_to_atom(row) for row in rows]
 
     def search_atoms_by_time_range(

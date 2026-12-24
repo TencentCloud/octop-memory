@@ -97,10 +97,43 @@ _COREFERENCE_MARKERS_EN_RE = re.compile(
 )
 
 
+# Explicitly dependent questions need a unique current subject. A generic
+# "it" in an English sentence remains a weaker, optional cue.
+_FOLLOW_UP = re.compile(
+    r"它的|其(?:端口|分支|负责人)|同一(?:个)?项目|^那(?!个).{1,48}呢[？?。!\uff01]*$"
+    r"|\b(?:the same project|that project's)\b"
+    r"|^(?:(?:what|which|who|how|where) (?:about|is|are|owns|manages|handles) |"
+    r"(?:show|list|give|check|find|verify|describe)(?: me)? )?its\b"
+    r"|^(?:what|which) (?:service |deployment )?(?:port|branch|image|tag|version) does it\b",
+    re.I,
+)
+_LOCAL_ONLY = re.compile(
+    r"^(?:请)?(?:只看|只根据|仅根据|仅用|只用)(?:当前|这条|本条|本次)(?:消息|输入|问题|提供的内容)"
+    r"|^(?:please )?(?:use|consider) only (?:this|the current) (?:message|input)\b",
+    re.I,
+)
+
+
+# A turn can state a local value and ask to read that exact value back.
+# Do not treat "last time" or a different property as a local restatement.
+_INLINE_VALUE = re.compile(
+    r"^(?:本轮|本次|当前|这次)(?P<key>[㐀-鿿a-zA-Z0-9_]{2,20})\s*(?:是|为|[:：])"
+    r"[^。？\n]{1,80}[。\uff1b\n]\s*(?:请问)?(?P=key)(?:是|为)?(?:什么|多少|哪个|谁)[？?。 ]*$"
+)
+
+
+def needs_subject(query: str) -> bool:
+    return bool(_FOLLOW_UP.search(query))
+
+
+def local_only(query: str) -> bool:
+    return bool(_LOCAL_ONLY.search(query) or _INLINE_VALUE.search(query))
+
+
 def _has_coreference(query: str) -> bool:
     if any(marker in query for marker in _COREFERENCE_MARKERS_CJK):
         return True
-    return _COREFERENCE_MARKERS_EN_RE.search(query) is not None
+    return needs_subject(query) or _COREFERENCE_MARKERS_EN_RE.search(query) is not None
 
 
 # ---------------------------------------------------------------------------

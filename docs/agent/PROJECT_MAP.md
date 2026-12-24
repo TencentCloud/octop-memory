@@ -372,7 +372,9 @@ host, author (or anonymous session and thread), and case-folded statement with o
 A later restatement is eligible. The batch origin read inspects at most 513 characters of each already
 cited user message. It exposes a session ID and a withdrawal flag. It performs no raw search.
 `MemoryRuntime` checks delayed extractions against stored receipts and adjacent turns before filtering
-the pending batch. Cursors still cover skipped turns. The extractor and episode pipeline also screen direct
+the pending batch. An incremental assistant reply also rechecks its preceding user turn in the same
+host, session and thread. An already processed parent can be withdrawn in another session before a
+late reply arrives. Cursors still cover skipped turns. The extractor and episode pipeline also screen direct
 controls in their input. No destructive erase or historic receipt backfill occurs.
 
 A host can supply a verified `payload.speaker` mapping with `entity_type="Person"` and `name`. Extraction
@@ -424,10 +426,28 @@ keeps full lexical terms. SQLite removes absent expansions in the same FTS read.
 the Latin query once and scores Han substrings before discarding zero-score rows. Both retain the
 active, time and namespace restrictions. No index migration is required.
 
+The thread stack stores transient focus. `names.project_hint` and `parser` identify project switches,
+local-only wording and field follow-ups. Ambiguity or an unknown switch clears focus. A timestamp
+tie after a comparison cannot resolve a bare pronoun. `router` also carries normalized labels
+for resolved names. `diversify` charges label tokens for multi-owner prompts. The prefix is added
+only when rendering. These requests bypass the result cache. Single-owner cache hits recheck
+live membership. `fields` checks supported attributes including ports, image tags, branches,
+titles, roles and ownership. PostgreSQL retries missed digit-bearing identifiers next to
+multibyte characters with a bounded literal pattern.
+
+`core.Memory.merge_entity` checks the destination before moving facts. The move, counts, dirty
+markers and journal use the same SQL transaction. The managed Chroma callback runs after commit.
+`storage/vector/managed.py` reconciles assertion fingerprints and owners, including rows from older
+writers. Owner-only changes use metadata updates. Managed neighbor search now applies resolved
+owner IDs before taking the nearest hits. SQL filtering remains authoritative. See
+[ADR-060](DECISIONS.md#adr-060-preserve-owner-identity-through-follow-ups-and-derived-indexes-local-implementation).
+
 For the explicit evidence corpus, `application/runtime.py` applies policy before calling
 `pipeline/recall/evidence.py`. Up to 14 terms retrieve at most 32 raw hits each. A Han miss can inspect
 a recent tail of 128 records once. Only eligible dialogue is ranked. Excerpts are at most 360 characters
-with the source path, timestamp and speaker. The tool performs no writes, model calls or prompt injection.
+with the source path, timestamp and speaker. The shared raw path projection accepts colon-separated
+transcript keys. Other opaque external keys use one tilde-prefixed UTF-8 hex segment for round-trip
+lookup by ID. These virtual paths never become host file reads. The tool performs no writes, model calls or prompt injection.
 See [ADR-059](DECISIONS.md#adr-059-separate-quotation-lookup-from-automatic-recall-local-implementation).
 
 `pipeline/lifecycle/dreaming.py` audits a cursor-bounded page of active atoms. The idle worker, background `review_new_memory`, and CLI `entity dream` reuse it. Journal entries under `entity_review` identify the source atom, quote, owner and suggested matches. Inspect them with `journal list --action entity_review`. Name-only evidence cannot change ownership. Candidate approval accepts an explicit entity ID for reviewed ambiguities.

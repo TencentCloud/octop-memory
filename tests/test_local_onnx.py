@@ -99,6 +99,27 @@ def test_cpu_mask_pooling_and_generation_identity(encoder: SimpleNamespace) -> N
     assert after.embed_query("plain") == pytest.approx([0.6, 0.8])
 
 
+def test_open_spaces_reuse_the_cpu_graph_but_not_tokenizers_or_text(encoder: SimpleNamespace) -> None:
+    import gc
+    import weakref
+
+    a = OnnxEmbeddingProvider(encoder.path, 2, document_prefix="left: ")
+    b = OnnxEmbeddingProvider(encoder.path, 2, query_prefix="right: ", max_length=256)
+    assert a._session is b._session
+    assert a._tokenizer is not b._tokenizer
+    assert a.identity != b.identity
+    assert a.embed("apple") == pytest.approx(b.embed_query("pear"))
+    assert encoder.calls == ["left: apple", "right: pear"]
+    assert b._session is not OnnxEmbeddingProvider(encoder.path, 2, revision="new")._session
+    graph = Path(encoder.path) / "onnx/model.onnx"
+    graph.write_bytes(b"replacement")
+    assert b._session is not OnnxEmbeddingProvider(encoder.path, 2)._session
+    handle = weakref.ref(a._session)
+    del a, b
+    gc.collect()
+    assert handle() is None
+
+
 def test_rejects_incompatible_and_nonfinite_outputs(encoder: SimpleNamespace) -> None:
     with pytest.raises(ValueError, match="dimensions"):
         OnnxEmbeddingProvider(encoder.path, 3)

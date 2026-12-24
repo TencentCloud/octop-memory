@@ -119,6 +119,13 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   automatic stage budget does not bound all parsing, SQL validation, lock contention, or host operations.
   Use trusted local model files and bump the generation for sidecar changes. Matching dimensions alone do not
   establish pooling compatibility.
+- Thread focus is transient. Reusing one thread ID across conversations can cause a wrong
+  follow-up. Explicit local-only wording is a language heuristic. Hosts must enforce access
+  restrictions independently. Topic labels are limited to short safe names.
+- A managed vector index with outdated owner IDs can miss valid neighbors until sync. The
+  SQL transaction remains committed on projection failure. Run the status check, then sync
+  under a single writer. Use a new revision for changed model assets. Local ONNX graph
+  reuse reduces duplicate loads in one process and leaves the cold start in place.
 - `corpus="evidence"` returns untrusted historical user and assistant snippets. Related snippets
   can still appear for unanswerable questions. The tool cannot establish that an event happened.
   Callers supply conversation IDs and enforce access. Literal raw tools, host file reads and direct

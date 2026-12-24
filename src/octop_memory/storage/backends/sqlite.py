@@ -1455,6 +1455,25 @@ class SqliteMemoryBackend:
         return {row["id"]: self._row_to_atom(row) for row in rows}
 
     @locked_sqlite_operation
+    def reply_parent_ids(self, reply_ids: Sequence[str]) -> dict[str, str]:
+        """Resolve the preceding user turn in the same conversation without retrieving text."""
+        table = f"{self._ns}_raw_events"
+        prior = "CASE WHEN substr(p.timestamp,-6)='+00:00' THEN p.timestamp ELSE atom_utc(p.timestamp) END"
+        reply = "CASE WHEN substr(r.timestamp,-6)='+00:00' THEN r.timestamp ELSE atom_utc(r.timestamp) END"
+        rows = self._conn.execute(
+            f"""SELECT r.id, (SELECT p.id FROM {table} p
+                    WHERE p.session_id IS r.session_id AND p.thread_id IS r.thread_id
+                      AND p.host=r.host AND p.event_type='user_message'
+                      AND {prior} <= {reply}
+                    ORDER BY {prior} DESC, p.id DESC LIMIT 1) AS parent
+                FROM {table} r WHERE r.id IN (SELECT value FROM json_each(?))
+                    AND r.event_type='assistant_message'
+                    AND (coalesce(r.session_id,'') <> '' OR coalesce(r.thread_id,'') <> '')""",
+            (json.dumps(list(reply_ids)),),
+        )
+        return {r["id"]: r["parent"] for r in rows if r["parent"]}
+
+    @locked_sqlite_operation
     def recall_origins(self, event_ids: Sequence[str]) -> dict[str, RecallOrigin]:
         # Only inspect direct user controls on already-cited evidence. Never
         # search for raw matches or return bodies from the policy lookup.
@@ -1636,7 +1655,8 @@ class SqliteMemoryBackend:
                 target_sig_map[sig] = atom.id
 
         migrated = 0
-        with self._conn:
+        # A connection context would commit its caller's outer transaction.
+        with self.transaction():
             for r in source_atoms:
                 atom = self._row_to_atom(r)
                 sig = normalize_alias(atom.assertion)

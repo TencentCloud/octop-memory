@@ -264,6 +264,7 @@ Candidate 不代表每条都需要人工审批：promotion 会按价值、证据
 - **模块依赖边界：** 依赖由 `adapters` 向 `application` 和 `pipeline`/`core`/`storage` 流动。`MemoryService` 与 `Bridge` 复用 `MemoryRuntime`；pipeline/storage 不反向依赖 adapter，backend-specific SQL 留在 `storage`（源码 dashboard 的直接 SQLite 访问为现有例外）。Hermes 当前在进程内调用 `Bridge`，OpenClaw 使用 bridge 子进程；`MemoryService.recall()` 也会直接调用 recall pipeline。
 - **自动召回仅取 Atom：** 自动 prompt 召回只使用 `atom` 事实，可选向量检索也只返回 Atom；无匹配时返回空，不再回退注入原始对话或页面摘要。主动 `MemoryService.search()` / `memory_search` 保留多源检索及可配置 raw 策略；底层调用方可用 `recall_for_prompt(..., atom_only=False)` 显式启用，仍排除当前会话 raw。
 - **实体消歧与字段值检索：** 查询点名实体时同时检索该实体和全库主题，他方事实正文明确提及目标时亦可召回；重名时自动召回留空，除非宿主传入的 `context_entity_ids` 中恰有一个已核验且匹配的参与者。可运行 `octop-memory entity dream --limit 20` 后台复核历史归属，并用 `octop-memory journal list --action entity_review` 查看依据。针对电话、附件上限、日志保留期等常见字段查询，词法召回会展开近义表达并核验事实是否提供对应值；提炼器可在原调用中额外索引最多 3 个近义检索短语，注入提示词的仍是原始事实。
+- **项目追问。** 同一对话持续传入相同的 `thread_id`，让“它的端口呢？”指向当前对象。不同对话使用不同 ID。明确切到未知项目时会清除原来的焦点。对比多个已指名的主题时，可查看 `rendered` 中的主题标记，各条 snippet 保留原文。
 - **查证历史对话。** 用户要核对以前的建议或原话时，支持该能力的宿主可以显式调用 `MemoryService.search(..., corpus="evidence")`。传入当前线程和会话 ID 可排除两者。每条引用都标注说话人和来源路径，助手曾经给出的建议仍需核实。详见[接入示例](docs/integrations_CN.md#python-宿主)。
 - **提示词相关性。** `MemoryService.recall()` 按主题覆盖度排序，独立计算词法排名和可选的语义排名并融合。传入 `now` 时，按其时区理解相对日期。默认 `per_entity_cap=3`，单个实体在总条数内最多占三条。历史回放还需使用提问时的快照。
 - **撤回请求。** 自动提炼和提示词召回会识别明确的遗忘指令。对于同一用户先前的短陈述，精确撤回可屏蔽对应证据。原始记录仍保留，使用前请了解[处理范围和限制](docs/integrations_CN.md#atom-向量检索)。

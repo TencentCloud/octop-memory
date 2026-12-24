@@ -71,6 +71,7 @@ class ManagedEmbedding:
                 size,
                 max_length=config.get("max_length", 256),
                 threads=config.get("threads", 2),
+                revision=str(config.get("revision", "1")),
                 query_prefix=config.get("query_prefix", ""),
                 document_prefix=config.get("document_prefix", ""),
             )
@@ -105,12 +106,46 @@ class ManagedEmbedding:
         live = self.source.get_atom(atom.id)
         if live is None or live.assertion != atom.assertion or atom.id not in eligible_origins(self.source, [live]):
             return False
-        self.index.upsert(atom.id, vector, {"revision": revision(atom.assertion), "entity_id": atom.entity_id})
+        self.index.upsert(atom.id, vector, {"revision": revision(atom.assertion), "entity_id": live.entity_id})
+        published_owner = live.entity_id
         live = self.source.get_atom(atom.id)
         if live is None or live.assertion != atom.assertion or atom.id not in eligible_origins(self.source, [live]):
             self.index.remove(atom.id)
             return False
+        if live.entity_id != published_owner:
+            self.index.set_owners({atom.id: live.entity_id})
         return True
+
+    def _current(self, ids: list[str]) -> list[AtomCard]:
+        if isinstance(self.source, RecallBatchBackend):
+            return list(self.source.live_atoms_by_id(ids).values())
+        return [a for key in ids if (a := self.source.get_atom(key)) is not None]
+
+    @staticmethod
+    def _check_progress(ids: list[str], previous: frozenset[str]) -> frozenset[str]:
+        page = frozenset(ids)
+        if page == previous:
+            raise RuntimeError("no progress reading the vector index")
+        return page
+
+    def refresh_owner(self, source_id: str) -> None:
+        """After a committed merge, repair moved IDs and retire duplicates."""
+        offset = 0
+        page: frozenset[str] = frozenset()
+        try:
+            while ids := self.index.indexed_ids(offset, 128, entity_id=source_id):
+                page = self._check_progress(ids, page)
+                current = self._current(ids)
+                valid = eligible_origins(self.source, current)
+                moved = {a.id: a.entity_id for a in current if a.id in valid and a.entity_id != source_id}
+                self.index.set_owners(moved)
+                for key in ids:
+                    if key not in valid:
+                        self.index.remove(key)
+                # Removed or moved rows no longer participate in the filter.
+                offset += len(valid) - len(moved)
+        except vector_errors():
+            _log.warning("owner projection refresh failed, run embedding sync", exc_info=True)
 
     def sync(self, batch_size: int = 128, *, status_only: bool = False) -> dict[str, int]:
         """Reconcile a generation in bounded batches. Committed fingerprints survive interrupts."""
@@ -120,19 +155,24 @@ class ManagedEmbedding:
         after = ""
         while atoms := self.source.scan_live_atoms(after, limit=batch_size):
             allowed = eligible_origins(self.source, atoms)
-            revisions = self.index.revisions([atom.id for atom in atoms])
+            state = self.index.projection_state([atom.id for atom in atoms])
             for atom in atoms:
                 # Never send a legacy withdrawal request to the embedding provider.
                 if atom.id not in allowed:
                     continue
                 digest = revision(atom.assertion)
-                if revisions.get(atom.id) == digest:
+                previous, owner = state.get(atom.id, ("", ""))
+                if previous == digest and owner == atom.entity_id:
                     counts["current"] += 1
                     continue
                 if status_only:
                     counts["pending"] += 1
                     continue
                 try:
+                    if previous == digest:
+                        self.index.set_owners({atom.id: atom.entity_id})
+                        counts["indexed"] += 1
+                        continue
                     vector = self.provider.embed(atom.assertion)
                     if self.publish(atom, vector):
                         counts["indexed"] += 1
@@ -142,13 +182,11 @@ class ManagedEmbedding:
                     counts["pending"] += 1
             after = atoms[-1].id
         offset = 0
+        page: frozenset[str] = frozenset()
         while ids := self.index.indexed_ids(offset, batch_size):
+            page = self._check_progress(ids, page)
             kept = len(ids)
-            if isinstance(self.source, RecallBatchBackend):
-                current = list(self.source.live_atoms_by_id(ids).values())
-            else:
-                current = [a for key in ids if (a := self.source.get_atom(key)) is not None]
-            valid = eligible_origins(self.source, current)
+            valid = eligible_origins(self.source, self._current(ids))
             for atom_id in ids:
                 if atom_id not in valid:
                     if status_only:

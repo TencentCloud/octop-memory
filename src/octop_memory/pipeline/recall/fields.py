@@ -161,8 +161,11 @@ class FieldLookup:
     field: AnswerField
     subject: Vocabulary | None
     contact_context: tuple[str, ...] = ()
+    alternatives: tuple[FieldLookup, ...] = ()
 
     def expand(self, topic: str, terms: tuple[str, ...]) -> tuple[str, ...]:
+        for other in self.alternatives:
+            terms = other.expand(topic, terms)
         # Preserve the whole subject. Fragments of an identified compound
         # (e.g. 记录 in 运行记录) can swamp both bounded pools before admission.
         if not self.subject:
@@ -185,7 +188,9 @@ class FieldLookup:
                     pair = parts[index - 1] + "，" + part
                     if self.field.value.search(part) and self._supports(pair):
                         supported.append(pair)
-        return tuple(supported)
+        for other in self.alternatives:
+            supported.extend(other.evidence(assertion))
+        return tuple(dict.fromkeys(supported))
 
     def _supports(self, clause: str) -> bool:
         if self.field.qualifier and not self.field.qualifier.search(clause):
@@ -208,7 +213,44 @@ class FieldLookup:
         return all(term in prefix.casefold() for term in self.contact_context)
 
 
-def field_lookup(topic: str) -> FieldLookup | None:
+# Keep the requested property together. Sharing a verb such as "deploy"
+# or "release" is not evidence of a port, an owner, or an image tag.
+_MERGE_TARGET = _vocab(r"合入目标|目标分支|\b(?:target branch|merge target)\b", "合入目标", "目标分支", "merge target")
+_BRANCH = _vocab(r"分支|\bbranch\b", "分支", "branch")
+_PORT = _vocab(r"端口|\bports?\b", "端口", "port")
+_IMAGE = _vocab(r"镜像|\bimages?\b", "镜像", "image")
+_PROJECT_OWNER = _vocab(
+    _OWNER.match.pattern + r"|由[^，。\uff1b\n]{1,24}负责|\b(?:maintainers?|responsible for|maintained by)\b",
+    *_OWNER.terms,
+    "负责",
+    "maintainer",
+)
+_REVIEW_NOTE = _vocab(r"评审说明|评审意见|审查说明|\breview (?:notes?|comments?|descriptions?)\b", "评审说明", "review")
+_TITLE = _vocab(r"标题|\btitles?\b", "标题", "title")
+_BUDGET = _vocab(r"预算|\bbudget\b", "预算", "budget")
+_LANGUAGE = _field(
+    r"语言|\blanguage\b", r"语言|[中英日法德西韩]文|[汉英日法德俄韩]语|\b(?:english|chinese|language)\b", ()
+)
+_PROJECT_FIELDS = (
+    (
+        _PORT,
+        _field(
+            r"多少|什么|哪个|几号|端口(?:号)?(?:呢)?[？?]?\s*$|\b(?:what|which|compare|both)\b",
+            r"(?:端口号?|\bports?\b)\s*(?:为|是|设为|改为|用|is|number|on)?\s*[:：=]?\s*\d{1,5}(?!\d|年)",
+            (),
+        ),
+    ),
+    (_MERGE_TARGET, _field(_MERGE_TARGET.match.pattern, _MERGE_TARGET.match.pattern, ())),
+    (_BRANCH, _field(r"哪个|什么|哪条|分支(?:呢)?[？?]?\s*$|\b(?:what|which)\b", _BRANCH.match.pattern, ())),
+    (_IMAGE, _field(r"标签|\btags?\b", r"标签|\btags?\b|:[a-z0-9][a-z0-9_.-]+", ("标签", "tag"))),
+    (_PROJECT_OWNER, _field(r"谁|负责人(?:呢)?[？?]?\s*$|\bwho\b", _PROJECT_OWNER.match.pattern, ())),
+    (_BUDGET, _field(r"多少|几|预算(?:呢)?[？?]?\s*$|\b(?:what|how much)\b", _BUDGET.match.pattern, ())),
+    (_TITLE, _LANGUAGE),
+    (_REVIEW_NOTE, _LANGUAGE),
+)
+
+
+def field_lookup(topic: str, *, scoped: bool = False) -> FieldLookup | None:
     """Analyze the residual topic before question scaffolding or units are stripped."""
     for field in (_PHONE_NUMBER, _EMAIL_ADDRESS):
         if field.ask.search(topic) and not _NON_CONTACT_LOOKUP.search(topic):
@@ -218,6 +260,12 @@ def field_lookup(topic: str) -> FieldLookup | None:
                 rest = role.match.sub(" ", rest)
             context = tuple(re.findall(r"[㐀-鿿]+|[a-z0-9]+", _CONTACT_FILLER.sub(" ", rest).casefold()))
             return FieldLookup(field, role, context)
+    if scoped:
+        requested = [(subject, field) for subject, field in _PROJECT_FIELDS if subject.match.search(topic)]
+        if requested and any(field.ask.search(topic) for _, field in requested):
+            subject, field = requested[0]
+            others = tuple(FieldLookup(f, s) for s, f in requested[1:])
+            return FieldLookup(field, subject, alternatives=others)
     for subject, field in (
         (_FILE, _SIZE),
         (_LOG, _RETENTION),

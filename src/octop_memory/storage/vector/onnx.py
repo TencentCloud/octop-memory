@@ -3,8 +3,31 @@
 from __future__ import annotations
 
 import importlib
+import os
+import threading
+import weakref
 from pathlib import Path
 from typing import Any
+
+# A multi-space MCP server can load the same large CPU graph for every
+# namespace. Share only the runtime session while at least one provider is
+# alive. Tokenizers, prefix settings, inputs and vector stores remain local.
+_SESSIONS: weakref.WeakValueDictionary[tuple[object, ...], Any] = weakref.WeakValueDictionary()
+_SESSION_LOCK = threading.Lock()
+
+
+def _cpu_session(ort: Any, graph: Path, threads: int, revision: str) -> Any:
+    info = graph.stat()
+    key = (os.getpid(), graph, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, threads, revision)
+    with _SESSION_LOCK:
+        if (session := _SESSIONS.get(key)) is None:
+            options = ort.SessionOptions()
+            options.inter_op_num_threads = 1
+            options.intra_op_num_threads = threads
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            session = ort.InferenceSession(str(graph), sess_options=options, providers=["CPUExecutionProvider"])
+            _SESSIONS[key] = session
+        return session
 
 
 class OnnxEmbeddingProvider:
@@ -24,6 +47,7 @@ class OnnxEmbeddingProvider:
         document_prefix: str = "",
         max_length: int = 256,
         threads: int = 2,
+        revision: str = "1",
     ):
         if type(max_length) is not int or not 8 <= max_length <= 8192:
             raise ValueError("embedding.max_length must be an integer in [8,8192]")
@@ -47,11 +71,7 @@ class OnnxEmbeddingProvider:
         except ImportError as exc:
             raise ImportError("Local ONNX embeddings require onnxruntime, tokenizers and numpy") from exc
 
-        options = ort.SessionOptions()
-        options.inter_op_num_threads = 1
-        options.intra_op_num_threads = threads
-        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        self._session = ort.InferenceSession(str(graph), sess_options=options, providers=["CPUExecutionProvider"])
+        self._session = _cpu_session(ort, graph, threads, revision)
         inputs = {node.name: node.type for node in self._session.get_inputs()}
         self._type_ids = "token_type_ids" in inputs
         if set(inputs) - {"token_type_ids"} != {"input_ids", "attention_mask"} or set(inputs.values()) != {

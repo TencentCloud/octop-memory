@@ -298,6 +298,88 @@ def test_exact_lookup_and_mutable_owner_context(setup_projection, monkeypatch):
 
 
 @pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
+def test_owner_filter_precedes_vector_neighbor_limit(setup_projection, monkeypatch):
+    ns, backend, settings, config = setup_projection
+
+    def embed(self, text):
+        return [0.96, 0.28] if text.startswith("Meals") else [1.0, 0.0]
+
+    monkeypatch.setattr(OpenAIEmbeddingProvider, "embed", embed)
+    memory = Memory(ns, backend, settings, embedding_config=config)
+    try:
+        expected, _, _ = memory.create_atom("Meals are served at noon.", entity_name="Kestrel")
+        _, other, _ = memory.create_atom("We meet at eleven.", entity_name="Nightingale")
+        # More off-project semantic neighbors than even the overfetch window.
+        for i in range(64):
+            memory.create_atom(f"Office {i} opens at eleven.", entity_id=other.id)
+        service = MemoryService(memory)
+        assert [s.source_id for s in service.recall("Kestrel lunch schedule?").snippets] == [expected.id]
+        memory.deprecate_atom(expected.id)
+        assert not service.recall("Kestrel lunch schedule?").snippets
+    finally:
+        memory.close()
+
+
+@pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
+def test_merge_and_offline_sync_repair_owner_metadata_without_reembedding(setup_projection, monkeypatch):
+    ns, backend, settings, config = setup_projection
+    calls = []
+
+    def embed(self, text):
+        calls.append(text)
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(OpenAIEmbeddingProvider, "embed", embed)
+    memory = Memory(ns, backend, settings, embedding_config=config)
+    try:
+        expected, source, _ = memory.create_atom("Meals are served at noon.", entity_name="Finch")
+        _, target, _ = memory.create_atom("The office opens early.", entity_name="Lark")
+        _, final, _ = memory.create_atom("The cafeteria closes late.", entity_name="Heron")
+        projection = memory.managed_embedding
+        calls.clear()
+        with pytest.raises(ValueError, match="undo"), memory.backend.transaction():
+            memory.merge_entity(source.id, target.id)
+            raise ValueError("undo")
+        assert projection.sync(status_only=True)["current"] == 3
+        assert memory.merge_entity(source.id, target.id) == 1
+        assert not calls
+        assert projection.sync(status_only=True)["pending"] == 0
+        service = MemoryService(memory)
+        assert expected.id in {s.source_id for s in service.recall("Lark lunch schedule").snippets}
+        assert not service.recall("Finch lunch schedule").snippets
+        # Simulate an older or offline writer without the post-commit callback.
+        assert memory.backend.migrate_atoms_to_entity(target.id, final.id) == 2
+        calls.clear()
+        assert projection.sync(status_only=True)["pending"] == 2
+        assert projection.sync(1)["indexed"] == 2
+        assert projection.sync(status_only=True)["current"] == 3
+        assert not calls
+        assert expected.id in {s.source_id for s in service.recall("Heron lunch schedule").snippets}
+    finally:
+        memory.close()
+
+
+def test_repeated_maintenance_page_does_not_block_a_committed_merge(monkeypatch, caplog):
+    from unittest.mock import Mock
+
+    from octop_memory.storage.vector.managed import ManagedEmbedding
+
+    index = Mock()
+    projection = ManagedEmbedding(Mock(), index, Mock(), 0.75, 100)
+    monkeypatch.setattr(ManagedEmbedding, "_current", lambda self, ids: [])
+    projection.source.scan_live_atoms.return_value = []
+    # For example, a stale view could acknowledge deletion without
+    # advancing the filtered result. Never keep the writer waiting.
+    stuck = [["a"], ["a"], AssertionError("stuck in a loop")]
+    index.indexed_ids.side_effect = stuck
+    projection.refresh_owner("former")
+    assert "owner projection refresh failed" in caplog.text
+    index.indexed_ids.side_effect = stuck
+    with pytest.raises(RuntimeError, match="progress"):
+        projection.sync()
+
+
+@pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
 def test_prior_withdrawn_fact_is_hidden_during_query_and_backfill(setup_projection, monkeypatch):
     from dataclasses import replace
     from datetime import timedelta

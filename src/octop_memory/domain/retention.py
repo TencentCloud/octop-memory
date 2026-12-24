@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import NamedTuple, Protocol, runtime_checkable
@@ -141,6 +141,13 @@ class OriginReader(Protocol):
     def recall_origins(self, event_ids: Sequence[str]) -> dict[str, RecallOrigin]: ...
 
 
+@runtime_checkable
+class ReplyParentReader(Protocol):
+    """Optional reply provenance for history lookup and incremental extraction."""
+
+    def reply_parent_ids(self, reply_ids: Sequence[str]) -> dict[str, str]: ...
+
+
 def eligible_origins(source: object, atoms: Sequence[AtomCard]) -> dict[str, str | None]:
     """Apply the same provenance checks before prompt injection and vector export.
 
@@ -166,7 +173,9 @@ def eligible_origins(source: object, atoms: Sequence[AtomCard]) -> dict[str, str
     return allowed
 
 
-def extraction_evidence(events: list[RawEvent], *, hidden_ids: Iterable[str] = ()) -> list[RawEvent]:
+def extraction_evidence(
+    events: list[RawEvent], *, hidden_ids: Iterable[str] = (), reply_parents: Mapping[str, str] | None = None
+) -> list[RawEvent]:
     """Exclude control turns and their replies before batching or model calls.
 
     Keep raw records and cursor accounting intact. Scope reply suppression to
@@ -209,8 +218,13 @@ def extraction_evidence(events: list[RawEvent], *, hidden_ids: Iterable[str] = (
                 controls.add(session)
                 continue
             controls.discard(session)
-        if event.event_type == "assistant_message" and session in controls:
-            hidden.add(event.id)
+        if event.event_type == "assistant_message":
+            # Keyword results may skip the actual parent, or an intervening
+            # ordinary request. Full extraction batches already carry turns.
+            parent = reply_parents.get(event.id) if reply_parents else None
+            blocked = parent in hidden if parent else session in controls
+            if blocked:
+                hidden.add(event.id)
     return [event for event in events if event.id not in hidden]
 
 

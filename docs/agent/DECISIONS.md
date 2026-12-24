@@ -430,3 +430,19 @@ of local Han matches. This bounds repeated work on common terms. It can also mis
 quotation. Keep typed field checks, aliases, explicit search and source validation independent. Revisit
 this tradeoff with multilingual coverage and latency checks on representative data. See
 [retrieval risks](KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+## ADR-060: Preserve owner identity through follow-ups and derived indexes (local implementation)
+
+The same short fact can be true of several owners. A follow-up can also change subject without
+repeating the property. Use per-thread focus and verified name resolution. A recognized unknown
+switch clears prior focus. Omit an ambiguous follow-up and honor explicit local-only wording.
+For a comparison, keep independent facts even when the text matches. Include bounded labels
+in the prompt budget. Skip cached comparisons because an entity merge can relabel an otherwise
+unchanged assertion. The host must still scope every request and choose independent thread IDs.
+
+Filter managed neighbors by resolved owner IDs before the nearest-neighbor limit. A stale index
+can omit a match. Check live SQL ownership and eligibility before rendering. Commit a merge and
+its journal atomically, then repair the vector metadata in bounded pages. Retain a separate sync
+path for failed updates or old writers. Reusing the immutable CPU graph within a process reduces
+duplicate loads. Keep queries, tokenizers and stores separate. A local model still needs cold
+startup time and may outlive a request until the last provider releases it.

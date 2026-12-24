@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING
 
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.raw_search import raw_search_text
-from octop_memory.domain.retention import OriginReader, extraction_evidence, withdrawal_target
+from octop_memory.domain.retention import OriginReader, ReplyParentReader, extraction_evidence, withdrawal_target
 from octop_memory.pipeline.recall.parser import parse_query, tokenize_text, topic_terms
+from octop_memory.pipeline.recall.relevance import asks_for_multiple
 from octop_memory.pipeline.recall.scope import identifiers
 from octop_memory.pipeline.recall.suppress import manual_recall_policy
 from octop_memory.types import RawEvent
@@ -29,6 +30,37 @@ _HISTORY_FILLER = frozenset(_HISTORY_WORDS.split())
 _TERM_LIMIT = 14
 _HITS_PER_TERM = 32
 _EXCERPT_LENGTH = 360
+_ASSISTANT_SPEECH = re.compile(
+    r"\b(?:you (?:previously |originally |once )?(?:said|suggested|recommended|mentioned|advised|"
+    r"listed|shared|provided|explained|told|gave|created|wrote|drafted)|"
+    r"did you (?:say|suggest|recommend|mention|advise|list|share|provide|explain|tell|give|create|write|draft)|"
+    r"your (?:recommendations?|suggestions?|advice|answer|response))\b"
+    r"|你(?:上次|之前|刚才|曾经|当时)?(?:说|建议|提过|推荐|提到|回答|给出|列出|写|起草)",
+    re.I,
+)
+_SHARED_HISTORY = re.compile(
+    r"\b(?:our|the) (?:earlier|prior|last|previous) (?:chat|conversation|discussion|exchange)\b"
+    r"|\bwe (?:talked|spoke|discussed)\b|我们(?:之前|上次|刚才)(?:讨论|聊|说)|上次对话",
+    re.I,
+)
+_SELF_REPORT = re.compile(
+    r"\b(?:did|do|have|was|am|will|would|could) i\b|\bi (?:said|chose|decided|asked|mentioned)\b"
+    r"|我(?:上次|之前|当时)?(?:说|决定|选|提|问)",
+    re.I,
+)
+_FIRST_PERSON = re.compile(r"\b(?:i|my|mine|myself)\b|我(?!们)", re.I)
+
+
+def _speaker_hint(query: str) -> str | None:
+    """Distinguish advice from the requester's decision. Never exclude the other speaker."""
+    if _ASSISTANT_SPEECH.search(query):
+        return "assistant_message"
+    # "I am revisiting our previous chat" identifies neither speaker.
+    if _SHARED_HISTORY.search(query) and not _SELF_REPORT.search(query):
+        return None
+    if _FIRST_PERSON.search(query):
+        return "user_message"
+    return None
 
 
 def _excerpt(text: str, key: str) -> str:
@@ -97,9 +129,14 @@ def search_evidence(
         return []
 
     hidden = set()
+    parents: dict[str, str] = {}
     if isinstance(memory.backend, OriginReader):
-        hidden = {key for key, origin in memory.backend.recall_origins(list(events)).items() if origin.withdrawn}
-    clean = extraction_evidence(list(events.values()), hidden_ids=hidden)
+        replies = [k for k, event in events.items() if event.event_type == "assistant_message"]
+        if replies and isinstance(memory.backend, ReplyParentReader):
+            parents = memory.backend.reply_parent_ids(replies)
+        cited = list(dict.fromkeys([*events, *parents.values()]))
+        hidden = {key for key, origin in memory.backend.recall_origins(cited).items() if origin.withdrawn}
+    clean = extraction_evidence(list(events.values()), hidden_ids=hidden, reply_parents=parents)
     words = set(tokenize_text(query)) if min_coverage else set()
     sessions: dict[tuple[str, str], set[str]] = defaultdict(set)
     matches: dict[str, str] = {}
@@ -115,12 +152,30 @@ def search_evidence(
 
     weights = {t: 1 + math.log((1 + _HITS_PER_TERM) / (1 + sum(t in ranks[k] for k in matches))) for t in terms}
 
+    speaker = _speaker_hint(query)
+
     def score(key: str) -> tuple[float, str, str]:
         event = events[key]
         direct = sum(weights[t] * (0.5 + 0.5 * 5 / (5 + rank)) for t, rank in ranks[key].items())
         support = sessions.get((event.host, event.session_id or ""), set())
         total = direct + 0.18 * sum(weights[t] for t in sorted(support))
+        if event.event_type == speaker:
+            total *= 1.8
         return total, as_utc(event.timestamp).isoformat(), key
 
-    best = sorted(matches, key=score, reverse=True)[:limit]
-    return [(events[k], _excerpt(matches[k], max(ranks[k], key=weights.__getitem__))) for k in best]
+    scores = {k: score(k) for k in matches}
+    ordered = sorted(matches, key=scores.__getitem__, reverse=True)
+    if asks_for_multiple(query):
+        # Discount only repeats, preserving each session's best match.
+        # Keep follow-ups if they substantially outrank other sessions.
+        seen: set[tuple[str, str]] = set()
+        for key in ordered:
+            event = events[key]
+            if event.session_id:
+                session = (event.host, event.session_id)
+                if session in seen:
+                    value, stamp, _ = scores[key]
+                    scores[key] = (0.8 * value, stamp, key)
+                seen.add(session)
+        ordered.sort(key=scores.__getitem__, reverse=True)
+    return [(events[k], _excerpt(matches[k], max(ranks[k], key=weights.__getitem__))) for k in ordered[:limit]]
