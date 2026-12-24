@@ -314,6 +314,13 @@ The library gate passed with the dedicated PG instance (1,646 passed, 12 skipped
 - **Validation:** With the dedicated local PostgreSQL DSN, `pytest -q tests/test_backend_parity.py::TestHistoryEvidence tests/test_server.py::test_mcp_search_corpora_and_paginated_get tests/test_recall_quality.py tests/test_fts_cjk.py tests/test_recall_pipeline.py tests/test_agent_docs.py tests/test_architecture_boundaries.py` passed 229 checks. The printed range indexes the rendered Markdown including its front matter. `make all` passed with 2,164 passes, 11 skips, one Starlette warning and 88% coverage. Strict mypy checked 144 source files. On 422 archived application questions, explicit lookup produced 2,027 screen ranges. Each led back to its own source. This is a local quotation test with two histories.
 - **Continuation:** Compare both new and existing history retrieval independently from prompt recall. The site detector is heuristic. No saved screen proves a user choice or the current application state.
 
+### English word forms (om-228)
+
+- **Status:** Local review. A saved statement about someone who “watches” a series did not match a question using “watch”.
+- **Scope:** `relevance._forms` uses the same bounded expansion for gathering and scoring. Add the regular `-es` endings only. Keep identifiers literal. No writes, schema changes or configuration.
+- **Validation:** All seven new cases failed on the previous code. With a dedicated local PostgreSQL DSN, `pytest -q tests/test_recall_quality.py tests/test_backend_parity.py::TestRecallQuality tests/test_recall_pipeline.py tests/test_agent_docs.py tests/test_architecture_boundaries.py` passed 259 checks. `make all` passed with 2,171 passes, 11 skips, one Starlette warning and 88% coverage. Strict mypy checked 144 source files.
+- **Continuation:** Recheck the joined workflow and fixed-snapshot replay. These variants are approximate and do not implement general English stemming.
+
 ## Task template
 
 - **Task / status / links:** Needs clarification → Ready → In progress → Awaiting validation → Complete; name any blocker.

@@ -121,7 +121,8 @@ def _forms(term: str) -> tuple[str, ...]:
     elif term.endswith("ed") and len(term) > 4:
         base = term[:-2]
     else:
-        plural = term[:-1] + "ies" if term.endswith("y") else term + "s"
+        suffix = "es" if term.endswith(("s", "x", "z", "ch", "sh")) else "s"
+        plural = term[:-1] + "ies" if term.endswith("y") else term + suffix
         stem = term[:-1] if term.endswith("e") else term
         return term, plural, stem + "ed", stem + "ing"
     extra = (base[:-1],) if base[-1] == base[-2] else ()

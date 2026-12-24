@@ -86,6 +86,17 @@ def test_interface_context_is_not_the_search_subject() -> None:
     assert focused_topic(q, normalize_alias(q)) == normalize_alias(q)
 
 
+@pytest.mark.parametrize(
+    "base",
+    ["watch", "switch", "crash", "process", "focus", "prefix", "buzz"],
+)
+def test_sibilant_forms_match_in_both_directions(base: str) -> None:
+    forms = expanded_terms((base,))
+    assert base + "es" in forms
+    assert base + "s" not in forms
+    assert base in expanded_terms((base + "es",))
+
+
 def test_terms_are_bounded_preserve_identifiers_and_exclude_glue() -> None:
     assert topic_terms(parse_query("What is the budget for it?")) == ("budget",)
     assert topic_terms(parse_query("What did they like?")) == ("like",)

@@ -19,6 +19,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
+- Match regular English `-es` variants such as `switch` and `switches` in both directions.
 - Track project switches and field follow-ups within a thread. Attribute facts from multiple named owners in the prompt, including equal values. Respect explicit current-message-only wording.
 - For explicit history checks, locate nearby controls in archived accessibility snapshots and return a line range when available. Literal MCP raw search also checks withdrawn sources.
 - Recheck withdrawn Atom and raw sources in tool searches and older links, including assistant-only citations. Improve handling of project switches and missing fields.

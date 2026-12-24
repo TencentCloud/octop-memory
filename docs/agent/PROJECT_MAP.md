@@ -434,7 +434,9 @@ For automatic recall, `scope.py` checks identifiers, named projects, explicit en
 requested properties and cross-application conflicts in the displayed assertion. `multi_source.py`
 tries literal identifiers first and can search an unresolved project name if common words filled the
 window with unrelated hits. It removes redundant Han phrases from the index OR expression. The reranker
-keeps full lexical terms. SQLite removes absent expansions in the same FTS read. PostgreSQL evaluates
+keeps full lexical terms. `relevance.py` shares bounded English variants across candidate retrieval and
+scoring, including searches from `watch` to `watches` and back. Mixed identifiers stay literal.
+SQLite removes absent expansions in the same FTS read. PostgreSQL evaluates
 the Latin query once and scores Han substrings before discarding zero-score rows. Both retain the
 active, time and namespace restrictions. No index migration is required.
 
