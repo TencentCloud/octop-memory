@@ -112,13 +112,17 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   Caller-supplied participants and speaker metadata must come from a trusted source. They cannot repair existing misattribution.
 - Direct withdrawal controls are recognized heuristically in English and Chinese. Indirect references, composite
   statements, changed wording, very long targets, missing evidence and historical controls without a cutoff can escape.
-  A command-like quotation can be suppressed incorrectly. Raw records, explicit evidence access, existing pages and
-  old generations can still contain the information. Sync the active projection after capture to remove stale entries.
+  A command-like quotation can be suppressed incorrectly. A mistaken adjacent reply link can hide a
+  separate fact. Missing parent links on third-party backends weaken these checks. Direct archive access,
+  existing summaries, host files, exports and old generations can still contain the information. Sync the active projection after capture to remove stale entries.
   Receipts persist in namespace metadata. Opaque hashes must still be protected like other store data.
 - Bounded workers can finish after a stage timeout and under load may skip useful vector results. The 200 ms
   automatic stage budget does not bound all parsing, SQL validation, lock contention, or host operations.
   Use trusted local model files and bump the generation for sidecar changes. Matching dimensions alone do not
-  establish pooling compatibility.
+  establish pooling compatibility. An optional shorter ONNX query limit may reduce timeouts at
+  the cost of missing final constraints. Compare actual IDs, not just stage counts. Equal distances
+  are ordered consistently within the retrieved slice. Approximate neighbor selection at its boundary
+  may still vary.
 - Thread focus is transient. Reusing one thread ID across conversations can cause a wrong
   follow-up. Explicit local-only wording is a language heuristic. Hosts must enforce access
   restrictions independently. Topic labels are limited to short safe names.

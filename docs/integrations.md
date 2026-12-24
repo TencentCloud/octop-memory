@@ -107,6 +107,7 @@ For offline CPU inference, point the same section at a trusted local model direc
     "dimensions": 768,
     "directory": "./example-vectors",
     "max_length": 256,
+    "query_max_length": 256,
     "threads": 2
   }
 }
@@ -129,9 +130,11 @@ Python hosts can pass a timezone-aware `now` to `MemoryService.recall` to anchor
 
 Use a stable, conversation-specific `thread_id` for project and field follow-ups. The transient focus belongs to that thread. A recognized switch to an unknown project clears it. After a comparison, ask the user to disambiguate a bare pronoun. Use `result.rendered` to retain short `[topic="…"]` labels when multiple names are resolved. A label consumes prompt budget. The underlying snippet text stays unchanged. A host enforcing a strict local-only mode should skip calling recall altogether. Language hints alone cannot enforce access policy.
 
+Use `query_max_length` to shorten only the query. It accepts an integer from 8 through `max_length`, defaulting to that limit. Reopen the instance. A change to this setting alone does not require new document embeddings. Check both returned evidence and timeouts on the same inputs, since late constraints can be truncated. In Python, pass a separate `stage_timings_ms={}` to each `MemoryService.recall`. The call clears the dictionary and records cumulative milliseconds at checkpoints. Keys ending in `_timeout` mark interrupted stages. Such results bypass cache publication. A cache hit or early return may leave the dictionary empty.
+
 Managed Chroma filters resolved owner IDs before taking the nearest neighbors and verifies returned Atoms against the current SQL ledger. On an entity merge, the database commits before the projection repairs owner metadata. Re-run the sync command after a failed repair or changes by an older writer. Unchanged text with only an outdated owner does not require embedding again. Local ONNX providers in one process reuse a CPU session for the same graph file identity, thread count and revision while a provider is alive. Tokenizers, prefixes, namespaces and data remain separate. Model initialization still affects the first request.
 
-Automatic recall combines lexical and optional semantic ranks across eligible Atoms. A direct request to forget something is not evidence of that fact. New, narrowly recognized requests can suppress earlier exact user statements at automatic recall and indexing. This safeguard leaves stored evidence intact. Raw records, explicit tools, historical projections, and similar paraphrases require separate handling. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
+Automatic recall combines lexical and optional semantic ranks across eligible Atoms. A direct request to forget something is not evidence of that fact. New, narrowly recognized requests can suppress earlier exact user statements and their linked replies. Automatic recall, projection, Atom and raw tool searches and reads through old links recheck the applicable sources. `memory_get` reports inactive Atoms and excluded raw evidence as missing. Audit records remain stored. Existing summaries, host files, older projections and paraphrases require separate handling. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
 
 To verify a prior request or recommendation, search original dialogue explicitly. Use IDs from the active runtime to exclude the current thread and session.
 

@@ -267,7 +267,7 @@ Candidate 不代表每条都需要人工审批：promotion 会按价值、证据
 - **项目追问。** 同一对话持续传入相同的 `thread_id`，让“它的端口呢？”指向当前对象。不同对话使用不同 ID。明确切到未知项目时会清除原来的焦点。对比多个已指名的主题时，可查看 `rendered` 中的主题标记，各条 snippet 保留原文。
 - **查证历史对话。** 用户要核对以前的建议或原话时，支持该能力的宿主可以显式调用 `MemoryService.search(..., corpus="evidence")`。传入当前线程和会话 ID 可排除两者。每条引用都标注说话人和来源路径，助手曾经给出的建议仍需核实。详见[接入示例](docs/integrations_CN.md#python-宿主)。
 - **提示词相关性。** `MemoryService.recall()` 按主题覆盖度排序，独立计算词法排名和可选的语义排名并融合。传入 `now` 时，按其时区理解相对日期。默认 `per_entity_cap=3`，单个实体在总条数内最多占三条。历史回放还需使用提问时的快照。
-- **撤回请求。** 自动提炼和提示词召回会识别明确的遗忘指令。对于同一用户先前的短陈述，精确撤回可屏蔽对应证据。原始记录仍保留，使用前请了解[处理范围和限制](docs/integrations_CN.md#atom-向量检索)。
+- **撤回请求。** 明确撤回一条短陈述后，自动提炼、提示词召回及 Atom 和原始对话工具会检查对应来源和直接回复。旧的工具链接也会重新检查。底层审计记录仍保留，使用前请了解[处理范围和限制](docs/integrations_CN.md#atom-向量检索)。
 - **系统运行报错隔离：** 系统生成的运行报错不自动进入长期记忆，也不通过历史 raw 兜底召回。`octop-harness` / Octop 将模型异常保留为 checkpoint 失败任务并单独显示；团队自动失败通知排除采集。仍生成合成报错的宿主须标记 `payload.octop_runtime_error=true`，在线链路仅按结构化来源排除，不依赖“记住”等关键词例外。Agent 自行调用 `memory_save`，手工保存与人工批准由来源记录保护。`operations.retention.audit_runtime_errors(memory)` 默认预览，`apply=True` 仅软停用全部证据均标为错误的自动 Atom；旧格式与混合/缺失证据留在待审清单。
 - **手动文档优先（ADR-042）：** `MemoryService.reconcile_manual_documents({"USER.md": text, "MEMORY.md": text})` 及对应 Bridge 方法赋予用户手动文档最高优先级：明确冲突的旧 Atom 软停用，替代事实转为待审 Candidate 并保留来源与 Journal；通过 `recall(..., manual_context=实际会话快照)` 避免重复注入。`save`、提炼和晋升不同步触发核对，宿主在后台 worker 调用 `MemoryService.review_new_memory(max_atoms=20)` 配合 `manual_documents_provider`；显式核对每次最多 100 条新事实、文档总长最多 100,000 字符。失败批次推迟，连续 3 次记为 uncertain 不擅自停用；完整文档只存对账元数据，不导入 Atom 或索引。
 

@@ -155,11 +155,13 @@ class ChromaVectorIndex:
         result = self._collection.query(
             query_embeddings=[embedding], n_results=limit, include=["distances", "metadatas"], **filters
         )
+        # Two entities can legitimately cite the same assertion. The ANN
+        # index can return tied neighbors in insertion-dependent order.
+        # Make their independent rank votes stable on rebuild and reopen.
+        hits = zip(result["ids"][0], result["distances"][0], result["metadatas"][0], strict=True)
         return [
             (atom_id, metadata["revision"])
-            for atom_id, distance, metadata in zip(
-                result["ids"][0], result["distances"][0], result["metadatas"][0], strict=True
-            )
+            for atom_id, distance, metadata in sorted(hits, key=lambda h: (h[1], h[0]))
             if 1.0 - distance >= minimum and metadata and "revision" in metadata
         ]
 

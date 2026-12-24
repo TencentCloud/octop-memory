@@ -126,6 +126,10 @@ class Stopwatch:
     def expired(self) -> bool:
         return self.remaining_ms <= 0
 
+    @property
+    def incomplete(self) -> bool:
+        return any(label.endswith("_timeout") for label in self.splits)
+
     def split(self, label: str) -> None:
         """Record a stage boundary for diagnostics."""
         self.splits[label] = (time.monotonic() - self.started_at) * 1000.0

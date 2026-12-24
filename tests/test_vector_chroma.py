@@ -349,3 +349,19 @@ def test_router_does_not_add_vector_source_without_vector_index(tmp_path: Path) 
     decision = route(mem, parsed)
 
     assert "vector" not in decision.sources
+
+
+def test_managed_neighbors_use_a_stable_tie_break_within_the_returned_window() -> None:
+    from octop_memory.storage.vector.chroma import ChromaVectorIndex
+
+    index = object.__new__(ChromaVectorIndex)
+    index._collection = MagicMock()
+    tied = [("b", 0.2), ("a", 0.2)]
+    for pair in (tied, list(reversed(tied))):
+        hits = [("z", 0.1), *pair, ("d", 0.200001), ("x", 0.8)]
+        index._collection.query.return_value = {
+            "ids": [[key for key, _ in hits]],
+            "distances": [[d for _, d in hits]],
+            "metadatas": [[{"revision": key + "-rev"} for key, _ in hits]],
+        }
+        assert index.semantic_hits([1.0], 5, 0.5) == [("z", "z-rev"), ("a", "a-rev"), ("b", "b-rev"), ("d", "d-rev")]

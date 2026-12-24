@@ -21,9 +21,11 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
 
+from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.retention import is_runtime_error
 from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
+from octop_memory.pipeline.recall.names import project_hint
 from octop_memory.pipeline.recall.parser import ParsedQuery, tokenize_text, topic_terms
 from octop_memory.pipeline.recall.relevance import expanded_terms, matches_topic
 from octop_memory.pipeline.recall.rerank import (
@@ -95,6 +97,11 @@ def gather_candidates(
     # Its facts still need to match the rest of the question. Raw and
     # cross-owner candidates must match against the full query.
     owner = entity_anchor_ids[0] if len(entity_anchor_ids) == 1 else None
+    # An explicit switch to an unknown project must not broaden a tool
+    # query into all known projects with a similar field. Automatic
+    # recall checks the visible text in PromptScope instead.
+    hint = project_hint(parsed.text) if not entity_anchor_ids and prompt_scope is None else None
+    required_name = re.compile(r"(?<![a-z0-9_-])" + re.escape(hint) + r"(?![a-z0-9_-])", re.I) if hint else None
     owner_terms = (
         frozenset(tokenize_text(parsed.topic))
         if query_terms and owner is not None and parsed.topic is not None
@@ -102,6 +109,8 @@ def gather_candidates(
     )
 
     def admit(candidate: RerankCandidate, *, semantic: bool = False) -> bool:
+        if required_name and not required_name.search(normalize_alias(candidate.text)):
+            return False
         if min_token_coverage > 0 and not semantic:
             terms = owner_terms if owner is not None and candidate.entity_id == owner else query_terms
             if not candidate.text.strip():
@@ -134,6 +143,7 @@ def gather_candidates(
 
     for source in sources:
         if stopwatch.expired:
+            stopwatch.split("total_timeout")
             break
 
         if source == "atom":

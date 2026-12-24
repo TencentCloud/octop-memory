@@ -380,7 +380,8 @@ def test_repeated_maintenance_page_does_not_block_a_committed_merge(monkeypatch,
 
 
 @pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
-def test_prior_withdrawn_fact_is_hidden_during_query_and_backfill(setup_projection, monkeypatch):
+@pytest.mark.parametrize("via_reply", [False, True])
+def test_prior_withdrawn_fact_is_hidden_during_query_and_backfill(setup_projection, monkeypatch, via_reply):
     from dataclasses import replace
     from datetime import timedelta
 
@@ -397,8 +398,22 @@ def test_prior_withdrawn_fact_is_hidden_during_query_and_backfill(setup_projecti
         text = "I use the blue shuttle."
         event = mem.add_raw(text, event_type="user_message", user="operator", session_id="old")
         seed = mem.get_atom(mem.store("Weekend visitors can park in the garage.").atom_id)
+        source = event
+        if via_reply:
+            source = mem.add_raw(
+                "You use the blue shuttle.",
+                event_type="assistant_message",
+                user="operator",
+                session_id="old",
+                timestamp=event.timestamp + timedelta(minutes=1),
+            )
         prior = replace(
-            seed, id="shuttle", quote_event_id=event.id, raw_event_ids=[event.id], verbatim_quote=text, assertion=text
+            seed,
+            id="shuttle",
+            quote_event_id=source.id,
+            raw_event_ids=[source.id],
+            verbatim_quote=source.content,
+            assertion=text,
         )
         mem.add_atom(prior)
         idx = mem.managed_embedding

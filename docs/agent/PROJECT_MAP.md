@@ -111,9 +111,14 @@ The same optional section accepts `provider` (default `openai`, also `openai-com
 For `onnx`, `model` is a trusted directory with `tokenizer.json` and `onnx/model.onnx` or `model.onnx`.
 `storage/vector/onnx.py` uses a CPU session and normalized, masked mean pooling. The graph must emit
 token-level embeddings. `threads` controls intra-op threads (integer 1–16, default 2), `max_length`
-limits input tokens including prefixes (integer 8–8192, default 256). Both `query_prefix` and
+limits input tokens including prefixes (integer 8–8192, default 256). For managed ONNX, the Python
+embedding configuration and the CLI/MCP embedding section pass optional `query_max_length`
+(integer 8 through `max_length`, default the document limit) through `storage/vector/managed.py` to
+`embed_query` only. Reopen the provider, check a long query with and without the cap and inspect
+`db sync-embeddings --status`. This query-only control leaves the document index unchanged.
+It can drop a constraint near the end of a long query. Both `query_prefix` and
 `document_prefix` default to empty strings. No HTTP key is needed. Local graph and tokenizer paths,
-sizes and mtimes, prefixes, length and explicit revision participate in projection identity.
+sizes and mtimes, prefixes, document length and explicit revision participate in projection identity.
 Restart and resync when changing generations. Bump `revision` for changes to external weights.
 
 ### Recall threshold and result limits
@@ -377,6 +382,13 @@ host, session and thread. An already processed parent can be withdrawn in anothe
 late reply arrives. Cursors still cover skipped turns. The extractor and episode pipeline also screen direct
 controls in their input. No destructive erase or historic receipt backfill occurs.
 
+`eligible_origins` and `eligible_history` also resolve the parent of each cited assistant reply.
+The built-in SQL stores restrict these links to one host, thread and session. Automatic recall,
+explicit Atom/raw results, vector projection and `memory_get` on old Atom/raw paths recheck
+applicable source policy. Path rendering rejects inactive Atoms and excluded raw events before
+producing the excerpt or metadata, using the existing missing-path error. This is an agent read
+boundary. Direct archive methods, unrelated pages, host files and backups do not acquire redaction.
+
 A host can supply a verified `payload.speaker` mapping with `entity_type="Person"` and `name`. Extraction
 can refine an explicit, matching named User subject to Person only when the quoted event is cited, the
 literal quote occurs in it, and the cited speaker evidence agrees. It does not infer speakers from text,
@@ -433,7 +445,9 @@ for resolved names. `diversify` charges label tokens for multi-owner prompts. Th
 only when rendering. These requests bypass the result cache. Single-owner cache hits recheck
 live membership. `fields` checks supported attributes including ports, image tags, branches,
 titles, roles and ownership. PostgreSQL retries missed digit-bearing identifiers next to
-multibyte characters with a bounded literal pattern.
+multibyte characters with a bounded literal pattern. `scope` checks marked workplace owners,
+physical fields and address lookups across both prompt channels. A verb such as "address"
+alone does not establish an address request.
 
 `core.Memory.merge_entity` checks the destination before moving facts. The move, counts, dirty
 markers and journal use the same SQL transaction. The managed Chroma callback runs after commit.
@@ -451,6 +465,13 @@ lookup by ID. These virtual paths never become host file reads. The tool perform
 See [ADR-059](DECISIONS.md#adr-059-separate-quotation-lookup-from-automatic-recall-local-implementation).
 
 `pipeline/lifecycle/dreaming.py` audits a cursor-bounded page of active atoms. The idle worker, background `review_new_memory`, and CLI `entity dream` reuse it. Journal entries under `entity_review` identify the source atom, quote, owner and suggested matches. Inspect them with `journal list --action entity_review`. Name-only evidence cannot change ownership. Candidate approval accepts an explicit entity ID for reviewed ambiguities.
+
+For optional tracing, pass a fresh `stage_timings_ms` dictionary to `MemoryService.recall`
+(default `None`). The call clears it and records cumulative milliseconds from the stage timer
+at checkpoints reached. Empty can indicate an early return or cache hit. A key ending in
+`_timeout` identifies partial work. Partial results skip cache publication. The timer does
+not replace end-to-end latency measurement. Callers should feature-detect
+`supports_recall_stage_timings` when supporting older libraries.
 
 Prompt recall follows parse → resolve → scoped cache check → source restrictions → gather → provenance and scope checks → rerank → select within budget → render.
 `relevance.py` bounds lexical expansion, combines local concept coverage with independent lexical and vector votes,

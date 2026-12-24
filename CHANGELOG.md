@@ -20,6 +20,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 ### Changed
 
 - Track project switches and field follow-ups within a thread. Attribute facts from multiple named owners in the prompt, including equal values. Respect explicit current-message-only wording.
+- Recheck withdrawn Atom and raw sources in tool searches and older links, including assistant-only citations. Improve handling of project switches and missing fields.
+- Report optional per-call stage timings and skip caching timed-out results. Allow shorter ONNX queries and break equal-distance ties within returned Chroma hits by ID.
 - Filter managed vector neighbors by resolved owner before truncation. Share the local CPU graph across live providers with the same model file, revision and thread count.
 - Distinguish calendar and rolling dates. Check project scope, environments and requested fields for prompt hits, look up exact identifiers early, and reduce lexical ranking work for common English and Chinese terms on both SQL backends.
 - Combine lexical, temporal and optional semantic evidence for automatic Atom recall. Apply entity limits after duplicate suppression and budget checks. Keep exact identifiers distinct and limit background reads after timeouts.

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.raw_search import raw_search_text
-from octop_memory.domain.retention import OriginReader, ReplyParentReader, extraction_evidence, withdrawal_target
+from octop_memory.domain.retention import eligible_history, withdrawal_target
 from octop_memory.pipeline.recall.parser import parse_query, tokenize_text, topic_terms
 from octop_memory.pipeline.recall.relevance import asks_for_multiple
 from octop_memory.pipeline.recall.scope import identifiers
@@ -128,15 +128,7 @@ def search_evidence(
     if not events:
         return []
 
-    hidden = set()
-    parents: dict[str, str] = {}
-    if isinstance(memory.backend, OriginReader):
-        replies = [k for k, event in events.items() if event.event_type == "assistant_message"]
-        if replies and isinstance(memory.backend, ReplyParentReader):
-            parents = memory.backend.reply_parent_ids(replies)
-        cited = list(dict.fromkeys([*events, *parents.values()]))
-        hidden = {key for key, origin in memory.backend.recall_origins(cited).items() if origin.withdrawn}
-    clean = extraction_evidence(list(events.values()), hidden_ids=hidden, reply_parents=parents)
+    clean = eligible_history(memory.backend, list(events.values()))
     words = set(tokenize_text(query)) if min_coverage else set()
     sessions: dict[tuple[str, str], set[str]] = defaultdict(set)
     matches: dict[str, str] = {}

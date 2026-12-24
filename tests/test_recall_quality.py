@@ -230,6 +230,19 @@ def test_user_controls_are_not_ordinary_facts(text: str) -> None:
         ("线上环境的日志保留多久？", "日志保留两周。", True),
         ("项目的预算是多少？", "这个项目上线时间是明年。", False),
         ("项目的预算是多少？", "核准经费 30 万元。", True),
+        ("How long does Dart retain logs?", "Web server logs are archived for 10 days.", False),
+        ("How long are logs retained in October?", "Logs are kept for two weeks.", True),
+        ("How high is the loading dock at Canyon?", "The dock entrance is 3m high.", False),
+        ("How high is the loading dock at Canyon?", "The Canyon entrance is 3m high.", True),
+        ("What is the address for shipments?", "We ship every two weeks.", False),
+        ("What is the address for shipments?", "Send to 50 North River Rd.", True),
+        ("How do we address overdue invoices?", "Overdue invoices require review.", True),
+        ("What is the address of the API?", "Use https://example.org/v2", True),
+        ("What is the address of the backup site?", "The backup drive is encrypted.", False),
+        ("发票寄送地址是什么？", "填写发票时注明抬头。", False),
+        ("发票寄送地址是什么？", "请寄到惠和街 15 号。", True),
+        ("邮箱地址是多少？", "team@example.info", True),
+        ("要变更邮寄地址需要走什么流程？", "通过工单提交变更申请即可。", True),
         ("How tall is the door?", "The door is on the right.", False),
         ("How tall is the door?", "The opening is 8 feet tall.", True),
         ("Who can sign off on reports?", "We publish new reports weekly.", False),
@@ -265,3 +278,30 @@ def test_sql_stage_does_not_wait_for_worker_shutdown_on_timeout() -> None:
         assert with_deadline(lambda: 42, stage="atom", budget_ms=250) == 42
     finally:
         release.set()
+
+
+def test_timing_report_is_per_call_and_does_not_change_prompt(tmp_path, monkeypatch):
+    from octop_memory import Memory, MemoryService
+    from octop_memory.pipeline.recall import multi_source
+    from octop_memory.pipeline.recall.timeout import TimeoutExceededError
+
+    memory = Memory("timing", "sqlite", {"db_path": str(tmp_path / "timing.db")})
+    try:
+        service = MemoryService(memory)
+        service.save("Office is open on Thursdays.", topic="Business")
+        first = service.recall("Thursdays")
+        assert first.snippets
+        timing = {"stale": -1.0}
+        assert service.recall("Thursdays", stage_timings_ms=timing) == first
+        assert "stale" not in timing and timing["atom"] >= 0
+
+        def timeout(fn, *, stage, budget_ms):
+            raise TimeoutExceededError(stage, budget_ms)
+
+        monkeypatch.setattr(multi_source, "with_deadline", timeout)
+        assert not service.recall("Thursdays", stage_timings_ms=timing).snippets
+        assert set(timing) == {"atom_timeout"}
+        service.recall("", stage_timings_ms=timing)
+        assert timing == {}
+    finally:
+        memory.close()

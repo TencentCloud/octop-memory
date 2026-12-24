@@ -446,3 +446,18 @@ its journal atomically, then repair the vector metadata in bounded pages. Retain
 path for failed updates or old writers. Reusing the immutable CPU graph within a process reduces
 duplicate loads. Keep queries, tokenizers and stores separate. A local model still needs cold
 startup time and may outlive a request until the last provider releases it.
+
+## ADR-061: Validate links on read and distinguish interrupted recall (local implementation)
+
+A stored path can outlive the permission to return a recalled fact. An assistant-only quote
+can also repeat its withdrawn parent. Recheck the direct user turn using the host, session and
+thread relationship already recorded by each backend. Apply the same rules to active Atoms
+and raw dialogue before tool delivery, even for old paths and cache hits. Preserve low-level
+audit reads and later independent restatements. This adds batched reads and cannot establish
+the origin of an unrelated summary. See [policy limits](KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+A normal empty result and a stage timeout need different treatment. Return available evidence,
+skip caching timed-out results and let callers collect per-call checkpoint timings without query
+text. Restrict optional ONNX truncation to queries, so an experiment on long inputs does not
+change document embeddings. Keep full-length queries by default. Use the Atom ID to order
+equal-distance neighbors within the returned set. No extra embedding or answer call is required.
