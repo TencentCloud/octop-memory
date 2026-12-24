@@ -74,6 +74,7 @@ class SuppressionResult:
 
 _WORD_RE = re.compile(r"[\w\u4e00-\u9fff]+")
 _HAN = re.compile(r"[\u4e00-\u9fff]")
+_CONTRAST = re.compile(r"\d+(?:[.:-]\d+)*|\b(?:no|not|never|without|cannot|[a-z]+n't)\b|[不无禁止非未没]", re.I)
 
 
 def _tokenize(text: str) -> set[str]:
@@ -112,6 +113,11 @@ def _similarity(ta: set[str], tb: set[str]) -> float:
     return inter / union if union else 0.0
 
 
+def near_duplicate(a: str, b: str, threshold: float) -> bool:
+    """A changed number or a polarity reversal can carry the entire answer."""
+    return jaccard(a, b) >= threshold and _CONTRAST.findall(a.lower()) == _CONTRAST.findall(b.lower())
+
+
 def suppress_duplicates(
     ranked: Iterable[RankedSnippet],
     *,
@@ -142,7 +148,9 @@ def suppress_duplicates(
             left, right = snippet.candidate.entity_id, prior.candidate.entity_id
             if left != right and left in distinct_owners and right in distinct_owners:
                 continue
-            if _similarity(tokens, prior_tokens) >= threshold:
+            if _similarity(tokens, prior_tokens) >= threshold and (
+                _CONTRAST.findall(snippet.candidate.text.lower()) == _CONTRAST.findall(prior.candidate.text.lower())
+            ):
                 loser_for = prior
                 break
         if loser_for is None:

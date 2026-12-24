@@ -32,8 +32,13 @@ from typing import Literal
 
 from octop_memory.core import Memory
 from octop_memory.domain.raw_search import raw_search_text
-from octop_memory.domain.retention import MANUAL_DOCUMENTS_RECALL_KEY, is_runtime_error
-from octop_memory.pipeline.recall.rerank import RerankCandidate
+from octop_memory.domain.retention import (
+    MANUAL_DOCUMENTS_RECALL_KEY,
+    eligible_origins,
+    is_runtime_error,
+    withdrawal_target,
+)
+from octop_memory.pipeline.recall.rerank import RerankCandidate, from_raw
 from octop_memory.pipeline.recall.suppress import manual_recall_policy
 from octop_memory.pipeline.recall.timeout import Stopwatch
 from octop_memory.storage.driver_errors import DRIVER_ERRORS
@@ -267,7 +272,11 @@ def _multi_token_atoms(memory: Memory, tokens: tuple[str, ...] | Sequence[str], 
                 if len(seen) >= limit:
                     return list(seen.values())[:limit]
         except DRIVER_ERRORS:
-            _log.warning("recall multi-token atom search failed for token %r", token, exc_info=True)
+            _log.warning(
+                "recall multi-token atom search failed for token %r",
+                token,
+                exc_info=True,
+            )
             continue
     return list(seen.values())[:limit]
 
@@ -285,7 +294,11 @@ def _multi_token_raw(memory: Memory, tokens: tuple[str, ...] | Sequence[str], *,
                 if len(seen) >= limit:
                     return list(seen.values())[:limit]
         except DRIVER_ERRORS:
-            _log.warning("recall multi-token raw search failed for token %r", token, exc_info=True)
+            _log.warning(
+                "recall multi-token raw search failed for token %r",
+                token,
+                exc_info=True,
+            )
             continue
     return list(seen.values())[:limit]
 
@@ -339,6 +352,7 @@ def recall_for_prompt(
     total_budget_ms: int = 200,
     cache: object | None = None,
     now: datetime | None = None,
+    context_entity_ids: tuple[str, ...] = (),
     raw_policy: str = "fallback",
     atom_only: bool = True,
     manual_context: dict[str, str] | None = None,
@@ -352,10 +366,10 @@ def recall_for_prompt(
 
     Stages:
 
-    1. parse query → entity / time / co-reference hints
-    2. route → pick sources, resolve co-reference from active stack
-    3. update the thread subject (D41a-C)
-    4. check the optional cache scoped to the resolved entities
+    1. cache lookup (if ``cache`` provided and ``thread_id`` set)
+    2. parse query → entity / time / co-reference hints
+    3. route → pick sources, resolve co-reference from active stack
+    4. push query mentions to active stack (D41a-C)
     5. gather candidates from each source under per-source timeouts.
        Apply the optional coverage floor before deduplication and fallback.
     5b. apply ``raw_policy`` and drop raw from the current session
@@ -386,6 +400,7 @@ def recall_for_prompt(
         total_budget_ms=total_budget_ms,
         cache=cache,
         now=now,
+        context_entity_ids=context_entity_ids,
         raw_policy=raw_policy,
         atom_only=atom_only,
         manual_context=manual_context,
@@ -410,11 +425,12 @@ def recall_with_status(
     total_budget_tokens: int = 1500,
     cache: object | None = None,
     now: datetime | None = None,
+    context_entity_ids: tuple[str, ...] = (),
     manual_context: dict[str, str] | None = None,
 ) -> tuple[RecallResult, bool]:
     """Return the current call's result and whether any source ran out of time."""
     sw = Stopwatch(total_budget_ms=total_budget_ms)
-    if not query or not query.strip():
+    if not query or not query.strip() or limit <= 0 or (atom_only and withdrawal_target(query)):
         return RecallResult(snippets=[], rendered=""), False
 
     try:
@@ -432,6 +448,7 @@ def recall_with_status(
             sw=sw,
             cache=cache,
             now=now,
+            context_entity_ids=context_entity_ids,
             raw_policy=raw_policy,
             atom_only=atom_only,
             manual_context=manual_context,
@@ -457,50 +474,49 @@ def _recall_for_prompt_impl(
     sw: Stopwatch,
     cache: object | None,
     now: datetime | None,
+    context_entity_ids: tuple[str, ...],
     raw_policy: str,
     atom_only: bool,
     manual_context: dict[str, str] | None,
 ) -> RecallResult:
     from datetime import UTC
 
+    from octop_memory.domain.datetime import as_utc
     from octop_memory.pipeline.recall.budget import (
         DEFAULT_TOTAL_TOKENS,
-        estimate_tokens,
         make_budget_state,
     )
     from octop_memory.pipeline.recall.cache import RecallCache
-    from octop_memory.pipeline.recall.diversify import diversify
+    from octop_memory.pipeline.recall.diversify import select_for_prompt
     from octop_memory.pipeline.recall.multi_source import gather_candidates
-    from octop_memory.pipeline.recall.parser import local_only, needs_subject, parse_query
+    from octop_memory.pipeline.recall.parser import focused_topic, local_only, needs_subject, parse_query, topic_terms
+    from octop_memory.pipeline.recall.relevance import (
+        TOPICAL_WEIGHTS,
+        apply_relevance,
+        asks_for_multiple,
+    )
     from octop_memory.pipeline.recall.rerank import DEFAULT_WEIGHTS, rerank
     from octop_memory.pipeline.recall.router import route
-    from octop_memory.pipeline.recall.suppress import suppress_duplicates
-    from octop_memory.pipeline.recall.thread_state import push_query_mentions, push_recall_hits
+    from octop_memory.pipeline.recall.scope import PromptScope
+    from octop_memory.pipeline.recall.thread_state import (
+        push_query_mentions,
+        push_recall_hits,
+    )
 
-    pin = now or datetime.now(UTC)
-
-    # 1-2. Parse + route -----------------------------------------------
-    parsed = parse_query(query, now=pin)
+    clock = now or datetime.now(UTC)
+    pin = as_utc(clock)
+    parsed = parse_query(query, now=clock)
     if atom_only and local_only(parsed.text):
         return RecallResult(snippets=[], rendered="")
-    decision = route(memory, parsed, thread_id=thread_id)
+    # Re-resolve before accepting a cache hit. A newly ambiguous name
+    # or a different thread focus must invalidate the previous result.
+    decision = route(memory, parsed, thread_id=thread_id, context_entity_ids=context_entity_ids)
+
     if decision.unresolved_subject and thread_id:
-        # Invalidate only the transient focus of this thread. Even if a
-        # journal cites the new project, the journal is not the subject.
         memory._clear_active_entities(thread_id)
     elif atom_only and not thread_id and not decision.resolved_entity_ids and needs_subject(parsed.text):
         return RecallResult(snippets=[], rendered="")
-    sources = tuple(
-        s
-        for s in decision.sources
-        if (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
-    )
-    parsed = replace(parsed, topic=decision.topic)
-
-    if not sources:
-        return RecallResult(snippets=[], rendered="")
-
-    # 3. Push query mentions -------------------------------------------
+    # An explicit switch still changes focus on a cache hit.
     if thread_id is not None and decision.resolved_entity_ids:
         push_query_mentions(
             memory,
@@ -509,22 +525,42 @@ def _recall_for_prompt_impl(
             when=pin,
         )
 
-    # 4. Cache lookup after resolving the subject and recording explicit switches.
-    typed_cache: RecallCache | None = (
-        cache if isinstance(cache, RecallCache) and memory.managed_embedding is None else None
+    # 1. Cache lookup --------------------------------------------------
+    # Comparisons embed owner labels in the rendered text. A merge can
+    # change the correct label without changing either the route or fact.
+    typed_cache = (
+        cache
+        if isinstance(cache, RecallCache) and memory.vector_index is None and len(decision.resolved_entity_ids) <= 1
+        else None
     )
+    manual_policy = memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY)
     floor = min_token_coverage if min_token_coverage > 0 else 0.0
     cache_thread = thread_id
     if typed_cache is not None and thread_id is not None:
         cache_revision = json.dumps(
             {
-                "anchors": decision.resolved_entity_ids,
                 "atom_only": atom_only,
+                "store": (memory.namespace, id(memory)),
+                "route": (
+                    decision.sources,
+                    decision.resolved_entity_ids,
+                    decision.topic,
+                    decision.contextual,
+                ),
+                "tuning": (
+                    weights,
+                    per_entity_cap,
+                    suppress_threshold,
+                    total_budget_tokens,
+                    sw.total_budget_ms,
+                ),
+                "clock": pin.isoformat() if now is not None else None,
+                "window": str(parsed.time_window),
                 "raw_policy": raw_policy,
                 "min_token_coverage": floor,
                 "limit": limit,
                 "session_id": session_id or thread_id,
-                "manual_policy": memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY),
+                "manual_policy": manual_policy,
                 "manual_context": manual_context,
             },
             sort_keys=True,
@@ -533,13 +569,51 @@ def _recall_for_prompt_impl(
         cache_thread = f"{thread_id}:recall:{suffix}"
     if typed_cache is not None and cache_thread is not None:
         hit = typed_cache.get(thread_id=cache_thread, query=query)
-        if hit is not None:
-            return hit
+        if hit is not None and not atom_only and all(s.layer == "raw" for s in hit.snippets):
+            # A direct caller may opt into caching a complete historical search.
+            # Runtime tools bypass this cache. Never serve a removed quotation.
+            keys = _session_scope_keys(thread_id=thread_id, session_id=session_id)
+            records = {e.id: e for e in memory.get_raw_events_by_ids([s.source_id for s in hit.snippets])}
+            if all(
+                (event := records.get(s.source_id)) is not None
+                and not is_runtime_error(event)
+                and not event.payload.get("manual_document_evidence")
+                and not keys.intersection((event.session_id, event.thread_id))
+                and event.timestamp.isoformat() == s.timestamp_iso
+                and _role_for_layer(raw := from_raw(event)) == s.role_hint
+                and s.text.strip("…") in raw.text
+                for s in hit.snippets
+            ):
+                return hit
+        elif hit is not None and all(s.layer == "atom" for s in hit.snippets):
+            live = memory.live_atoms_by_id([s.source_id for s in hit.snippets])
+            eligible = eligible_origins(memory.backend, list(live.values()))
+            if all(
+                s.source_id in eligible
+                and live[s.source_id].assertion.strip() == s.text
+                and (not decision.resolved_entity_ids or live[s.source_id].entity_id in decision.resolved_entity_ids)
+                for s in hit.snippets
+            ):
+                return hit
+
+    sources = tuple(
+        s
+        for s in decision.sources
+        if (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
+    )
+    parsed = replace(
+        parsed,
+        topic=focused_topic(query, decision.topic) if atom_only else decision.topic,
+    )
+
+    if not sources:
+        return RecallResult(snippets=[], rendered="")
 
     # 5. Gather --------------------------------------------------------
     # Pull a wider candidate pool than the final limit so rerank /
     # diversify / suppress have headroom. 4x is generous but cheap
     # (single SQLite call returns rows in ms).
+    scope = PromptScope.parse(query, decision.topic if decision.topic is not None else query) if atom_only else None
     candidates = gather_candidates(
         memory,
         parsed,
@@ -547,10 +621,26 @@ def _recall_for_prompt_impl(
         per_source_limit=max(limit * 4, 10),
         sw=sw,
         entity_anchor_ids=decision.resolved_entity_ids,
+        prompt_scope=scope,
+        raw_scope=_session_scope_keys(thread_id=thread_id, session_id=session_id),
         manual_context=manual_context,
         min_token_coverage=floor,
-        raw_scope=_session_scope_keys(thread_id=thread_id, session_id=session_id),
     )
+    origins: dict[str, str] = {}
+    if scope is not None:
+        atoms = [c.raw_payload for c in candidates if isinstance(c.raw_payload, AtomCard)]
+        if "vector" in sources and atoms:
+            # An Atom may have been retired while we waited for the optional
+            # provider. Discard stale lexical votes as well as vector hits.
+            live = memory.live_atoms_by_id([a.id for a in atoms])
+            atoms = [a for a in atoms if live.get(a.id) == a]
+        allowed = eligible_origins(memory.backend, atoms)
+        origins = {key: value for key, value in allowed.items() if value}
+        candidates = [c for c in candidates if c.source_id in allowed]
+        candidates = [c for c in candidates if scope.permits(c.text)]
+    if decision.contextual:
+        # Do not re-introduce a namesake through cross-owner lexical hits.
+        candidates = [c for c in candidates if c.entity_id in decision.resolved_entity_ids]
     candidates = _filter_prompt_raw(
         candidates,
         thread_id=thread_id,
@@ -562,58 +652,46 @@ def _recall_for_prompt_impl(
 
     # 6. Rerank --------------------------------------------------------
     use_weights = weights or DEFAULT_WEIGHTS
+    if atom_only and weights is None and (terms := topic_terms(parsed)):
+        apply_relevance(candidates, terms, parsed.text, now=clock)
+        use_weights = TOPICAL_WEIGHTS
+    if weights is not None or not asks_for_multiple(parsed.text):
+        origins = {}
     ranked = rerank(candidates, weights=use_weights, now=pin)
 
-    # 7. Diversify -----------------------------------------------------
-    diversified = diversify(ranked, cap=per_entity_cap, limit=None)
-
-    # 8. Suppress ------------------------------------------------------
-    # Use only bounded names the user just supplied. Do not disclose a
-    # hidden canonical name for an alias or trust markup from a topic.
+    # 7-9. Diversity, suppression and token budget share one accepted set.
     labels = {
         eid: f'[topic="{name}"] '
         for eid, name in decision.labels.items()
-        if atom_only and re.fullmatch(r"[\w. -]{1,64}", name)
+        if atom_only and len(decision.labels) > 1 and re.fullmatch(r"[\w. -]{1,64}", name)
     }
-    suppressed = suppress_duplicates(diversified, threshold=suppress_threshold, distinct_owners=frozenset(labels))
-
-    # 9. Budget enforcement -------------------------------------------
-    budget = make_budget_state(total_tokens=total_budget_tokens or DEFAULT_TOTAL_TOKENS)
+    selected = select_for_prompt(
+        ranked,
+        cap=per_entity_cap,
+        limit=limit,
+        threshold=suppress_threshold,
+        budget=make_budget_state(total_tokens=total_budget_tokens or DEFAULT_TOTAL_TOKENS),
+        origins=origins,
+        labels=labels,
+    )
     accepted: list[RecallSnippet] = []
     topics: dict[str, str] = {}
     hit_entity_ids: list[str] = []
-    for ranked_snippet in suppressed.kept:
-        if len(accepted) >= limit:
-            break
+    for ranked_snippet in selected:
         c = ranked_snippet.candidate
         text = c.text.strip()
-        if not text:
-            continue
-        layer: RecallLayer
-        if c.layer == "atom":
-            layer = "atom"
-        elif c.layer == "page_headline":
-            layer = "page"
-        else:
-            layer = "raw"
-        bucket: str = "page_headline" if layer == "page" else layer
-        prefix = labels.get(c.entity_id or "", "") if layer == "atom" else ""
-        tokens_needed = estimate_tokens(prefix + text)
-        if not budget.try_charge(bucket, tokens_needed):  # type: ignore[arg-type]
-            continue
-        if prefix:
-            topics[c.source_id] = prefix
+        layer: RecallLayer = "page" if c.layer == "page_headline" else "atom" if c.layer == "atom" else "raw"
         accepted.append(
             RecallSnippet(
-                source_id=c.entity_id if c.layer == "page_headline" and c.entity_id else c.source_id,
+                source_id=c.entity_id if layer == "page" and c.entity_id else c.source_id,
                 timestamp_iso=c.occurred_at.isoformat(),
                 role_hint=_role_for_layer(c),
                 text=text,
                 layer=layer,
             )
         )
-        # A cross-owner fact about a project should not switch a
-        # subsequent pronoun to the author of that fact.
+        if layer == "atom" and c.entity_id in labels:
+            topics[c.source_id] = labels[c.entity_id]
         if c.entity_id and (not decision.resolved_entity_ids or c.entity_id in decision.resolved_entity_ids):
             hit_entity_ids.append(c.entity_id)
 

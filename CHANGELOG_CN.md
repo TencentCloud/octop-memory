@@ -8,9 +8,44 @@
 
 ### 新增
 
-- Antigravity 可以通过 MCP 搜索记忆空间，并按命中路径回读 Atom。终端安装器支持全局和项目级注册。
-- Python、CLI 和独立 MCP 服务可配置 OpenAI 兼容的 embedding 端点及持久化 Chroma，启用 Atom 语义搜索。可用 `db sync-embeddings` 为 SQLite 或 PostgreSQL 中的存量 Atom 补建索引。
-- 新增 [SQLite 决策更新示例](examples/decision_conflict_walkthrough.py)，演示如何替换已有决定、召回当前决定，并通过原始证据和编辑历史追溯变更（#82、#98，感谢 @mig-builds）。
+- Python、bridge 和独立 MCP 支持显式 `corpus="evidence"` 对话查证，返回带说话人和来源的历史引用。
+- Chroma 可选用本地 ONNX 模型做均值池化向量检索。原有向量服务保留，向量功能仍默认关闭。
+- `MemoryService.recall` 增加可选的 `now`、`context_entity_ids` 和 `per_entity_cap`，支持本地日历、按已核验参与者消歧和单实体条数控制。
+
+### 变更
+
+- 按对话跟踪项目切换和字段追问。对比多个对象时在提示词中区分归属，保留同值事实。识别要求仅依据本轮消息作答的明确表述。
+- 托管向量索引在截取近邻前按已解析的归属筛选。同一进程中使用相同模型文件、修订号和线程数的本地实例可共用 CPU 模型图。
+- 区分自然周和滚动时间范围。自动召回校验项目、环境和问题所需的字段，优先检索明确编号，降低常见中英文词项在 SQLite 和 PostgreSQL 上的排序开销。
+- 自动召回在有效 Atom 内融合关键词、时间与可选的语义证据。通过去重和预算检查后再占用实体配额。区分精确标识符，限制超时后的后台读取数量。
+- 提炼、自动召回和向量建索引会过滤明确的撤回请求。新采集的精确撤回时间写入命名空间元数据，原始记录保留。提炼时可用结构化说话人元数据核实被引用者身份。
+
+### 修复
+
+- 修复带冒号等外部消息 ID 的历史命中无法通过 `memory_get` 回读的问题。
+- 实体合并时若日志写入失败则回滚。同步双方计数，提交后更新向量归属元数据。返回缓存结果前复核事实的当前归属。
+
+## [1.0.9] - 2026-12-16
+
+### 新增
+
+- Antigravity 可通过 MCP 搜索记忆并按路径回读命中的 Atom。终端安装器支持全局和项目级注册（#112）。
+- Python、CLI 和独立 MCP 服务可通过 OpenAI 兼容的嵌入模型和持久化 Chroma 启用 Atom 语义搜索。运行 `db sync-embeddings` 可为 SQLite 或 PostgreSQL 中的存量 Atom 补建索引（#112）。
+- CLI 的 `--json` 可放在 `atom list` 和 `recall` 子命令前后（#84、#94，感谢 @Iamgs05）。
+- [HTTP MCP 快速入门](examples/mcp_server_quickstart.py)演示如何保存、搜索和回读事实（#83、#97，感谢 @sofar-3rd）。[SQLite 示例](examples/decision_conflict_walkthrough.py)演示如何替换决定并追溯原始证据和编辑历史（#82、#98，感谢 @mig-builds）。
+- 新增 18 条中英文召回评测用例，两个已知误召回案例仍由 #85 跟踪（#95，感谢 @Yusyer174）。
+
+### 修复
+
+- MCP 服务写入 SQLite 用量计数失败时记录警告，继续处理已通过认证的请求。无效或已撤销的令牌仍返回 HTTP 401（#105、#106，感谢 @Juanjuanoio 反馈并修复）。
+- SQLite 可在清理旧祖先和已完成的任务子图前，将最新根检查点的消息保存为独立快照，并保留持久化子图和无法识别的子图。两种后端都能识别 DeltaChannel 快照中的最终回复。遇到祖先链断裂、成环或解码失败时，`read_checkpoint_messages` 抛出 `CheckpointMessageError`。`CHECKPOINT_RETENTION_CAPABILITY` 升至 2（#119）。
+- PostgreSQL 从历史检查点创建分支时使用原生版本号，避免消息和文件数据发生键冲突。备份、检查和 VACUUM 按保存器的连接配置定位检查点表（#119）。
+
+### 变更
+
+- `extraction.max_tokens` 留空或设为 `"auto"` 时，候选和情节提炼根据输入大小及近期用量调整输出预算。显式上限仍生效。兼容客户端可通过 `extraction.reasoning` 分阶段控制推理。若截断时模型报告全部输出额度用于推理，内置客户端停止重试该批次（#127）。
+- 收到明确的截断信号后，提炼可拆小批次并在限定次数内重试，保留来源 ID 和输出上限。候选提炼失败时不推进游标，CLI 提炼和历史回填避免写入不完整的会话结果（#126）。
+- 宿主可用 `Memory.checkpoint_activity`、`acheckpoint_activity` 和 `checkpoint_maintenance` 协调检查点访问。维护时通过 PostgreSQL 咨询锁或 SQLite 进程内锁和文件锁跳过忙碌线程。异步取消时等待已接收的写入完成，并拒绝迟到的写入。`backup_postgres_checkpoints(..., thread_id=...)` 可导出单个已核验线程（#119）。
 
 ### 修复
 

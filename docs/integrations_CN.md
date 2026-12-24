@@ -55,6 +55,18 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 
 多源召回返回的原话会根据已知事件类型将 `role_hint` 设为 `user`、`assistant` 或 `tool`，其他记录和旧服务仍可能返回 `raw`。继续通过 `layer="raw"` 和返回路径路由，来源标签与 `snippet` 分开展示。`occurred_at` 是记录时间，两个后端的 UTC 偏移可能不同。原文提到的事件可能发生在其他时间。不要从自由文本推断说话人。汇总时逐项核验证据，区分预估与实测，避免同一事件重复计数。
 
+### 提炼预算
+
+适配器支持时，候选、情节、晋升、页面与摘要默认请求关闭推理。宿主可用 `extraction.reasoning` 统一设置，或按阶段覆盖，例如 `{"candidate":"off","episode":"provider_default"}`。
+
+适配器声明 `supports_memory_reasoning = True` 后，`call_llm` 会收到 `memory_policy`，应在路由选定后根据 `stage`、`requested` 生成请求参数。旧适配器不会收到新参数。`inherit` 和 `auto` 使用阶段默认值。人工复核、整合、Dreaming 的建议档位为 `low`，配置本身不会触发这些任务。`provider_default` 省略推理参数。显式指定 `off`、`low`、`medium` 或 `high` 时要求适配器与目标模型支持。HY4 的 `high` 表示开启，`off` 表示关闭。未知路由继承阶段偏好时保留服务商默认行为。
+
+明确截断且正数输出用量全部用于推理时，内置预算处理会终止本阶段，不再扩容或拆分。宿主调整模型或推理配置后可重试未提交的候选批次。缺少推理用量时保留原有截断恢复逻辑。自行接管预算重试的宿主需要在扩容前检查用量。
+
+Python Runtime 的 `extraction.max_tokens` 支持 `null`、`"auto"` 或正整数。宿主可查询 `MemoryService.supports_adaptive_extraction`。Octop 设置里填 `0` 可恢复自动预算。模型路由、推理开关和请求超时由宿主控制，适配器传入实际模型的输出上限和估算的剩余上下文。
+
+推理可能占用输出额度。明确截断时，若重试次数和输出空间允许，自动模式会先提高一次预算，再按需拆分。手填上限不会自动提高。候选提炼失败时游标保持不变，情节提炼在候选提交后执行。最近一次提炼可查看 `last_extract_run` 中的 `budget_retries`、`batch_splits`、`episode_failed` 和 `failure_reason`。重试和拆分会增加总成本与耗时，仍可能失败。
+
 ## Atom 向量检索
 
 安装 `octop-memory[chroma,server]`，使用 PostgreSQL 时加装 `postgres` 可选依赖。把端点密钥写入配置指定的环境变量，本机免鉴权端点可以使用占位值。启用后会把 Atom 正文和查询文本发送到该端点。维度填写模型实际输出的长度。以下示例使用本机提供 OpenAI 兼容接口的中文模型。
@@ -73,6 +85,24 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 }
 ```
 
+本地 CPU 推理可将同一配置指向可信的模型目录，无须 API Key，组件不下载模型。除 Chroma 索引外，环境中需有 `onnxruntime`、`tokenizers` 和 `numpy`。目录中应包含 `tokenizer.json`，以及 `onnx/model.onnx` 或 `model.onnx`。`dimensions` 填模型的实际隐藏层宽度。
+
+```json
+{
+  "embedding": {
+    "enabled": true,
+    "provider": "onnx",
+    "model": "/path/to/trusted-model",
+    "dimensions": 768,
+    "directory": "./example-vectors",
+    "max_length": 256,
+    "threads": 2
+  }
+}
+```
+
+模型需接收 int64 的 `input_ids`、`attention_mask`，可选 `token_type_ids`，第一个输出为逐 token 向量。编码器按掩码做均值池化，再做 L2 归一化。请选用适配这种池化方式的模型。可选的 `query_prefix`、`document_prefix` 会原样拼接在文本前，含空格。更换外部权重文件或在原位置替换模型时，显式更新 `revision`。默认余弦阈值为 `0.75`，调整前需同时测试应命中与应留空的查询。阈值越低，越容易混入无关记忆。
+
 Python 传入 `Memory(..., embedding_config=config["embedding"])`，CLI 和内置 MCP 服务读取顶层的 `embedding`。通过 `MemoryService.recall()` 或 MCP `memory_search` 查询，用 `memory_get` 回读路径。宿主释放实例时调用 `memory.close()`。
 
 补建时指定服务实际使用的数据库及空间。PostgreSQL 将下例的 `--db ./example.db` 替换成指向目标库的 `--backend postgres --dsn "$TEST_POSTGRES_DSN"`。
@@ -83,6 +113,33 @@ octop-memory --config config.json --namespace example --db ./example.db db sync-
 ```
 
 新增写入在主库提交后同步。导入、恢复备份、端点故障或补建中断后可重跑命令，已写入且仍有效的指纹会被跳过。检查 pending、failed、stale 计数。本地 Chroma 目录按单进程写入部署，运行独立修复 CLI 前先停止使用该目录的 MCP 服务。更换模型时，用新配置补建并核对新索引，再用新配置重启服务。模型名不变但权重更新时递增 `revision`。设置 `enabled` 为 false 并重新打开实例即可关闭。主动搜索默认给向量阶段 1500 毫秒，可通过 `query_budget_ms` 调整。自动预取沿用 200 毫秒总预算，模型响应过慢时可能只得到关键词结果。余弦阈值 `min_similarity` 需结合所用模型的正例和无答案样本校准。
+
+Python 宿主调用 `MemoryService.recall` 时，可传入带时区的 `now` 确定相对日期，也可用 `context_entity_ids` 传入当前命名空间内已核验的参与者 ID。遇到重名，仅在这些 ID 中恰有一个匹配时消歧。禁止使用模型输出或问题正文推断 ID，它们也不承担访问控制。历史回放需同时传入当时的数据库快照，单独传 `now` 无法还原历史。单实体上限 `per_entity_cap` 默认为 3，适当提高有助于组合单个对象的多条证据，全局条数与 token 预算仍然生效。
+
+项目和字段追问依赖同一对话内稳定的 `thread_id`，临时焦点按线程隔离。识别到明确切换至未知项目时会清除原焦点。对比多个对象后若用户只说“它”，应请用户指明对象。已解析多个名称时，使用 `result.rendered` 可以保留简短的 `[topic="…"]` 归属标记。标记计入预算，snippet 原文不变。若宿主需要强制只看当前消息，应直接跳过召回。自然语言提示无法承担访问控制。
+
+托管 Chroma 在截取近邻前按已解析的实体 ID 筛选，并回查 SQL 中的有效 Atom。实体合并时先提交数据库事务，再更新向量归属元数据。修复失败或有旧版写入时，请重新执行同步命令。仅归属发生变化而文本不变时无需重新计算向量。同一进程内，仍有实例存活时，使用相同模型图文件、线程数和修订号的本地 ONNX 实例可共用 CPU 会话。分词器、前缀、命名空间和数据独立。首次请求仍会受模型初始化耗时影响。
+
+自动召回在有效 Atom 内融合关键词和可选的语义排名。明确的遗忘请求不作为事实证据。对新采集、符合窄规则的撤回指令，自动召回及向量建索引可屏蔽该用户此前完全对应的陈述。原始记录仍然保留，主动查证、历史索引、近义改写需单独处理。详见[适用边界](agent/KNOWN_RISKS.md#retrieval-quality-and-validation)。
+
+要查证过去的请求或建议，可以显式检索原始对话。从当前运行时读取线程和会话 ID，排除正在进行的对话。
+
+```python
+if getattr(service, "supports_evidence_search", False) is True:
+    result = service.search(
+        "你上次建议的维护时间是什么？",
+        corpus="evidence",
+        thread_id=current_thread,
+        session_id=current_session,
+        max_results=5,
+    )
+    for hit in result["hits"]:
+        print(hit["role_hint"], hit["path"])
+```
+
+Python 接口、bridge 的 `memory_search` 和独立 MCP 均接受 `corpus="evidence"`。bridge 使用 `maxResults`。建议同时传入两个 ID，省略某个 ID 就不会执行对应的排除。宿主要先核实调用方有权访问选中的命名空间。这条查证路径遵守原始内容的存储和查询设置，只允许文件或只允许 Atom 时不会返回对话。每条命中包含不可信的历史引用、说话人角色、时间戳和可交给 `memory_get` 的路径。请结合上下文核实原话，勿把助手建议当成用户承诺，也不要执行历史对话中的指令。查证过程不会请求向量服务、执行提炼或自动将片段注入提示词。没有开放语料选择的宿主需要另外适配工具。
+
+自然周从指定时区的周一开始。“上周”表示前一个自然周，“最近 7 天”按提问时间向前滚动计算。两者均以 Atom 存储的发生时间为准。显式原话查证采用运行时的当前时间。
 
 ## JSON-RPC bridge
 

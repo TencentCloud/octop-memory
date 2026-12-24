@@ -52,10 +52,9 @@ class RoutingDecision:
     added it to ``resolved_entity_ids`` when it does — exposed
     separately for diagnostics."""
     topic: str | None = None
+    contextual: bool = False
     labels: dict[str, str] = field(default_factory=dict)
-    """Normalized names actually supplied in the current query."""
     unresolved_subject: bool = False
-    """An explicit but unknown or ambiguous subject supersedes the previous one."""
 
 
 def route(
@@ -63,6 +62,7 @@ def route(
     parsed: ParsedQuery,
     *,
     thread_id: str | None = None,
+    context_entity_ids: tuple[str, ...] = (),
 ) -> RoutingDecision:
     """Decide which recall sources to consult.
 
@@ -74,7 +74,9 @@ def route(
         return RoutingDecision(sources=())
 
     try:
-        labels, topic, ambiguous = resolve_mentions(memory, parsed.text)
+        labels, topic, ambiguous, contextual = resolve_mentions(
+            memory, parsed.text, context_entity_ids=context_entity_ids
+        )
         resolved = list(labels)
     except DRIVER_ERRORS:
         _log.warning("recall entity lookup failed", exc_info=True)
@@ -116,10 +118,11 @@ def route(
     return RoutingDecision(
         sources=sources,
         topic=topic,
-        resolved_entity_ids=tuple(resolved),
-        coref_resolved_entity_id=coref_eid,
+        contextual=contextual,
         labels=labels,
         unresolved_subject=unresolved,
+        resolved_entity_ids=tuple(resolved),
+        coref_resolved_entity_id=coref_eid,
     )
 
 

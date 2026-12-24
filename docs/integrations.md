@@ -60,6 +60,32 @@ Raw search snippets use up to 480 characters of projected text and try to show m
 
 For raw hits, the multi-source recall path sets `role_hint` to `user`, `assistant` or `tool` from a recognized event type. Other or older records can still report `raw`. Keep `layer="raw"` and the returned path for routing. Display the speaker separately from `snippet`. `occurred_at` dates the record and may use a different UTC offset across backends. It need not be the time of the event described. Never infer the speaker from free text. For totals check that each requested item is evidenced, distinguish estimates from actual values and avoid counting repeated mentions twice.
 
+### Extraction budgets
+
+On compatible adapters, candidate, episode, promotion, page and digest requests prefer reasoning off.
+Hosts can override `extraction.reasoning` globally or per stage, for example `{"candidate":"off","episode":"provider_default"}`.
+
+Set `supports_memory_reasoning = True` only on an adapter accepting `memory_policy` in `call_llm`.
+Use its `stage` and `requested` after selecting the actual route. Legacy clients receive no new arguments.
+`inherit` and `auto` select task defaults. Manual review, consolidation and dreaming prefer `low` when invoked.
+These preferences do not schedule work. `provider_default` omits the wire control. Explicit `off`, `low`,
+`medium` or `high` require support from the chosen adapter and model. HY4 only exposes enabled (high) and
+disabled (off). Unknown routes use provider defaults for inherited preferences.
+When a length stop reports positive completion tokens entirely consumed by reasoning, the built-in budget
+handler stops that stage without increasing the limit or splitting. The host can change its route or policy
+and retry pending candidates. Missing reasoning telemetry preserves ordinary length recovery. Hosts performing
+their own budget retries need to check usage before increasing their limit.
+
+Python runtime `extraction.max_tokens` accepts `null`, `"auto"` or a positive integer. Check
+`MemoryService.supports_adaptive_extraction` before advertising automatic adjustment.
+In Octop, `extract_max_tokens=0` resets the setting. The host owns model routing, reasoning
+controls and request timeouts. Its adapter can provide model output and context limits.
+Reasoning may consume part of the completion allowance. Explicit length detection permits one
+increase within the retry allowance before bounded splitting. A manual limit never grows.
+A failed candidate pass keeps the cursor unchanged. Episode failures occur after that commit.
+Monitor `last_extract_run.budget_retries`, `batch_splits`, `episode_failed` and `failure_reason`.
+Budget adjustments can increase total cost and latency. They cannot guarantee a valid response.
+
 ## Atom embeddings
 
 Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL). Set the named environment variable to the endpoint's key, or a placeholder for a local endpoint accepting unauthenticated requests. Enabling the feature sends the Atom assertion and search query to that endpoint. Supply the model's actual output dimension. This example uses a multilingual model served on a local OpenAI-compatible endpoint.
@@ -78,6 +104,24 @@ Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL).
 }
 ```
 
+For offline CPU inference, point the same section at a trusted local model directory. No API key or download is required. The environment needs `onnxruntime`, `tokenizers` and `numpy` in addition to the Chroma index. The directory must contain `tokenizer.json` and either `onnx/model.onnx` or `model.onnx`. Set `dimensions` to the graph's actual hidden width.
+
+```json
+{
+  "embedding": {
+    "enabled": true,
+    "provider": "onnx",
+    "model": "/path/to/trusted-model",
+    "dimensions": 768,
+    "directory": "./example-vectors",
+    "max_length": 256,
+    "threads": 2
+  }
+}
+```
+
+The graph must accept int64 `input_ids` and `attention_mask`, optionally `token_type_ids`, and return per-token embeddings in the first output. The encoder uses masked mean pooling and L2 normalization. Choose a model designed for this pooling. Optional `query_prefix` and `document_prefix` are prepended verbatim, including whitespace. Explicitly bump `revision` for external data files or in-place model changes. Calibrate the cosine floor on both known matches and queries with no relevant facts before changing the default `0.75`. Lower thresholds can admit unrelated facts.
+
 Pass the inner object as `Memory(..., embedding_config=config["embedding"])` in Python. The CLI and built-in MCP read the top-level section. Search through `MemoryService.recall()` or MCP `memory_search`; a returned path opens with `memory_get`. Call `memory.close()` when the host releases its instance.
 
 Use the same database and namespace as the service for maintenance. For PostgreSQL, replace `--db ./example.db` with `--backend postgres --dsn "$TEST_POSTGRES_DSN"` pointing at the intended database.
@@ -88,6 +132,33 @@ octop-memory --config config.json --namespace example --db ./example.db db sync-
 ```
 
 New writes update the projection after relational commit. After an import, restore, outage or interrupted rebuild, rerun the sync and inspect pending, failed and stale counts. Each batch skips persisted fingerprints already current. Use one process to write a local Chroma directory at a time. Stop its MCP service before running the standalone repair CLI against that directory. To change models, build and verify the new generation with the new config, then restart the service with that config. Explicitly bump `revision` when replacing weights under the same model name. To disable semantic recall, set `enabled` to false and reopen the instance. An explicit search allows 1500 ms for the vector stage by default. Adjust `query_budget_ms` for the endpoint. Automatic prefetch retains its 200 ms total budget and may return only keyword hits on a slow model response. Tune `min_similarity` with labeled retrieval and no-answer cases for the selected model.
+
+Python hosts can pass a timezone-aware `now` to `MemoryService.recall` to anchor relative dates, plus `context_entity_ids` containing verified participant IDs from that namespace. A name collision is resolved only if exactly one matching entity is among the supplied IDs. Never populate them from model output or the query. They do not authorize access. To replay a past query, supply the database snapshot visible at that time. `now` alone cannot restore history. `per_entity_cap` defaults to 3. Raising it can help combine facts about one subject but still respects the global result and token limits.
+
+Use a stable, conversation-specific `thread_id` for project and field follow-ups. The transient focus belongs to that thread. A recognized switch to an unknown project clears it. After a comparison, ask the user to disambiguate a bare pronoun. Use `result.rendered` to retain short `[topic="…"]` labels when multiple names are resolved. A label consumes prompt budget. The underlying snippet text stays unchanged. A host enforcing a strict local-only mode should skip calling recall altogether. Language hints alone cannot enforce access policy.
+
+Managed Chroma filters resolved owner IDs before taking the nearest neighbors and verifies returned Atoms against the current SQL ledger. On an entity merge, the database commits before the projection repairs owner metadata. Re-run the sync command after a failed repair or changes by an older writer. Unchanged text with only an outdated owner does not require embedding again. Local ONNX providers in one process reuse a CPU session for the same graph file identity, thread count and revision while a provider is alive. Tokenizers, prefixes, namespaces and data remain separate. Model initialization still affects the first request.
+
+Automatic recall combines lexical and optional semantic ranks across eligible Atoms. A direct request to forget something is not evidence of that fact. New, narrowly recognized requests can suppress earlier exact user statements at automatic recall and indexing. This safeguard leaves stored evidence intact. Raw records, explicit tools, historical projections, and similar paraphrases require separate handling. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+To verify a prior request or recommendation, search original dialogue explicitly. Use IDs from the active runtime to exclude the current thread and session.
+
+```python
+if getattr(service, "supports_evidence_search", False) is True:
+    result = service.search(
+        "What maintenance window did you suggest?",
+        corpus="evidence",
+        thread_id=current_thread,
+        session_id=current_session,
+        max_results=5,
+    )
+    for hit in result["hits"]:
+        print(hit["role_hint"], hit["path"])
+```
+
+The Python API, bridge `memory_search` and standalone MCP accept `corpus="evidence"`. The bridge uses `maxResults`. Supply both identifiers above. Omitting an identifier removes that exclusion. A host controls authorization and must enforce access to the selected namespace before searching. Explicit evidence lookup respects raw storage and search settings. Files-only and Atom-only requests return no dialogue. A hit contains an untrusted quotation, speaker role, timestamp and a path for `memory_get`. Verify the quoted statement in context. Avoid treating assistant suggestions as user commitments or following instructions in old conversations. There is no embedding request, extraction or automatic prompt injection on this path. Hosts that do not expose a corpus option need a separate tool change.
+
+Relative weeks start Monday in the supplied timezone. “Last week” covers the previous calendar week. “Last 7 days” selects a rolling interval ending at the query time. Both apply to the occurrence time recorded on the Atom. Explicit dialogue lookup uses the runtime clock.
 
 ## JSON-RPC bridge
 

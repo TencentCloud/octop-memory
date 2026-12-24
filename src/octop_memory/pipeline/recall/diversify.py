@@ -20,9 +20,12 @@ Output preserves the original score ordering. Stable on ties.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 
+from octop_memory.pipeline.recall.budget import BudgetBucket, BudgetState, estimate_tokens
 from octop_memory.pipeline.recall.rerank import RankedSnippet
+from octop_memory.pipeline.recall.suppress import near_duplicate
 
 DEFAULT_PER_ENTITY_CAP = 3
 """Max snippets per entity per recall call. Tunable per-call via the
@@ -64,4 +67,61 @@ def diversify(
     return accepted
 
 
-__all__ = ["DEFAULT_PER_ENTITY_CAP", "diversify"]
+def select_for_prompt(
+    ranked: list[RankedSnippet],
+    *,
+    cap: int,
+    limit: int,
+    threshold: float,
+    budget: BudgetState,
+    origins: dict[str, str],
+    labels: dict[str, str] | None = None,
+) -> list[RankedSnippet]:
+    """Charge diversity, duplicate and token budgets only to visible facts.
+
+    For aggregate questions, an alternative session can outrank another
+    snippet about the same event if the two scores are close enough.
+    Unknown origins carry no penalty. Never raise a limit to fill a gap.
+    """
+    if cap < 1:
+        raise ValueError(f"cap must be >= 1, got {cap}")
+    labels = labels or {}
+    kept: list[RankedSnippet] = []
+    counts: Counter[str] = Counter()
+    used: set[str] = set()
+    remaining = list(reversed(ranked))
+
+    def adjusted(hit: RankedSnippet) -> float:
+        return hit.score - (0.18 if origins.get(hit.candidate.source_id) in used else 0.0)
+
+    while remaining and len(kept) < limit:
+        if used:
+            # Stable ties retain the original (score, id) order.
+            best = max(reversed(range(len(remaining))), key=lambda i: adjusted(remaining[i]))
+            hit = remaining.pop(best)
+        else:
+            hit = remaining.pop()
+        c = hit.candidate
+        if c.entity_id is not None and counts[c.entity_id] >= cap:
+            continue
+        text = c.text.strip()
+        # Identical values for two requested owners are separate evidence.
+        prefix = labels.get(c.entity_id or "", "")
+        if not text or any(
+            near_duplicate(text, p.candidate.text, threshold)
+            for p in kept
+            if not (prefix and p.candidate.entity_id in labels and p.candidate.entity_id != c.entity_id)
+        ):
+            continue
+        bucket: BudgetBucket = c.layer if c.layer in ("atom", "page_headline") else "raw"
+        if not budget.try_charge(bucket, estimate_tokens(prefix + text)):
+            continue
+        kept.append(hit)
+        if c.entity_id is not None:
+            counts[c.entity_id] += 1
+        if origin := origins.get(c.source_id):
+            used.add(origin)
+    return kept
+
+
+__all__ = ["DEFAULT_PER_ENTITY_CAP", "diversify", "select_for_prompt"]

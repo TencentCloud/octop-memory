@@ -26,21 +26,25 @@ from octop_memory.application.path_projection import (
     PathRef,
     excerpt_metadata,
     parse_path,
+    raw_event_path,
+    raw_to_path,
     render_atom_md,
     render_page_md,
     render_raw_md,
     slice_lines,
 )
-from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.retention import OriginReader, ReplyParentReader, extraction_evidence, is_runtime_error
 from octop_memory.pipeline.episode import EpisodeExtractor
 from octop_memory.pipeline.extractor import CandidateExtractor
 from octop_memory.pipeline.page.regenerator import regenerate_dirty
 from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
 from octop_memory.pipeline.recall import recall_with_status
-from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
+from octop_memory.pipeline.recall.evidence import search_evidence
+from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS, TimeoutExceededError, with_deadline
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
+from octop_memory.ports.llm.reasoning import configure_reasoning
 from octop_memory.storage.backends import SearchIndexUpgradeRequired
 from octop_memory.storage.driver_errors import REPORTABLE_ERRORS
 from octop_memory.types import RawEvent
@@ -116,6 +120,8 @@ class MemoryRuntime:
         self._config = coerce_runtime_config(config)
         self._llm = llm if llm is not None else _build_llm_client(self._config.llm)
         self._llm_configured = not isinstance(self._llm, NoopLLMClient)
+        if self._llm_configured:
+            self._llm = configure_reasoning(self._llm, self._extraction_cfg().get("reasoning"))
         self._manual_documents_provider = manual_documents_provider
         # session_id → ids of raw events already fed to the extractor.
         # See _MAX_TRACKED_SESSIONS for why this exists.
@@ -243,8 +249,8 @@ class MemoryRuntime:
         our additive ``thread_id`` extension::
 
             { query: string!, maxResults?: int>=1, minScore?: number,
-              corpus?: "memory" | "wiki" | "all" | "sessions",
-              thread_id?: string, atomOnly?: boolean }
+              corpus?: "memory" | "wiki" | "all" | "sessions" | "evidence",
+              thread_id?: string, session_id?: string, atomOnly?: boolean }
 
         ``thread_id`` enables the M4 thread features: co-reference
         resolution against the active-entity stack ("那个项目怎么样"). The TS shell passes the
@@ -279,12 +285,16 @@ class MemoryRuntime:
         # error — agents will pass it through).
         _ = params.get("minScore")
         corpus = params.get("corpus") or recall_cfg["default_corpus"]
-        if corpus not in {"memory", "wiki", "all", "sessions"}:
+        explicit_evidence = params.get("corpus") == "evidence"
+        if not explicit_evidence and corpus not in {"memory", "wiki", "all", "sessions"}:
             raise ValueError(f"memory_search: unknown corpus {corpus!r}")
         thread_id = params.get("thread_id")
         if thread_id is not None and not isinstance(thread_id, str):
             raise ValueError("memory_search: 'thread_id' must be a string or null")
         thread_id = thread_id or None
+        session_id = params.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            raise ValueError("memory_search: 'session_id' must be a string or null")
         atom_only = params.get("atomOnly", False)
         if not isinstance(atom_only, bool):
             raise ValueError("memory_search: 'atomOnly' must be a boolean")
@@ -293,6 +303,47 @@ class MemoryRuntime:
 
         host_files_policy = recall_cfg["host_files_policy"]
         raw_policy = recall_cfg["raw_policy"]
+
+        if explicit_evidence:
+            # Only a deliberate tool invocation can access original dialogue.
+            # Never widen automatic injection, a files-only profile or a raw ban.
+            if (
+                atom_only
+                or raw_policy not in {"fallback", "always"}
+                or host_files_policy == "only"
+                or not self._privacy_cfg()["store_raw_content"]
+            ):
+                return {"hits": [], "total": 0, "empty_reason": "raw_disabled"}
+            scope = frozenset(key for key in (thread_id, session_id) if key)
+            try:
+                records = with_deadline(
+                    lambda: search_evidence(
+                        self._memory,
+                        query,
+                        limit=max_results,
+                        scope=scope,
+                        min_coverage=_coerce_ratio(recall_cfg.get("min_token_coverage")),
+                    ),
+                    stage="evidence",
+                    budget_ms=DEFAULT_TOTAL_BUDGET_MS,
+                )
+            except TimeoutExceededError:
+                return {"hits": [], "total": 0, "empty_reason": "timeout"}
+            except SearchIndexUpgradeRequired as exc:
+                return {"hits": [], "total": 0, "empty_reason": str(exc), "warning": str(exc)}
+            hits = [
+                {
+                    "path": raw_to_path(event),
+                    "snippet": snippet,
+                    "layer": "raw",
+                    "role_hint": "user" if event.event_type == "user_message" else "assistant",
+                    "occurred_at": event.timestamp.isoformat(),
+                    "source_id": event.id,
+                    "score": None,
+                }
+                for event, snippet in records
+            ]
+            return {"hits": hits, "total": len(hits), "empty_reason": None if hits else "no_matches"}
 
         upgrade_hint = None
         incomplete = False
@@ -314,6 +365,7 @@ class MemoryRuntime:
                 self._memory,
                 query,
                 thread_id=thread_id,
+                session_id=session_id,
                 limit=max_results * 3,
                 # Another session or process can edit the same namespace.
                 # Explicit lookups must see the current evidence.
@@ -627,7 +679,20 @@ class MemoryRuntime:
         swallowed so it can never fail the extraction it is recording.
         """
         promotion = response.get("promotion") or {}
+        stages = [response, response.get("episodes") or {}]
+        recovery = [
+            warning
+            for stage in stages
+            if not stage.get("failure_reason")
+            for warning in stage.get("warnings", [])
+            if warning.startswith(
+                ("output length limit: budget ", "output length limit: split ", "input context limit: split ")
+            )
+        ]
         stats: dict[str, Any] = {
+            "budget_retries": sum(": budget " in item for item in recovery),
+            "batch_splits": sum(": split " in item for item in recovery),
+            "episode_failed": bool(stages[1].get("failure_reason")),
             "session_id": response.get("session_id"),
             "events_considered": response.get("events_considered", 0),
             "events_extracted": response.get("events_extracted", 0),
@@ -662,11 +727,10 @@ class MemoryRuntime:
             name="max_candidates",
         )
         cfg_max_tokens = extraction_cfg.get("max_tokens")
-        max_tokens = (
-            _coerce_positive_int(params.get("max_tokens"), default=int(cfg_max_tokens), name="max_tokens")
-            if cfg_max_tokens is not None
-            else _coerce_positive_int_or_none(params.get("max_tokens"), name="max_tokens")
-        )
+        requested = params.get("max_tokens")
+        if requested in (None, "auto"):
+            requested = cfg_max_tokens
+        max_tokens = _coerce_positive_int_or_none(None if requested == "auto" else requested, name="max_tokens")
 
         events = self._memory.list_raw(session_id=session_id, limit=10_000)
         seen = self._seen_ids_for(session_id)
@@ -697,7 +761,28 @@ class MemoryRuntime:
             keep_rules=keep_rules,
             skip_rules=skip_rules,
         )
-        result = extractor.extract(new_events, session_id=session_id)
+        # Include preceding turns when identifying an acknowledgement that
+        # arrived after the last incremental cursor. The cursor still advances
+        # over every raw event once extraction succeeds.
+        hidden: set[str] = set()
+        source = self._memory.backend
+        # A user may have withdrawn a short, exact statement in another
+        # session before the original session was extracted or retried.
+        ids = [event.id for event in new_events if event.user and event.event_type == "user_message"]
+        # A delayed assistant response may quote a previously processed
+        # statement. The old parent can acquire a withdrawal receipt after
+        # the cursor advances, including from a different session.
+        parents: dict[str, str] = {}
+        if incremental and seen and isinstance(source, ReplyParentReader):
+            replies = [event.id for event in new_events if event.event_type == "assistant_message"]
+            if replies:
+                parents = source.reply_parent_ids(replies)
+                ids = list(dict.fromkeys([*ids, *parents.values()]))
+        if ids and isinstance(source, OriginReader):
+            hidden = {key for key, ref in source.recall_origins(ids).items() if ref.withdrawn}
+        eligible = {event.id for event in extraction_evidence(events, hidden_ids=hidden, reply_parents=parents)}
+        evidence = [event for event in new_events if event.id in eligible]
+        result = extractor.extract(evidence, session_id=session_id)
         response["warnings"] = result.warnings
         response["cap_warning"] = result.cap_warning
         response["llm_calls"] = result.llm_calls
@@ -763,7 +848,7 @@ class MemoryRuntime:
                     keep_rules=keep_rules,
                     skip_rules=skip_rules,
                 )
-                ep_result = ep_extractor.extract(new_events, session_id=session_id)
+                ep_result = ep_extractor.extract(evidence, session_id=session_id)
                 if ep_result.episodes:
                     self._memory.add_episodes(ep_result.episodes)
                 response["episodes"] = {
@@ -1247,7 +1332,7 @@ def _project_snippet_path(snip: Any) -> str:
     if layer in {"atom", "page"}:
         return f"{layer}/{source_id}.md"
     date = (timestamp_iso[:_ISO_DATE_LEN]) if len(timestamp_iso) >= _ISO_DATE_LEN else "unknown"
-    return f"raw/{date}/{source_id}.md"
+    return raw_event_path(date, source_id)
 
 
 __all__ = [

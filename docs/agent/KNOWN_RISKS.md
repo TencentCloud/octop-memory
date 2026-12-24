@@ -5,14 +5,18 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Writes, extraction, and review
 
+- An adapter can omit or ignore reasoning controls. Without usage details a length stop still triggers normal bounded recovery. Verify the actual route, usage and elapsed time.
 - The 20,000-character extraction budget estimates content plus overhead; it is not a strict prompt/token limit.
-  An oversized event still forms its own batch and can exceed model limits. Runtime reads at most 10,000 session
-  raw events per call, not necessarily all history. Any model-batch failure prevents all candidate/cursor commits
+  Context preflight depends on host estimates and declared model limits. Missing or inaccurate hints
+  can still allow a rejected request. Automatic budgets are per request, so retries and splitting can
+  increase total token spend and latency. History is process-local. Only explicit length stops trigger growth. A fixed prompt, reasoning overhead, or an indivisible short input can exhaust the budget
+  even after splitting. Fragment boundaries can separate context. Runtime reads at most 10,000 session
+  raw events per call, not necessarily all history. Any unrecovered candidate batch prevents all candidate/cursor commits
   for that pass, so retries can repeat model cost. Promotion, pages, and Episodes run after that commit;
   the cursor is not an all-stages-success marker. See extraction checks in TEST_MATRIX.
-- Low-level `extract_session(..., persist=True)` persists returned partial candidates without checking the overall
-  `failure_reason` and does not maintain the Runtime cursor. Hosts needing incremental rollback semantics use
-  Service/Bridge extract; direct extractor callers inspect the result before persisting it.
+- Low-level `extract_session` discards partial candidates after failure but has no incremental cursor.
+  Direct `CandidateExtractor.extract` callers must check `failure_reason` before saving any results.
+  Backfill skips sessions with existing candidates by default, including partial rows saved by older versions.
 - EntityPage revision protection depends on every writer maintaining mutation_version. Upgrade all writing processes;
   old processes or direct SQL bypassing revisions/dirty invalidation do not have the same guarantee.
   Legacy page APIs without a version condition retain their old backend call form. Custom backends used for automatic
@@ -102,6 +106,36 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Retrieval quality and validation
 
+- Active Atom source coverage can exceed support in the displayed assertion. A session can contain unrelated turns.
+  Audit regressed pairs, held-out histories and answer quality separately. Comparison questions may still require more evidence than the configured total or owner cap.
+- Calendar filters use the stored occurrence time, which can differ from the time of the described event.
+  Caller-supplied participants and speaker metadata must come from a trusted source. They cannot repair existing misattribution.
+- Direct withdrawal controls are recognized heuristically in English and Chinese. Indirect references, composite
+  statements, changed wording, very long targets, missing evidence and historical controls without a cutoff can escape.
+  A command-like quotation can be suppressed incorrectly. Raw records, explicit evidence access, existing pages and
+  old generations can still contain the information. Sync the active projection after capture to remove stale entries.
+  Receipts persist in namespace metadata. Opaque hashes must still be protected like other store data.
+- Bounded workers can finish after a stage timeout and under load may skip useful vector results. The 200 ms
+  automatic stage budget does not bound all parsing, SQL validation, lock contention, or host operations.
+  Use trusted local model files and bump the generation for sidecar changes. Matching dimensions alone do not
+  establish pooling compatibility.
+- Thread focus is transient. Reusing one thread ID across conversations can cause a wrong
+  follow-up. Explicit local-only wording is a language heuristic. Hosts must enforce access
+  restrictions independently. Topic labels are limited to short safe names.
+- A managed vector index with outdated owner IDs can miss valid neighbors until sync. The
+  SQL transaction remains committed on projection failure. Run the status check, then sync
+  under a single writer. Use a new revision for changed model assets. Local ONNX graph
+  reuse reduces duplicate loads in one process and leaves the cold start in place.
+- `corpus="evidence"` returns untrusted historical user and assistant snippets. Related snippets
+  can still appear for unanswerable questions. The tool cannot establish that an event happened.
+  Callers supply conversation IDs and enforce access. Literal raw tools, host file reads and direct
+  paths have independent behavior. An excerpt from a conversation can still contain a paraphrase of
+  a withdrawn statement. The fallback for a missing Han term inspects only a recent tail.
+- The query rules recognize specific word patterns. An unfamiliar product, mixed-purpose task or
+  implicit project can still yield a misleading scope. A full local Han result window may skip
+  stronger cross-owner evidence. PostgreSQL can still scan many rows for unsegmented Han text.
+  Shared load, long queries and large namespaces can exhaust a stage budget.
+
 - Distinct sessions can describe the same event. A single session can contain several valid items. Coverage reranking never certifies a total, and a unit can refer to a different clause. Dates are record times. A host should verify each component and avoid using an estimate or an incomplete list as the actual total. Older clients may display `raw` without the speaker. The separate evaluation repository’s tool replay compares a fixed lookup with a constrained local model choosing up to two searches. It cannot establish how often a deployed agent will choose the tool. Repeated queries can reproduce the same incomplete evidence. The first-probe interruption simulates lost coverage and does not measure latency.
 
 - A passage can omit a qualifier or second event outside the preview. Multiple participants may share a sentence. The supported personal question patterns use lexical proximity and can miss paraphrases and cross-sentence references. Speaker and length weights can demote a useful long explanation. Review gained and lost hits separately and open the original path. A thread ID helps resolve context but is not an access-control mechanism.
@@ -123,8 +157,8 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 - PostgreSQL checks Chinese substrings in legacy unsegmented atom text and projected raw text. Literal raw Han probes can scan a namespace. They retain the index readiness check and favor recent matches, while SQLite uses FTS phrase rank. The synthetic replay exercises this path but does not measure large-namespace latency under concurrent load.
 
 - Atom-only injection can return off-topic atoms. The optional [coverage floor](PROJECT_MAP.md#recall-threshold-and-result-limits)
-  uses lexical overlap. A low floor can admit a wrong port on a shared word, and a high floor can miss a
-  paraphrase. Independent durable-value checks and workload-specific negative-query evaluation remain follow-up work.
+  uses lexical overlap. Exact supported handles have a separate prompt check. A low floor can still admit an unrelated
+  property on a shared word. A high floor can miss a lexical paraphrase. Independent durable-value checks and workload-specific negative-query evaluation remain follow-up work.
 - Hermes captures raw without automatic extraction; its prefetch stays empty until canonical atoms exist through save or promotion.
 - Machine load affects recall wall-clock budgets. A late raw read can still hold a connection lock and a worker slot. A ninth concurrent request may exhaust its budget waiting for a slot. The raw deadline covers acquisition and term reads. Caller-side scoring, formatting and the generic single-use executor joining on exit can extend wall time. A caller ignoring tool warnings can mistake partial evidence for a complete result. Measure stage and end-to-end latency separately.
 - Managed local Chroma has a real-service synthetic evaluation for SQLite and PostgreSQL. One process owns

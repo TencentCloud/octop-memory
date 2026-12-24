@@ -45,7 +45,7 @@ def test_bilingual_recall_runner(recall_report):
 
 @pytest.mark.parametrize("qid", [f"n{i:02}" for i in range(1, 13)])
 def test_negative_recall_abstains(recall_report, qid):
-    """All negative cases still expect no memory; a shared preposition is insufficient evidence."""
+    """All negative cases must abstain, including the two regressions in #85."""
     matching = [row for row in recall_report["questions"] if row["qid"] == qid]
     assert len(matching) == 1
     row = matching[0]

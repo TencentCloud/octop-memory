@@ -17,6 +17,7 @@ from psycopg.types.json import Jsonb
 
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.raw_search import IMAGE_BLOCK_TYPES, IMAGE_PAYLOAD_FIELDS, IMAGE_PLACEHOLDERS
+from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
 from octop_memory.storage.backends import _UNSET, CodexReviewEvidence, SearchIndexUpgradeRequired, _Unset
 from octop_memory.storage.backends.namespace import normalize_namespace
 from octop_memory.storage.backends.postgres_pool import acquire_pool
@@ -1228,6 +1229,7 @@ class PostgresMemoryBackend:
                     Jsonb(event.payload),
                 ),
             )
+            self._save_withdrawals(cur, [event])
 
     def save_raw_batch(self, events: list[RawEvent]) -> None:
         if not events:
@@ -1255,6 +1257,15 @@ class PostgresMemoryBackend:
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 rows,
+            )
+            self._save_withdrawals(cur, events)
+
+    def _save_withdrawals(self, cur: Any, events: Sequence[RawEvent]) -> None:
+        if receipts := withdrawal_receipts(events):
+            cur.executemany(
+                "INSERT INTO meta(key,value) VALUES (%s,%s) "
+                "ON CONFLICT(key) DO UPDATE SET value=GREATEST(meta.value,EXCLUDED.value)",
+                [(self._meta_key(key), stamp) for key, stamp in receipts],
             )
 
     def claim_capture_keys(
@@ -1661,6 +1672,49 @@ class PostgresMemoryBackend:
             row = cur.fetchone()
         return self._row_to_atom(row) if row else None
 
+    def live_atoms_by_id(self, atom_ids: Sequence[str]) -> dict[str, AtomCard]:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT * FROM atoms WHERE namespace = %s AND deprecated_at IS NULL AND id = ANY(%s)",
+                (self._ns, list(atom_ids)),
+            )
+            return {row["id"]: self._row_to_atom(row) for row in cur.fetchall()}
+
+    def reply_parent_ids(self, reply_ids: Sequence[str]) -> dict[str, str]:
+        """Resolve the preceding user turn in the same conversation without retrieving text."""
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT r.id, (SELECT p.id FROM raw_events p
+                        WHERE p.namespace=r.namespace AND p.host=r.host
+                          AND p.session_id IS NOT DISTINCT FROM r.session_id
+                          AND p.thread_id IS NOT DISTINCT FROM r.thread_id
+                          AND p.event_type='user_message' AND p.timestamp <= r.timestamp
+                        ORDER BY p.timestamp DESC, p.id DESC LIMIT 1) AS parent
+                    FROM raw_events r WHERE r.namespace=%s AND r.id=ANY(%s)
+                        AND r.event_type='assistant_message'
+                        AND (coalesce(r.session_id,'') <> '' OR coalesce(r.thread_id,'') <> '')""",
+                (self._ns, list(reply_ids)),
+            )
+            return {r["id"]: r["parent"] for r in cur.fetchall() if r["parent"]}
+
+    def recall_origins(self, event_ids: Sequence[str]) -> dict[str, RecallOrigin]:
+        # Only inspect direct user controls on already-cited evidence. Never
+        # search for raw matches or return bodies from the policy lookup.
+        with self._cursor() as cur:
+
+            def lookup(keys: list[str]) -> dict[str, str]:
+                names = {self._meta_key(k): k for k in keys}
+                cur.execute("SELECT key,value FROM meta WHERE key = ANY(%s)", (list(names),))
+                return {names[r["key"]]: r["value"] for r in cur.fetchall()}
+
+            cur.execute(
+                'SELECT id,host,"user",session_id,thread_id,timestamp,'
+                "CASE WHEN event_type='user_message' THEN left(content,513) ELSE '' END AS hint "
+                "FROM raw_events WHERE namespace = %s AND id = ANY(%s)",
+                (self._ns, list(event_ids)),
+            )
+            return origin_policy((OriginInput(**row) for row in cur.fetchall()), lookup)
+
     def embedding_store_id(self, proposed: str) -> str:
         key = self._meta_key("embedding.store_id")
         with self._cursor() as cur:
@@ -1765,36 +1819,43 @@ class PostgresMemoryBackend:
     ) -> list[AtomCard]:
         clauses = ["a.namespace = %s", "a.deprecated_at IS NULL"]
         args: list[object] = [self._ns]
-        order = "a.occurred_at DESC"
-        join = ""
-        if terms:
-            # Existing tsvectors keep continuous Han text in a single lexeme. Match
-            # CJK phrases as literal substrings, and Latin words via the native index.
-            han = [term for term in terms if re.search(r"[㐀-鿿]", term)]
-            latin = [term for term in terms if term not in han]
+        prepare = join = ""
+        match = ""
+        han = [term for term in terms if re.search(r"[㐀-鿿]", term)]
+        latin = [term for term in terms if term not in han]
+        scores: list[str] = []
+        prefix: list[object] = []
+        if latin:
+            # A prepared plan can otherwise rebuild each phrase for every
+            # candidate row. Keep the native GIN operator on the column.
             query = " || ".join("phraseto_tsquery('simple', %s)" for _ in latin)
-            joins = []
-            scores = []
-            prefix: list[object] = []
-            matches = []
-            if latin:
-                joins.append(f"CROSS JOIN (SELECT {query} AS q) lexical")
-                prefix.extend(latin)
-                matches.append("a.fts_tsv @@ lexical.q")
+            prepare = f"WITH lexical AS MATERIALIZED (SELECT {query} AS q) "
+            join = "CROSS JOIN lexical"
+            prefix.extend(latin)
+            if not han:
+                match = " AND a.fts_tsv @@ lexical.q"
                 scores.append("ts_rank(a.fts_tsv, lexical.q)")
-            if han:
-                joins.append("""CROSS JOIN LATERAL (
-                    SELECT coalesce(sum(length(t)),0) AS weight FROM unnest(%s::text[]) t
-                    WHERE strpos(a.assertion,t)>0 OR strpos(a.verbatim_quote,t)>0
-                       OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(a.search_terms) term WHERE strpos(term,t)>0)
-                ) cjk""")
-                prefix.append(han)
-                matches.append("cjk.weight > 0")
-                scores.append("cjk.weight")
-            join = " ".join(joins)
-            args = prefix + args
-            clauses.append("(" + " OR ".join(matches) + ")")
-            order = "(" + " + ".join(scores) + ") DESC"
+            else:
+                scores.append("CASE WHEN a.fts_tsv @@ lexical.q THEN ts_rank(a.fts_tsv, lexical.q) ELSE 0 END")
+        if han and not latin:
+            # A Han match needs multibyte text. ASCII-only rows can skip
+            # all literal comparisons, without excluding old or rare facts.
+            clauses.append("""(octet_length(a.assertion) <> length(a.assertion)
+                OR (a.verbatim_quote <> a.assertion AND octet_length(a.verbatim_quote) <> length(a.verbatim_quote))
+                OR a.search_terms <> '[]'::jsonb)""")
+        for term in han:
+            # PostgreSQL's simple tokenizer retains unsegmented Han runs.
+            # Alphanumeric phrases cannot cross JSON string delimiters or
+            # escapes. Only complex literals require expanding the JSON array.
+            auxiliary = (
+                "strpos(a.search_terms::text,%s)>0"
+                if term.isalnum()
+                else "EXISTS (SELECT 1 FROM jsonb_array_elements_text(a.search_terms) item WHERE strpos(item,%s)>0)"
+            )
+            scores.append(f"""CASE WHEN strpos(a.assertion,%s)>0
+                OR (a.verbatim_quote<>a.assertion AND strpos(a.verbatim_quote,%s)>0)
+                OR (a.search_terms<>'[]'::jsonb AND {auxiliary}) THEN {len(term)} ELSE 0 END""")
+            prefix.extend((term, term, term))
         if entity_ids:
             clauses.append("a.entity_id = ANY(%s)")
             args.append(list(entity_ids))
@@ -1804,12 +1865,36 @@ class PostgresMemoryBackend:
         if end is not None:
             clauses.append("a.occurred_at < %s")
             args.append(end)
+        score = " + ".join(scores) if scores else "a.occurred_at"
+        select = (
+            f"SELECT a.*, {score} AS relevance FROM atoms a {join} WHERE {' AND '.join(clauses)}{match} "
+            "ORDER BY relevance DESC, a.id LIMIT %s"
+        )
+        if han:
+            # All matches score above zero. Filtering after Top K avoids
+            # evaluating every literal twice on the same row.
+            select = f"SELECT * FROM ({select}) ranked WHERE relevance>0 ORDER BY relevance DESC,id"
         with self._cursor() as cur:
-            cur.execute(
-                f"SELECT a.* FROM atoms a {join} WHERE {' AND '.join(clauses)} ORDER BY {order}, a.id LIMIT %s",
-                [*args, limit],
-            )
+            cur.execute(prepare + select, [*prefix, *args, limit])
             rows = cur.fetchall()
+            # simple can absorb surrounding Han or full-width punctuation
+            # into an identifier. Only retry a missed literal-only probe.
+            # Keep the indexed path for ordinary and successful lookups.
+            if (
+                not rows
+                and match
+                and len(latin) <= 16
+                and all(len(t) <= 96 and re.fullmatch(r"[a-zA-Z0-9_.+-]+", t) and re.search(r"\d", t) for t in latin)
+            ):
+                values = "|".join(re.escape(t) for t in latin)
+                pattern = rf"(?<![a-z0-9_-])(?:{values})(?![a-z0-9_-]|\.[0-9])"
+                cur.execute(
+                    f"SELECT a.* FROM atoms a WHERE {' AND '.join(clauses)} "
+                    "AND octet_length(a.assertion) <> length(a.assertion) "
+                    "AND a.assertion ~* %s ORDER BY a.occurred_at DESC, a.id LIMIT %s",
+                    [*args, pattern, limit],
+                )
+                rows = cur.fetchall()
         return [self._row_to_atom(row) for row in rows]
 
     def search_atoms_by_time_range(

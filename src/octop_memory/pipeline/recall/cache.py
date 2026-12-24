@@ -7,9 +7,9 @@ accident" and short enough that stale results don't poison the
 prompt after a new atom lands.
 
 This is a process-local in-memory cache (we don't persist it). The
-recall pipeline calls :meth:`RecallCache.get` before doing any
-backend work and :meth:`RecallCache.set` after a successful run.
-Cache misses are silent and free.
+recall pipeline resolves the current route before lookup and checks
+live Atom visibility, ownership and text on hits. Comparisons and
+vector queries bypass this cache.
 
 Cache invalidation is intentionally lazy:
 - TTL handles staleness for cold queries.

@@ -6,6 +6,20 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Combined search candidate (local, unreleased).** ⚠️ Recall/write path change.
+The project recall draft and the Atom ranking changes now share one route. A turn such as
+"What about the Silver deployment port?" must suppress every other project's port and clear
+the thread focus, including on explicit tool reads. Completed historical probes survive a
+timeout. A partial reply cannot seed the optional direct-call cache. Runtime tools always
+search again. Only the explicit evidence corpus selects speaker-filtered quotations.
+Check `tests/test_backend_parity.py` for both databases and the dedicated recall tests.
+For this combination the 242 focused parity and documentation checks passed before adding
+switch variants. The follow-up suite matched each of 46 expected sets, with and without
+optional vectors. In 24 fixed tool probes, the unknown switch now returns no matches,
+with the other 23 outputs unchanged. Other validation notes refer to the parent branches.
+
+**Earlier integration checks (before the combined candidate).**
+
 **Evaluation ownership.** [Evaluation PR #2](https://github.com/Bosheng0422/octop-memory-eval/pull/2)
 moves the reusable recall benchmarks, local trial, reader diagnostics, reporting and their tests
 to the evaluation checkout. The bilingual negative-case fixture and the dual-backend behavior
@@ -88,7 +102,7 @@ unverified totals, preferences and previous-turn contamination. Earlier syntheti
 replays still showed an old port copied from prior messages for an unknown project. An empty current
 snapshot cannot remove prior replies. Official grading, matched competitor runs and deployed use remain open.
 
-The current code baseline is **1.0.8**, as declared in `pyproject.toml`. The following work is merged and no longer
+The current code baseline is **1.0.9**, as declared in `pyproject.toml`. The following work is merged and no longer
 awaiting review or release. Inclusion in the baseline does not mean the current environment has revalidated
 PostgreSQL, real hosts, or release artifacts.
 
@@ -105,6 +119,27 @@ are part of the current implementation. See [PROJECT_MAP](PROJECT_MAP.md), ADR-0
 baselines for new work; consult their original PR/Git records.
 
 ## Continuing work
+
+### Adaptive extraction on output truncation
+
+Stage preferences and optional host overrides live in `ports/llm/reasoning.py`. A confirmed
+reasoning-only length stop terminates the built-in retry path and leaves pending candidates retryable.
+Test host routing separately when the host owns budget retries.
+
+⚠️ Recall/write path change. Local implementation on top of `c743974`, pending review.
+A reasoning-heavy route can exhaust a short fixed budget even after splitting to one event.
+`ports/llm/budget.py` selects per-route, stage and size budgets. Candidate and Episode share
+the recovery policy. Honor explicit ceilings. On an explicit length stop, allow one bounded
+increase before splitting only the affected batch. Keep candidate and cursor writes atomic.
+A host that opts in must plan on the actual route, preserve its timeout and charge the retry.
+See [PROJECT_MAP](PROJECT_MAP.md#extraction-and-durable-progress) and [TEST_MATRIX](TEST_MATRIX.md).
+
+With a dedicated PostgreSQL 16 test database and SQLite, `make all` reported 1,893 passes,
+19 skipped and two expected failures. The focused cursor suite passed all 12 cases. The local
+Harness contract tests used offline SDK responses. An isolated PersonaMem S08 replay using the
+nine original events and simulated length stops exercised growth, splitting and bounded failure.
+Offline PersonaMem S01 replay sent the HY4 disable flag and stopped after a single simulated
+reasoning-only length response. Real-provider completion rates, cost and latency remain unverified. No release or deployment to Octop.
 
 ### Antigravity installer and semantic readback
 
@@ -346,6 +381,18 @@ The library gate passed with the dedicated PG instance (1,646 passed, 12 skipped
 - **Validation:** New regressions failed before implementation (8 SQLite write failures and 10 tool/policy failures). Focused real-source Harness tests: 83 passed; dedicated SQLite/PostgreSQL `-k ManualMemoryKind`: 22 passed, no skips. `TEST_POSTGRES_DSN=<dedicated-test-db> make all RUN='.venv/bin/python -m'`: memory 1640 passed, 4 environment/optional cases skipped, strict mypy/ruff clean. Harness `make all RUN='.venv/bin/python -m'`: 1989 passed, 28 optional/environment skips, mypy/ruff clean. Both environments load changed memory source based on e43ca72 and changed Harness source based on 33b6d02, not an old installed library. No classification or PostgreSQL cases skip; actual conversation-model type-choice quality is not independently evaluated by these deterministic tests.
 - **Continuation:** Create linked English-title PRs into develop, synchronize bilingual GitHub Wiki development status and the workbench. Supporting dependency version is deferred until the library release exists; do not publish either package in this task.
 
+
+## Evidence ranking and replay clocks
+
+- **Task / status:** Validated locally, pending review. ⚠️ Recall/write path change affecting prompt Atom retrieval, optional semantic candidates, explicit dialogue verification, extraction inputs and source policy.
+- **Problem:** Time expressions in historical questions can anchor to the machine clock. Filler terms compete with subject words. Semantic-only items begin after the entire lexical pool, even when it is empty. Duplicate candidates can consume an entity's quota.
+- **Scope:** Improve the standalone library with and without a vector index. Preserve the active Atom boundary, the raw policy, typed names and tolerance of optional provider failure. Keep existing storage and host configuration compatible.
+- **Acceptance:** Check exact source coverage on paired frozen histories at the same K and budget, unrelated/ambiguous queries, timestamps, abstentions, latency and integration behavior. Keep retrieval metrics separate from generated answers. Run focused tests and the complete gate on isolated SQLite and PostgreSQL.
+- **Assumptions:** A supplied replay clock describes when the user asked. The caller supplies the history visible at that instant. Name similarity alone never establishes identity.
+- **Implementation:** See ADR-057 through ADR-060. `service.py` exposes optional clock, participant and owner-cap inputs. `pipeline/recall` scopes evidence before independent rank fusion, bounded reads and joint budget selection. Built-in SQL stores batch-check cited event policy and persist scoped exact-statement cutoffs with raw capture. No schema migration. `application/runtime`, extractor and episode paths filter control turns without losing durable progress. `storage/vector` adds explicit offline ONNX, and guards new and existing projections. Active automatic recall still excludes page, raw and episode layers. Standard tool search remains multi-source. A deliberate `corpus="evidence"` request checks storage and raw policy and retrieves source quotations with speaker roles. Pass current thread and session IDs to exclude them. Scope and field checks apply to automatic prompt evidence. Both backends bound repeated lexical work without rebuilding the index.
+- **Follow-ups and owner migration:** Project switches and multi-owner labels build on work from the recall UX branch. Raw evidence paths now round-trip external transcript keys. A repeated question after a merge previously kept the old owner in both SQLite and PostgreSQL. The recall cache now rechecks ownership and bypasses comparisons. Merge rollback covers the journal and counters. After commit, repair Chroma owners and remove duplicates. Local providers share an immutable CPU graph. A delayed assistant reply now rechecks withdrawals on previously processed parent turns before incremental extraction.
+- **Validation:** With a dedicated local PostgreSQL DSN, `make all` passed (2,104 passed, 11 skipped). `pytest tests/test_backend_parity.py::TestHarnessManualReview -q -rs` passed all eight optional cases with the host dependencies available separately. Live Hermes sources and Linux file-descriptor checks were unavailable. `pytest tests/test_agent_docs.py tests/test_architecture_boundaries.py -q` passed. In the OpenClaw plugin, `npm test` (69), `npm run typecheck` and `npm run build` passed. With a local package override, Harness memory tests (262), Octop memory units (132), integration tests (29) and PostgreSQL host tests (6) passed. The companion Harness tool change is separate. No consumer version pin changed.
+- **Continuation:** Keep testing unseen projects, omitted scopes and wrong-property matches. A related snippet is not proof of answerability. Inspect large namespaces for query timeouts. `python -m evals.recall.run` labels “last week” as a rolling seven days. This conflicts with the previous Monday–Sunday interpretation and costs one of 13 questions in a Thursday run. Check both windows independently. Keep the original score visible. No historical speaker rewrite, hosted model rollout, remote answer-quality check, package release or deployment.
 
 ## Task template
 

@@ -109,6 +109,23 @@ class TestRoundtrip:
         ref = parse_path(path)
         assert ref.id == "ent_abc"
 
+    @pytest.mark.parametrize("event_id", ["D1:3", "client/对话 42", "../tmp/inbox", r"src\42", "a.b", "~c3a9"])
+    def test_external_turn_ids_stay_on_one_virtual_path_segment(self, event_id: str) -> None:
+        path = raw_to_path(_make_event(event_id=event_id))
+        assert len(path.split("/")) == 3
+        assert "\\" not in path and ".." not in path
+        ref = parse_path(path)
+        assert ref.kind == "raw" and ref.id == event_id
+
+    @pytest.mark.parametrize("segment", ["~a", "~ff"])
+    def test_invalid_opaque_ids_are_not_host_files(self, segment: str) -> None:
+        with pytest.raises(PathError, match="encoded raw"):
+            parse_path(f"raw/2026-06-04/{segment}.md")
+
+    def test_previously_emitted_colon_id_resolves_to_raw(self) -> None:
+        ref = parse_path("raw/2026-06-04/D1:3.md")
+        assert ref.kind == "raw" and ref.id == "D1:3"
+
     def test_raw_path_includes_event_date(self) -> None:
         event = _make_event(event_id="evt_1", ts=datetime(2026, 6, 4, 10, 30, tzinfo=UTC))
         path = raw_to_path(event)

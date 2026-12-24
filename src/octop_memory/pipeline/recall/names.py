@@ -54,7 +54,11 @@ _PROJECT_CONTEXT = re.compile(
     re.I,
 )
 _PROJECT_HINT = re.compile(
-    r"^(?:切换?到|改问|换到|[Ss]witch to )\s*([A-Za-z][A-Za-z0-9_.-]+)(?=\s|的|[,，。？\uff01?!]|$)"
+    r"^(?:(?:请|现在|接下来|再|我们)?(?:切换?到|换到|改问|(?:改|换)(?:看|查|聊))|(?i:switch(?: back)? to ))"
+    r"\s*([A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9_]|[㐀-鿿]{2,8}?(?=的|\s*[,，]\s*(?:它|该项目|这个项目)))"
+    r"(?=\s|的|[,，。？\uff01?!.]|$)"
+    r"|^(?i:(?:how|what) about (?:the )?)([A-Z][A-Za-z0-9_-]+)"
+    r"(?=\s+(?i:deployment|project|port|repo|build|release|rollout)\b)"
     r"|^(?:项目|仓库|[Pp]roject |[Rr]epo )?([A-Za-z][A-Za-z0-9_.-]+?)\s*(?=的|项目|仓库)"
     r"|^([A-Z][a-zA-Z0-9_.-]+|[a-z]+[-_][a-z0-9_-]+)\s+(?=(?:[Pp][Rr]|[Ii]ssue)\s*#?\d|#\d)"
     r"|\b(?:for|of) (?P<suffix>[A-Z][A-Za-z0-9_-]+)\s*[?.!]*$"
@@ -89,17 +93,30 @@ def project_hint(query: str) -> str | None:
     return key
 
 
-def resolve_mentions(memory: Memory, query: str) -> tuple[dict[str, str], str, bool]:
+def resolve_mentions(
+    memory: Memory, query: str, *, context_entity_ids: tuple[str, ...] = ()
+) -> tuple[dict[str, str], str, bool, bool]:
+    """Resolve names, reporting unresolved ambiguity and any use of trusted context.
+
+    A host may identify participants by stored ID. Only an exact, unique
+    intersection with an ambiguous name can disambiguate it. A recent
+    mention, one much larger profile, or a string in a message cannot.
+    """
     text = normalize_alias(query)
     owners = mention_owners(memory, [text])
     labels: dict[str, str] = {}
     residual = list(text)
     ambiguous = False
+    contextual = False
+    context = set(context_entity_ids)
     for start, end, name in mentions(text, owners):
         matches = owners[name]
+        if len(matches) > 1 and context:
+            matches = [e for e in matches if e.id in context]
+            contextual = True
         if len(matches) == 1:
             labels[matches[0].id] = name
         else:
             ambiguous = True
         residual[start:end] = " " * (end - start)
-    return labels, "".join(residual), ambiguous
+    return labels, "".join(residual), ambiguous, contextual

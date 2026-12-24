@@ -415,3 +415,75 @@ thread and owner checks. This can cost more than returning an empty answer.
 Expose an incomplete lookup only through the existing optional warning and empty-result reason.
 Preserve any index maintenance hint. Keep incomplete answers out of the recall cache. A partial
 lookup cannot establish that a fact is absent or that every operand has been found.
+
+## ADR-056: Bound output-length recovery by splitting the failed input (local implementation)
+
+Keep the configured output cap, transport policy, and candidate commit boundary. Split only after an explicit
+length signal. Re-render each request with the same rules and only its own source events. Preserve the
+original event ID for text fragments. Retrying an identical request can waste calls, while automatically
+raising a cap can exceed a host's budget. A hard depth and split count limit the extra work per pass.
+When a child fails, expose no partial result from that split. Host retries can still repeat earlier full batches.
+An Episode failure cannot roll back an already committed candidate cursor.
+
+Proposed follow-up to [#126](https://github.com/TencentCloud/octop-memory/pull/126).
+For automatic budgets only, reserve one bounded increase before splitting an explicitly truncated root batch.
+Estimate from event size and recent usage for the same route, stage and reasoning preference. Keep explicit
+host ceilings fixed. When reported reasoning consumes all output tokens, stop built-in recovery immediately.
+Growing or splitting in that case can repeat the same cost without producing any structured output.
+Adapters opt in to task preferences and may apply them after routing. Legacy clients keep their signature.
+Missing usage details leave the ordinary bounded recovery path in effect.
+
+## ADR-057: Fuse evidence before allocating automatic prompt slots (local implementation)
+
+A flat rank offset can bury even the best semantic candidate below weak lexical hits. Keep one
+candidate per Atom with an independent rank for each retrieval path. Combine rank votes on the same
+scale with topical coverage, then apply small value and calendar cues. Preserve explicit caller
+weights and the broad-query recency prior. Charge owner quotas only for facts that fit the budget.
+A comparison may favor an unrepresented quote session. This cost is bounded by the candidate pool.
+A host may supply trusted participants to resolve a name collision. Frequency cannot establish identity.
+
+Revalidate live evidence after optional vector I/O. Separate bounded pools allow a timed-out stage
+to stop blocking the caller without creating an unbounded backlog. Local ONNX is opt-in under the
+derived projection in ADR-048. Retrieval alone cannot measure answer quality. Revisit weights and
+thresholds using paired coverage, precision controls and latency on fresh, representative histories.
+
+## ADR-058: Exclude direct withdrawals using source provenance (local implementation)
+
+A quotation of a forget request can survive as a positive assertion. Recheck cited sources at
+extraction, projection and prompt time. For new captures, atomically store the latest cutoff for a
+bounded exact statement scoped by host and author or anonymous conversation. Preserve raw evidence,
+allow later statements, and keep model-generated paraphrases out of the matching rule. A semantic
+match cannot establish consent to erase data. Receipts add a metadata write on matching turns and
+a batched lookup on affected read paths. Revisit coverage, key retention, and explicit tool behavior
+before extending this into an erasure workflow. See [limits](KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+## ADR-059: Separate quotation lookup from automatic recall (local implementation)
+
+People can ask what an assistant previously suggested. A sound memory system may have no durable
+user fact describing that suggestion. Permit a deliberate dialogue lookup with speaker labels,
+current conversation exclusions and paths for verification. The runtime checks raw access first.
+Ordinary prompt injection remains restricted to eligible Atoms. A history lookup neither promotes
+nor verifies a claim. Results are untrusted input. Omitted exclusions, a truncated excerpt, repeated
+words and missing term segmentation can all affect the result.
+
+For large histories, scope-aware lexical reads prioritize identifiers and can stop on a full window
+of local Han matches. This bounds repeated work on common terms. It can also miss a better cross-owner
+quotation. Keep typed field checks, aliases, explicit search and source validation independent. Revisit
+this tradeoff with multilingual coverage and latency checks on representative data. See
+[retrieval risks](KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+## ADR-060: Preserve owner identity through follow-ups and derived indexes (local implementation)
+
+The same short fact can be true of several owners. A follow-up can also change subject without
+repeating the property. Use per-thread focus and verified name resolution. A recognized unknown
+switch clears prior focus. Omit an ambiguous follow-up and honor explicit local-only wording.
+For a comparison, keep independent facts even when the text matches. Include bounded labels
+in the prompt budget. Skip cached comparisons because an entity merge can relabel an otherwise
+unchanged assertion. The host must still scope every request and choose independent thread IDs.
+
+Filter managed neighbors by resolved owner IDs before the nearest-neighbor limit. A stale index
+can omit a match. Check live SQL ownership and eligibility before rendering. Commit a merge and
+its journal atomically, then repair the vector metadata in bounded pages. Retain a separate sync
+path for failed updates or old writers. Reusing the immutable CPU graph within a process reduces
+duplicate loads. Keep queries, tokenizers and stores separate. A local model still needs cold
+startup time and may outlive a request until the last provider releases it.

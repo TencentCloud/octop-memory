@@ -3592,3 +3592,758 @@ class TestIncompleteSearch:
         result = service.search("unrecorded")
         assert "timed out" in result["warning"]
         assert "db upgrade-index" in result["warning"] == result["empty_reason"]
+
+
+class TestRecallQuality:
+    """Quality checks across actual SQL FTS, routing, provenance and lifecycle."""
+
+    @pytest.mark.parametrize(
+        "query,correct,conflict",
+        [
+            (
+                "Who owns ticket NET-754?",
+                "The owner of ticket NET-754 is Casey.",
+                "The owner of ticket NET-7540 is Terry.",
+            ),
+            ("level-73", "演示机器名是 level-73。", "演示机器名是 level-730。"),
+            ("EDGE-116", "工单EDGE-116先发布", "工单EDGE-1163先发布"),
+            ("v3.7.8-rc.2", "版本v3.7.8-rc.2已经验证。", "版本v3.7.8-rc.20没有验证。"),
+            ("Who owns PR #884?", "PR #884 was assigned to Toni.", "PR #8849 was assigned to Jo."),
+            ("Is v8.2.1 deployed?", "We deployed 8.2.1.", "We deployed v8.2.11."),
+            ("Is 8.2.1 deployed?", "We deployed v8.2.1.", "We deployed v8.2.11."),
+            ("Deploy v8.2.1-rc.2?", "Deploy 8.2.1-rc.2.", "Deploy v8.2.1-rc.20."),
+            ("Deploy 8.2.1-rc1?", "Deploy v8.2.1-rc1.", "Deploy v8.2.1."),
+            ("Deploy v8.2.1?", "Deploy 8.2.1.", "Deploy 8.2.1-preview.3."),
+            ("版本8.2.1-rc1部署了么", "版本8.2.1-rc1尚未部署", "版本8.2.1已部署"),
+            ("端口4001归谁管理？", "端口4001由周工管理", "端口40010由朱工管理"),
+            ("工单号为872归谁？", "工单号为872由周工管理", "工单号为8720由朱工管理"),
+        ],
+    )
+    def test_exact_identifier_precedes_broad_keywords(
+        self, backend: Any, query: str, correct: str, conflict: str
+    ) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        backend.save_entity(_make_entity())
+        for key, text in [("other", conflict), ("right", correct)]:
+            backend.save_atom(_make_atom(id=key, assertion=text, verbatim_quote=text, search_terms=[]))
+        assert [s.source_id for s in MemoryService(memory).recall(query).snippets] == ["right"]
+
+    def test_merge_rollback_keeps_owner_and_counts_consistent(
+        self, backend: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        memory = Memory(namespace=backend._ns, backend=backend)
+        fact, source, _ = memory.create_atom("One.", entity_name="Blue")
+        _, target, _ = memory.create_atom("Two.", entity_name="Purple")
+
+        def fail(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("forced journal failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "append_journal", fail)
+            with pytest.raises(RuntimeError, match="forced journal failure"):
+                memory.merge_entity(source.id, target.id)
+        assert backend.get_atom(fact.id).entity_id == source.id
+        assert backend.get_entity(source.id).atom_count == 1
+        assert backend.get_entity(target.id).atom_count == 1
+        assert memory.merge_entity(source.id, source.id) == 0
+        assert backend.get_atom(fact.id).deprecated_at is None
+        with pytest.raises(ValueError, match="target"):
+            memory.merge_entity(source.id, "unknown")
+        assert backend.get_atom(fact.id).entity_id == source.id
+
+    def test_warm_cache_cannot_return_a_moved_fact_under_the_previous_owner(self, backend: Any) -> None:
+        from octop_memory.pipeline.recall import recall_for_prompt
+        from octop_memory.pipeline.recall.cache import RecallCache
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        fact, source, _ = memory.create_atom("Service port is 8150.", entity_name="Fog")
+        _, target, _ = memory.create_atom("Release is ready.", entity_name="Dock")
+        cache = RecallCache()
+
+        def ids(query: str) -> list[str]:
+            return [s.source_id for s in recall_for_prompt(memory, query, thread_id="t", cache=cache).snippets]
+
+        assert ids("What is the port for Fog?") == [fact.id]
+        assert cache.stats()["size"] == 1
+
+        def compare() -> str:
+            return recall_for_prompt(memory, "Compare Fog and Dock ports", thread_id="t", cache=cache).rendered
+
+        assert '[topic="fog"] Service port is 8150.' in compare()
+        assert memory.merge_entity(source.id, target.id) == 1
+        assert '[topic="dock"] Service port is 8150.' in compare()
+        assert '[topic="fog"] Service port is 8150.' not in compare()
+        assert not ids("What is the port for Fog?")
+        assert ids("What is the port for Dock?") == [fact.id]
+
+    def test_merge_only_duplicates_clears_source_count(self, backend: Any) -> None:
+        memory = Memory(namespace=backend._ns, backend=backend)
+        duplicate, source, _ = memory.create_atom("Identical.", entity_name="Green")
+        original, target, _ = memory.create_atom("Identical.", entity_name="Yellow")
+        assert memory.merge_entity(source.id, target.id) == 0
+        assert backend.get_atom(duplicate.id).superseded_by == original.id
+        assert backend.get_entity(source.id).atom_count == 0
+        assert backend.get_entity(target.id).atom_count == 1
+
+    def test_project_turns_use_current_focus_and_reset_unknown_switches(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        service.save("服务端口为 6201。", topic="Hawk")
+        service.save("服务端口为 6202。", topic="Dove")
+        service.save("发布负责人是张伟。", topic="Hawk")
+        service.save("发布策略使用滚动更新。", topic="Dove")
+
+        def query(text: str, thread: str = "a") -> list[str]:
+            return [s.text for s in service.recall(text, thread_id=thread).snippets]
+
+        query("Hawk", "b")
+        query("Dove")
+        assert query("它的端口呢？") == ["服务端口为 6202。"]
+        assert not query("那发布负责人呢？")
+        assert not query("切换到 Crow，它的端口呢？")
+        assert not query("它的端口呢？")
+        assert query("What is its port?", "b") == ["服务端口为 6201。"]
+        assert not query("Use only this message. Hawk port?", "b")
+        assert not query("仅根据当前消息回答，Hawk 的负责人是谁？", "b")
+        assert not query("本轮服务端口为 8080。服务端口是多少？", "b")
+        assert len(query("Compare Hawk and Dove ports", "b")) == 2
+        assert not query("它的端口呢？", "b")
+
+    @pytest.mark.parametrize(
+        "switch",
+        ["改看 Silver，它的部署端口是多少？", "现在换查 海星，它的端口呢？", "What about the Pioneer deployment port?"],
+    )
+    @pytest.mark.parametrize("tool", [False, True])
+    def test_unknown_switch_clears_subject_and_hides_unrelated_values(
+        self, backend: Any, switch: str, tool: bool
+    ) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        service.save("部署端口是 443。The port is 443.", topic="Quartz")
+        service.memory.add_raw("Quartz 的部署端口是 443。", event_type="user_message")
+        assert service.recall("Quartz", thread_id="active").snippets
+        if tool:
+            assert not service.search(switch, thread_id="active")["hits"]
+        else:
+            assert not service.recall(switch, thread_id="active").snippets
+        assert not service.recall("它的端口呢？", thread_id="active").snippets
+
+    def test_prompt_preserves_equal_values_for_both_requested_entities(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        for name in ("Blue", "Gold"):
+            service.save("镜像标签为 app-7。", topic=name)
+        hits = service.recall("Which image tags are used by Blue and Gold?")
+        assert [s.text for s in hits.snippets] == ["镜像标签为 app-7。"] * 2
+        for name in ("blue", "gold"):
+            assert f'[topic="{name}"] 镜像标签为 app-7。' in hits.rendered
+
+    def test_owner_verb_and_review_language_preserve_the_requested_property(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        service.save("生产环境由刘可负责。", topic="Mango")
+        service.save("测试环境由肖明负责。", topic="Mango")
+        service.save("合并请求标题要用英文。", topic="Mango")
+        service.save("评审说明用中文。", topic="Mango")
+        assert [s.text for s in service.recall("Mango 生产环境负责人？").snippets] == ["生产环境由刘可负责。"]
+        assert [s.text for s in service.recall("Mango 评审说明语言是什么？").snippets] == ["评审说明用中文。"]
+
+    def test_release_identifiers_are_project_scoped(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        rc, project, _ = memory.create_atom("版本 3.9.8-rc1 正在灰度。", entity_name="Raven", entity_type="Project")
+        stable = memory.create_atom("版本 3.9.8 已归档。", entity_id=project.id)[0]
+        memory.create_atom("版本 3.9.8-rc1 已回滚。", entity_name="Brook", entity_type="Project")
+        assert [s.source_id for s in service.recall("Raven v3.9.8-rc1").snippets] == [rc.id]
+        assert [s.source_id for s in service.recall("Raven 3.9.8").snippets] == [stable.id]
+        assert not service.recall("Raven v3.9.8-rc2").snippets
+
+    def test_saturated_owner_keeps_cross_references_with_complementary_terms(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        _, project, _ = memory.create_atom("每月汇报进度。", entity_name="碧海计划", entity_type="Project")
+        for i in range(28):
+            memory.create_atom(f"交接清单 {i} 已完成。", entity_id=project.id)
+        fact, person, _ = memory.create_atom("碧海计划的交接材料由谢林归档。", entity_name="谢林", entity_type="Person")
+        other = memory.create_atom("白云计划的交接材料由谢林复核。", entity_id=person.id)[0]
+        hits = MemoryService(memory).recall("碧海计划的交接材料归谁")
+        assert hits.snippets[0].source_id == fact.id
+        assert all(s.source_id != other.id for s in hits.snippets)
+
+    def test_unresolved_project_stays_visible_among_common_terms(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        backend.save_entity(_make_entity())
+        good = "Project Gannet requires a second reviewer before a production release."
+        backend.save_atom(_make_atom(id="target", assertion=good, verbatim_quote=good, search_terms=[]))
+        for i in range(26):
+            common = f"Production release approval checklist for other service {i}."
+            backend.save_atom(_make_atom(id=f"other-{i}", assertion=common, verbatim_quote=common, search_terms=[]))
+        result = MemoryService(memory).recall("What is the production release approval checklist for Gannet?")
+        assert [s.source_id for s in result.snippets] == ["target"]
+
+    def test_wide_lexical_queries_keep_old_rare_matches_and_source_fields(self, backend: Any) -> None:
+        from datetime import timedelta
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        older = _now() - timedelta(days=500)
+        backend.save_entity(_make_entity())
+        backend.save_entity(_make_entity(id="other", canonical_name="Other Service", aliases=[]))
+        for name, content, quote, keywords in [
+            ("terms", "early record", "plain", ["雪花测试"]),
+            ("quote", "another record", "压测的环境", []),
+            ("body", "蓝色审核工作台", "unrelated", []),
+            ("latin", "old interface roundtable", "plain", []),
+            ("miss", "no overlapping words", "nothing today", ["灰色"]),
+        ]:
+            backend.save_atom(
+                _make_atom(id=name, occurred_at=older, assertion=content, verbatim_quote=quote, search_terms=keywords)
+            )
+        backend.save_atom(_make_atom(id="gone", assertion="审核", deprecated_at=_now()))
+        backend.save_atom(_make_atom(id="elsewhere", entity_id="other", assertion="审核"))
+        extras = tuple(f"nohit{i}" for i in range(16))
+
+        def found(*words: str) -> set[str]:
+            return {a.id for a in memory.search_atom_terms((*words, *extras), entity_ids=["ent-1"])}
+
+        assert found() == set()
+        assert found("雪花", "审核", "压测") == {"terms", "body", "quote"}
+        assert found("雪花", "审核", "压测", "interface roundtable") == {"terms", "body", "quote", "latin"}
+        assert found("interface roundtable") == {"latin"}
+        assert found('a "quoted" phrase') == set()
+        assert not memory.search_atom_terms(
+            ("雪花", "审核", "压测", *extras), entity_ids=["ent-1"], start=older + timedelta(days=1)
+        )
+
+    def test_ambiguous_owner_requires_one_matching_participant_even_with_warm_cache(self, backend: Any) -> None:
+        from octop_memory.pipeline.recall import recall_for_prompt
+        from octop_memory.pipeline.recall.cache import RecallCache
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        cache = RecallCache()
+
+        def hits(*ids: str) -> list[str]:
+            result = recall_for_prompt(
+                memory, "What instrument does Riley play?", thread_id="same", cache=cache, context_entity_ids=ids
+            )
+            return [s.source_id for s in result.snippets]
+
+        backend.save_entity(_make_entity(id="one", canonical_name="Riley", entity_type="Person", aliases=[]))
+        backend.save_atom(_make_atom(id="violin", entity_id="one", assertion="Riley plays an instrument, the violin."))
+        assert hits() == ["violin"]
+        backend.save_entity(_make_entity(id="two", canonical_name="Riley", entity_type="User", aliases=[]))
+        backend.save_atom(
+            _make_atom(id="piano", entity_id="two", assertion="Riley plays a different instrument, piano.")
+        )
+        assert hits() == []
+        assert hits("unknown") == []
+        assert hits("one", "two") == []
+        assert hits("one", "unrelated") == ["violin"]
+        assert hits("two") == ["piano"]
+        assert hits() == []
+        assert memory.deprecate_atom("piano")
+        assert hits("two") == []
+        assert hits("one") == ["violin"]
+
+    def test_two_named_people_allow_relationship_evidence_without_unrelated_biographies(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        for entity_id, name in (("r", "Riley"), ("d", "Dana")):
+            backend.save_entity(_make_entity(id=entity_id, canonical_name=name, entity_type="Person", aliases=[]))
+        for key, owner, text in [
+            ("relationship", "r", "Dana introduced Riley to chess at the library."),
+            ("hobby", "r", "Riley loves swimming."),
+            ("work", "d", "Dana works at a bank."),
+        ]:
+            backend.save_atom(_make_atom(id=key, entity_id=owner, assertion=text, verbatim_quote=text))
+        assert [s.source_id for s in service.recall("Where did Riley meet Dana?").snippets] == ["relationship"]
+
+    def test_optional_per_entity_limit_is_independent_of_total(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        for idx in range(6):
+            text = f"Travel budget for trip {idx} was {100 + idx} dollars."
+            backend.save_atom(_make_atom(id=str(idx), assertion=text, verbatim_quote=text))
+        query = "How much did I budget for travel?"
+        assert len(service.recall(query, limit=5).snippets) == 3
+        assert len(service.recall(query, limit=5, per_entity_cap=5).snippets) == 5
+        assert len(service.recall(query, limit=4, per_entity_cap=5).snippets) == 4
+
+    def test_timezone_and_query_clock_participate_in_cache(self, backend: Any) -> None:
+        from datetime import timezone
+
+        from octop_memory import MemoryService
+        from octop_memory.pipeline.recall import recall_for_prompt
+        from octop_memory.pipeline.recall.cache import RecallCache
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        cache = RecallCache()
+        start = datetime(2025, 2, 8, 16, tzinfo=UTC)
+        now = start + timedelta(hours=25)
+        local = now.astimezone(timezone(timedelta(hours=8)))
+        # At the same instant "yesterday" covers Feb 9 locally, Feb 8 in UTC.
+        for key, offset in [("west", -1), ("boundary", 0), ("east", 23), ("outside", 24)]:
+            backend.save_atom(
+                _make_atom(
+                    id=key,
+                    occurred_at=(start + timedelta(hours=offset)).astimezone(timezone(timedelta(hours=8))),
+                    assertion=f"Workshop meeting {key} code {offset + 8}",
+                )
+            )
+        for when, expected in [
+            (local, {"boundary", "east"}),
+            (now, {"west", "boundary"}),
+            (local, {"boundary", "east"}),
+        ]:
+            result = recall_for_prompt(memory, "yesterday's workshop", thread_id="same", cache=cache, now=when)
+            assert {s.source_id for s in result.snippets} == expected
+            service = MemoryService(memory)
+            assert {s.source_id for s in service.recall("yesterday's workshop", now=when).snippets} == expected
+        assert cache.stats()["size"] == 2
+
+    def test_exact_handles_and_values_are_preserved(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        for key, text in [
+            ("one", "Ticket OPS-431 must use port 8088 and version v1.7.19"),
+            ("two", "Ticket OPS-4310 must use port 18088 and version v1.7.190"),
+        ]:
+            backend.save_atom(_make_atom(id=key, assertion=text, verbatim_quote=text))
+        for query in ["Which ticket is OPS-431?", "Who uses port 8088?", "Which ticket uses version v1.7.19?"]:
+            assert [s.source_id for s in service.recall(query).snippets] == ["one"]
+        assert service.recall("Who uses port 808?").snippets == []
+        assert service.recall("Ticket OPS-439 status?").snippets == []
+
+    def test_mixed_withdrawals_cannot_return_as_a_fact(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        backend.save_raw(_make_raw(id="w", content="Please forget that I have a second passport."))
+        backend.save_raw(_make_raw(id="ok", content="My passport appointment is Wednesday."))
+        backend.save_raw(
+            _make_raw(id="other", content="Please forget my passport number.", event_type="assistant_message")
+        )
+        backend.save_atom(
+            _make_atom(
+                id="mixed", assertion="The user has another passport.", quote_event_id="ok", raw_event_ids=["ok", "w"]
+            )
+        )
+        backend.save_atom(
+            _make_atom(id="direct", assertion="User owns a passport.", quote_event_id="w", raw_event_ids=["ok"])
+        )
+        backend.save_atom(
+            _make_atom(
+                id="valid",
+                assertion="Passport appointment on Wednesday.",
+                quote_event_id="ok",
+                raw_event_ids=["other", "ok"],
+            )
+        )
+        policy = backend.recall_origins(["w", "ok", "other", "missing"])
+        assert set(policy) == {"w", "ok", "other"}
+        assert policy["w"].withdrawn and not policy["other"].withdrawn
+        assert policy["ok"].session_id == "sess-1"
+        service = MemoryService(memory)
+        assert [s.source_id for s in service.recall("passport").snippets] == ["valid"]
+        assert not service.recall("Please forget my passport.").snippets
+        assert set(backend.live_atoms_by_id(["mixed", "valid", "valid", "not-found"])) == {"valid", "mixed"}
+        assert service.search("passport")["hits"]
+        assert memory.get_raw("w") is not None
+
+    def test_control_and_late_ack_are_not_extracted_or_retried(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        class NoModel:
+            def call_llm(self, *args: Any, **kwargs: Any) -> str:
+                pytest.fail("An isolated control or acknowledgement must never be sent to a model")
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, llm=NoModel())
+        service.capture_turn(user="Please forget my old apartment address.", session_id="here", thread_id="t")
+        for pending in (1, 0):
+            result = service.extract("here", regen_pages=False)
+            assert result["llm_calls"] == 0
+            assert result["events_extracted"] == pending
+        service.capture_turn(assistant="I will no longer remember your old address.", session_id="here", thread_id="t")
+        result = service.extract("here", regen_pages=False)
+        assert result["llm_calls"] == 0 and result["events_extracted"] == 1
+        assert service.extract("here", regen_pages=False)["events_extracted"] == 0
+        assert len(memory.list_raw(session_id="here")) == 2
+        assert memory.list_candidates() == []
+        assert memory.list_atoms() == []
+
+    def test_incremental_reply_to_a_previously_processed_withdrawn_turn(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        calls: list[str] = []
+
+        class Recorder:
+            def call_llm(self, *args: Any, **kwargs: Any) -> str:
+                calls.append(str((args, kwargs)))
+                return '{"candidates": [], "episodes": []}'
+
+        start = _now()
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, llm=Recorder())
+        backend.save_raw(_make_raw(id="old", content="My gate code is 9123.", timestamp=start))
+        assert service.extract("sess-1", regen_pages=False)["events_extracted"] == 1
+        assert calls
+        calls.clear()
+        backend.save_raw_batch(
+            [
+                _make_raw(
+                    id="other-session",
+                    content="Please forget that my gate code is 9123.",
+                    timestamp=start + timedelta(seconds=1),
+                    session_id="s-2",
+                    thread_id="t-2",
+                ),
+                _make_raw(
+                    id="late-ack",
+                    content="Okay, your gate code is 9123.",
+                    timestamp=start + timedelta(seconds=2),
+                    event_type="assistant_message",
+                    payload={"role": "assistant"},
+                ),
+            ]
+        )
+        assert service.extract("sess-1", regen_pages=False)["events_extracted"] == 1
+        assert not calls
+        assert service.extract("sess-1", regen_pages=False)["events_extracted"] == 0
+        backend.save_raw(
+            _make_raw(id="fresh", content="My next meeting is at noon.", timestamp=start + timedelta(seconds=3))
+        )
+        assert service.extract("sess-1", regen_pages=False)["events_extracted"] == 1
+        assert calls and all("9123" not in text for text in calls)
+
+    def test_delayed_extraction_observes_later_control_in_another_session(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        class NoModel:
+            def call_llm(self, *args: Any, **kwargs: Any) -> str:
+                pytest.fail("Withdrawn evidence reached extraction")
+
+        start = _now()
+        backend.save_raw_batch(
+            [
+                _make_raw(id="early", content="My old address is 42 Example Road.", timestamp=start),
+                _make_raw(
+                    id="ack",
+                    content="Noted that address.",
+                    timestamp=start + timedelta(seconds=1),
+                    event_type="assistant_message",
+                    payload={"role": "assistant"},
+                ),
+                _make_raw(
+                    id="later",
+                    session_id="other",
+                    thread_id="new",
+                    content="Please forget that my old address is 42 Example Road.",
+                    timestamp=start + timedelta(seconds=2),
+                ),
+            ]
+        )
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, llm=NoModel())
+        for count in (2, 0):
+            result = service.extract("sess-1", regen_pages=False)
+            assert result["llm_calls"] == 0 and result["events_extracted"] == count
+        assert not memory.list_candidates()
+        assert not memory.list_atoms()
+
+    def test_chronology_of_retraction_and_new_consent(self, backend: Any) -> None:
+        from octop_memory.domain.retention import extraction_evidence
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        start = _now()
+        for i, (user, text, kind) in enumerate(
+            [
+                ("alice", "My home city is Paris.", "user_message"),
+                ("alice", "I have noted Paris.", "assistant_message"),
+                ("bob", "My home city is Paris.", "user_message"),
+                ("alice", "Please forget that my home city is Paris.", "user_message"),
+                ("alice", "I will clear that city.", "assistant_message"),
+                ("alice", "My home city is Paris.", "user_message"),
+                ("alice", "I have noted your new instruction.", "assistant_message"),
+            ]
+        ):
+            backend.save_raw(
+                _make_raw(id=str(i), user=user, content=text, event_type=kind, timestamp=start + timedelta(seconds=i))
+            )
+        events = memory.list_raw()
+        assert [e.id for e in extraction_evidence(events)] == ["6", "5", "2"]
+        assert [e.id for e in extraction_evidence(events[::-1])] == ["2", "5", "6"]
+
+    def test_exact_withdrawal_is_scoped_transactional_and_expires_on_restatement(self, backend: Any) -> None:
+        from octop_memory.pipeline.recall import recall_for_prompt
+        from octop_memory.pipeline.recall.cache import RecallCache
+
+        start = _now()
+        memory = Memory(namespace=backend._ns, backend=backend)
+        cache = RecallCache()
+        original = _make_raw(content="My bicycle is crimson.", timestamp=start)
+        backend.save_raw(original)
+        backend.save_atom(_make_atom(assertion="The rider has a crimson bicycle."))
+        retract = _make_raw(
+            id="r",
+            session_id="other-session",
+            thread_id="other",
+            content="Please forget that my bicycle is crimson.",
+            timestamp=start + timedelta(seconds=3),
+        )
+
+        def hits() -> list[str]:
+            return [s.source_id for s in recall_for_prompt(memory, "crimson", thread_id="t", cache=cache).snippets]
+
+        assert hits() == ["atom-1"]
+        with pytest.raises(RuntimeError, match="rollback"), backend.transaction():
+            backend.save_raw(retract)
+            assert backend.recall_origins([original.id])[original.id].withdrawn
+            raise RuntimeError("rollback")
+        assert hits() == ["atom-1"]
+        backend.save_raw_batch([retract])
+        assert hits() == []
+        assert memory.get_atom("atom-1").deprecated_at is None
+        assert memory.get_raw(original.id).content == original.content
+        for key, extra in [
+            ("different-user", dict(user="bob")),
+            ("another-host", dict(host="other")),
+            ("later", dict(timestamp=start + timedelta(seconds=4))),
+            ("similar", dict(content="My bicycle is dark crimson.")),
+            ("explicit", dict(event_type="manual")),
+        ]:
+            from dataclasses import replace
+
+            backend.save_raw(replace(original, id=key, **extra))
+            assert not backend.recall_origins([key])[key].withdrawn
+        # A replayed older request must not replace a newer cutoff.
+        backend.save_raw(replace(retract, id="earlier", timestamp=start - timedelta(hours=1)))
+        assert backend.recall_origins([original.id])[original.id].withdrawn
+        backend.save_atom(
+            _make_atom(id="new", quote_event_id="later", raw_event_ids=["later"], assertion="My bicycle is crimson.")
+        )
+        assert hits() == ["new"]
+
+    def test_anonymous_withdrawals_cannot_cross_threads_or_sessions(self, backend: Any) -> None:
+        from dataclasses import replace
+
+        original = _make_raw(content="我现在住在江北。", user=None)
+        backend.save_raw_batch(
+            [original, replace(original, id="b", thread_id="other"), replace(original, id="c", session_id="elsewhere")]
+        )
+        backend.save_raw(
+            replace(
+                original, id="w", content="请忘记我现在住在江北。", timestamp=original.timestamp + timedelta(seconds=1)
+            )
+        )
+        policies = backend.recall_origins([original.id, "b", "c", "w"])
+        assert {k for k, p in policies.items() if p.withdrawn} == {original.id, "w"}
+
+
+class TestHistoryEvidence:
+    """Original dialogue is available only through an explicit tool invocation."""
+
+    def test_role_path_relevance_and_thread_scope(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        text = ("introduction " * 52) + "The cobalt migration plan used a graphite label."
+        backend.save_raw_batch(
+            [
+                _make_raw(id="weak", content="We discussed a migration.", session_id="old-1"),
+                _make_raw(
+                    id="best",
+                    event_type="assistant_message",
+                    payload={"role": "assistant"},
+                    content=text,
+                    session_id="old-2",
+                ),
+                _make_raw(id="current", content="cobalt migration", thread_id="new"),
+                _make_raw(id="session", content="cobalt migration", session_id="now"),
+            ]
+        )
+        query = "Can you remind me of the cobalt migration?"
+        assert not service.recall(query).snippets
+        hits = service.search(query, corpus="evidence", thread_id="new", session_id="now")["hits"]
+        assert [h["source_id"] for h in hits] == ["best", "weak"]
+        hit = hits[0]
+        assert hit["role_hint"] == "assistant" and hit["layer"] == "raw"
+        assert hit["path"].startswith("raw/") and hit["path"].endswith("/best.md")
+        assert "graphite" in hit["snippet"] and len(hit["snippet"]) <= 360
+        assert hit["snippet"] in service.get(hit["path"])["excerpt"]
+        assert service.search(query, corpus="evidence", thread_id="new", session_id="now", max_results=1)["hits"] == [
+            hit
+        ]
+        assert not memory.list_atoms()
+
+    def test_evidence_respects_storage_policy_and_exclusions(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.application.runtime import MemoryRuntime
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        backend.save_raw_batch(
+            [
+                _make_raw(id="valid", content="Azure is an old label."),
+                _make_raw(id="tool", content="Azure", event_type="tool_result"),
+                _make_raw(id="hidden", content="Azure", payload={"manual_document_evidence": True}),
+                _make_raw(
+                    id="error",
+                    content="Azure",
+                    event_type="assistant_message",
+                    payload={"role": "assistant", "octop_runtime_error": True},
+                ),
+            ]
+        )
+        service = MemoryService(memory)
+        assert [h["source_id"] for h in service.search("Azure", corpus="evidence")["hits"]] == ["valid"]
+        for config in [
+            {"recall": {"raw_policy": "never"}},
+            {"recall": {"host_files_policy": "only"}},
+            {"privacy": {"store_raw_content": False}},
+        ]:
+            blocked = MemoryService(memory, config=config).search("Azure", corpus="evidence")
+            assert not blocked["hits"] and blocked["empty_reason"] == "raw_disabled"
+        runtime = MemoryRuntime(memory)
+        assert not runtime.memory_search({"query": "Azure", "corpus": "evidence", "atomOnly": True})["hits"]
+        with pytest.raises(ValueError, match="unknown corpus"):
+            MemoryRuntime(memory, config={"recall": {"default_corpus": "evidence"}}).memory_search({"query": "Azure"})
+        strict = MemoryService(memory, config={"recall": {"min_token_coverage": 1}})
+        assert not strict.search("Azure chocolate", corpus="evidence")["hits"]
+
+    @pytest.mark.parametrize("key", ["D1:3", "source/多轮 7"])
+    def test_search_path_roundtrips_external_turn_ids(self, backend: Any, key: str) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        backend.save_raw(_make_raw(id=key, content="Cobalt launch is Friday."))
+        for corpus in ("evidence", "all"):
+            hit = service.search("Cobalt", corpus=corpus)["hits"][0]
+            assert hit["source_id"] == key
+            assert "Cobalt launch is Friday." in service.get(hit["path"])["excerpt"]
+
+    def test_withdrawal_and_exact_identifiers(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        start = _now()
+        backend.save_raw_batch(
+            [
+                _make_raw(id="old", content="The canary label was teal.", timestamp=start),
+                _make_raw(
+                    id="control",
+                    session_id="later",
+                    content="Forget that the canary label was teal.",
+                    timestamp=start + timedelta(seconds=1),
+                ),
+                _make_raw(id="ticket", content="Customer ticket INV-731 needs review."),
+            ]
+        )
+        assert not service.search("canary", corpus="evidence")["hits"]
+        assert not service.search("Forget about ticket INV-731", corpus="evidence")["hits"]
+        assert not service.search("What about ticket INV-73?", corpus="evidence")["hits"]
+        assert service.search("What about ticket INV-731?", corpus="evidence")["total"] == 1
+
+    def test_evidence_checks_replies_even_when_their_user_turn_did_not_match(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        when = _now()
+
+        def send(key: str, text: str, offset: int, *, reply: bool = False, thread: str = "main") -> None:
+            backend.save_raw(
+                _make_raw(
+                    id=key,
+                    timestamp=when + timedelta(seconds=offset),
+                    content=text,
+                    thread_id=thread,
+                    event_type="assistant_message" if reply else "user_message",
+                    payload={"role": "assistant" if reply else "user"},
+                )
+            )
+
+        send("original", "Our internal label is indigo.", 0)
+        send("mirror", "The private alias is ultraviolet.", 1, reply=True)
+        send("other", "Forget that our internal label is indigo.", 2, thread="other")
+        send("forget", "Forget the private alias.", 3)
+        send("parallel", "What is the new road name?", 4, thread="side")
+        send("ack", "I removed ultraviolet.", 5, reply=True)
+        send("road", "Ultraviolet Street", 6, thread="side", reply=True)
+        send("next", "Which color should we use for the design?", 7)
+        send("fresh", "An ultraviolet logo is fine.", 8, reply=True)
+        hits = service.search("ultraviolet", corpus="evidence")["hits"]
+        assert {h["source_id"] for h in hits} == {"road", "fresh"}
+        assert [h["source_id"] for h in service.search("alias logo", corpus="evidence")["hits"]] == ["fresh"]
+        assert service.memory.get_raw("ack") is not None
+
+    @pytest.mark.parametrize(
+        ("question", "expected"),
+        [
+            ("What did I choose for the Kestrel workshop?", "user"),
+            ("What did you recommend for my Kestrel workshop?", "assistant"),
+            ("我之前决定的 Kestrel workshop 方案是什么？", "user"),
+            ("你上次建议的 Kestrel workshop 方案是什么？", "assistant"),
+        ],
+    )
+    def test_the_requested_speakers_turn_comes_first(self, backend: Any, question: str, expected: str) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        start = _now()
+        backend.save_raw_batch(
+            [
+                _make_raw(id="user", content="Kestrel workshop was booked on Tuesday.", timestamp=start),
+                _make_raw(
+                    id="assistant",
+                    content="Kestrel workshop could move to Friday.",
+                    event_type="assistant_message",
+                    timestamp=start + timedelta(seconds=1),
+                ),
+            ]
+        )
+        hits = service.search(question, corpus="evidence")["hits"]
+        assert hits[0]["role_hint"] == expected
+        assert {h["source_id"] for h in hits} == {"user", "assistant"}
+        assert not service.recall(question).snippets
+
+    def test_comparison_can_promote_another_session(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        start = _now()
+        for i, session in enumerate(["first", "first", "last"]):
+            backend.save_raw(
+                _make_raw(
+                    id=f"source-{i}",
+                    session_id=session,
+                    content="Kestrel workshop moved to day " + str(i),
+                    timestamp=start + timedelta(days=i),
+                )
+            )
+        hits = service.search("Compare Kestrel workshop dates", corpus="evidence", max_results=2)["hits"]
+        assert len(hits) == 2 and "source-2" in {h["source_id"] for h in hits}
+
+    def test_chinese_turns_keep_their_original_role(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        backend.save_raw(_make_raw(id="meeting", content="昨天会议讨论了仓库搬迁和雨季运输的备用方案。"))
+        hits = service.search("仓库搬迁有什么备用方案？", corpus="evidence")["hits"]
+        assert [h["source_id"] for h in hits] == ["meeting"]
+        assert hits[0]["role_hint"] == "user"

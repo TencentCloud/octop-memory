@@ -31,6 +31,7 @@ import logging
 
 from octop_memory.ports.llm import LLMClient
 from octop_memory.ports.llm._protocol import LLMClientError
+from octop_memory.ports.llm.reasoning import stage_options
 
 _log = logging.getLogger(__name__)
 
@@ -220,6 +221,7 @@ class ModelEscalationHook:
                 prompt,
                 tier="light",
                 temperature=0.0,
+                **stage_options(self._llm, "promotion"),
                 response_format=response_format,  # type: ignore[arg-type]
             )
         except LLMClientError as e:

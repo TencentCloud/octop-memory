@@ -12,7 +12,13 @@ from octop_memory.pipeline.extractor import (
     CandidateExtractor,
     ExtractionResult,
 )
-from octop_memory.ports.llm import DEFAULT_EXTRACT_MAX_TOKENS, MockLLMClient, NoopLLMClient
+from octop_memory.ports.llm import (
+    DEFAULT_EXTRACT_MAX_TOKENS,
+    LLMClientError,
+    LLMOutputLimitError,
+    MockLLMClient,
+    NoopLLMClient,
+)
 from octop_memory.types import RawEvent
 
 # ---------------------------------------------------------------------------
@@ -460,3 +466,180 @@ class _PerBatchStub:
                 ]
             }
         )
+
+
+class TestLengthRecovery:
+    def test_nested_splits_validate_sources_and_keep_budget(self) -> None:
+        seen: list[list[str]] = []
+        events = [_make_event(f"raw-{i}", f"decision number {i}") for i in range(4)]
+
+        class Client:
+            def call_llm(self, prompt: str, **options: object) -> str:
+                assert options["max_tokens"] == 333
+                assert "retain team decisions" in prompt
+                batch, _ = json.JSONDecoder().raw_decode(
+                    prompt.rsplit("INPUT (raw events to extract from):", 1)[1].strip()
+                )
+                ids = [item["event_id"] for item in batch]
+                seen.append(ids)
+                if len(ids) > 1:
+                    raise LLMClientError("TokenHub completion reached the output token limit")
+                return _candidate_payload(quote_event_id=ids[0], source_refs=ids)
+
+        result = CandidateExtractor(llm=Client(), max_tokens=333, keep_rules="retain team decisions").extract(events)
+        assert result.failure_reason is None
+        assert result.llm_calls == len(seen) == 7
+        assert [c.quote_event_id for c in result.candidates] == [e.id for e in events]
+        assert sum("output length limit: split" in w for w in result.warnings) == 3
+
+    def test_splits_only_the_failed_batch_and_counts_parse_attempts(self) -> None:
+        responses = iter(['{"candidates":[]}', "bad JSON", None, '{"candidates":[]}', '{"candidates":[]}'])
+
+        class Client:
+            def call_llm(self, prompt: str, **options: object) -> str:
+                raw = next(responses)
+                if raw is None:
+                    raise LLMOutputLimitError("truncated")
+                return raw
+
+        result = CandidateExtractor(llm=Client(), max_events_per_batch=2).extract(
+            [_make_event(f"e{i}", "abc") for i in range(4)]
+        )
+        assert result.failure_reason is None
+        assert result.llm_calls == 5
+        assert any("parse failed" in w for w in result.warnings)
+
+    def test_single_event_split_is_lossless_and_preserves_original(self) -> None:
+        original = '城市 "上海"。第一段\\n' + "x" * 280 + "\n\n" + "🌊" * 320
+        event = _make_event("same-id", original)
+        seen: list[str] = []
+
+        class Client:
+            def call_llm(self, prompt: str, **options: object) -> str:
+                batch, _ = json.JSONDecoder().raw_decode(
+                    prompt.rsplit("INPUT (raw events to extract from):", 1)[1].strip()
+                )
+                assert len(batch) == 1 and batch[0]["event_id"] == event.id
+                seen.append(batch[0]["content"])
+                if len(seen) == 1:
+                    raise LLMOutputLimitError()
+                return '{"candidates":[]}'
+
+        result = CandidateExtractor(llm=Client(), max_tokens=2048).extract([event])
+        assert result.failure_reason is None and result.llm_calls == 3
+        assert event.content == seen[0] == seen[1] + seen[2] == original
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "HTTP 503",
+            "HTTP 503 finish_reason=length",
+            "HTTP 401 finish_reason=length",
+            "timeout",
+            "bad token",
+            "context_length_exceeded",
+        ],
+    )
+    def test_non_truncation_is_not_split(self, error: str) -> None:
+        class Client:
+            def call_llm(self, prompt: str, **options: object) -> str:
+                raise LLMClientError(error)
+
+        result = CandidateExtractor(llm=Client()).extract([_make_event("a", "a"), _make_event("b", "b")])
+        assert result.llm_calls == 1 and result.failure_reason
+
+    @pytest.mark.parametrize(("count", "retries", "calls"), [(1, 1, 2), (2, 0, 1), (64, 1, 6)])
+    def test_unrecoverable_is_bounded(self, count: int, retries: int, calls: int) -> None:
+        class Client:
+            def call_llm(self, prompt: str, **options: object) -> str:
+                raise LLMClientError("finish_reason=length")
+
+        result = CandidateExtractor(llm=Client(), max_retries=retries).extract(
+            [_make_event(f"e{i}", "hi") for i in range(count)]
+        )
+        assert result.llm_calls == calls
+        assert result.failure_reason and "finish_reason=length" in result.failure_reason
+        assert result.candidates == []
+
+    def test_split_budget_is_shared_by_all_initial_batches(self) -> None:
+        class Client:
+            def call_llm(self, prompt: str, **options: object) -> str:
+                if prompt.count('"event_id": "split-id-') > 1:
+                    raise LLMOutputLimitError()
+                return '{"candidates":[]}'
+
+        result = CandidateExtractor(llm=Client(), max_tokens=2048, max_events_per_batch=2).extract(
+            [_make_event(f"split-id-{i}", "hi") for i in range(40)]
+        )
+        assert result.failure_reason and result.llm_calls == 15 * 3 + 1
+
+
+def test_auto_grows_on_length_and_keeps_next_batch_warm() -> None:
+    budgets: list[object] = []
+
+    class Client:
+        def call_llm(self, prompt: str, **options: object) -> str:
+            budgets.append(options["max_tokens"])
+            if len(budgets) == 1:
+                raise LLMOutputLimitError()
+            return '{"candidates":[]}'
+
+    llm = Client()
+    first = CandidateExtractor(llm=llm, max_tokens="auto").extract([_make_event("e", "short")])
+    second = CandidateExtractor(llm=llm).extract([_make_event("e2", "short")])
+    assert budgets == [2048, 4096, 4096]
+    assert first.llm_calls == 2 and first.failure_reason is None
+    assert second.llm_calls == 1
+    assert any("budget 2048 -> 4096" in w for w in first.warnings)
+
+
+def test_budget_growth_shares_json_repair_allowance() -> None:
+    class Client:
+        calls = 0
+
+        def call_llm(self, prompt: str, **options: object) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                raise LLMOutputLimitError()
+            return "bad JSON"
+
+    result = CandidateExtractor(llm=Client(), max_retries=1).extract([_make_event("e", "short")])
+    assert result.llm_calls == 2 and "parse failed" in (result.failure_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("speaker", "expected"),
+    [
+        ({"name": "Riley", "entity_type": "Person"}, "Person"),
+        ({"name": "RILEY", "entity_type": "Person"}, "Person"),
+        ({"name": "Riley", "entity_type": "User"}, "User"),
+        ({"name": "Another", "entity_type": "Person"}, "User"),
+        ({"name": "Riley"}, "User"),
+        ("Riley", "User"),
+        (None, "User"),
+    ],
+)
+def test_named_transcript_speaker_keeps_person_type(speaker: object, expected: str) -> None:
+    event = _make_event("raw-1", "Riley: I am a bus driver.")
+    if speaker is not None:
+        event.payload["speaker"] = speaker
+    client = MockLLMClient(
+        default_response=_candidate_payload(
+            subject={"name": "Riley", "entity_type": "User"},
+            verbatim_quote="I am a bus driver.",
+            assertion="Riley is a bus driver.",
+        )
+    )
+    item = CandidateExtractor(llm=client).extract([event]).candidates[0]
+    assert item.subject_entity_type == expected
+    assert item.subject_name == "Riley" and item.target_entity_id is None
+
+
+def test_transcript_metadata_cannot_reassign_the_account_or_an_unverified_quote() -> None:
+    event = _make_event("raw-1", "Riley: I am a bus driver.")
+    for subject, quote in [("User", "I am a bus driver."), ("Riley", "I am a pilot.")]:
+        event.payload["speaker"] = {"name": subject, "entity_type": "Person"}
+        client = MockLLMClient(
+            default_response=_candidate_payload(subject={"name": subject, "entity_type": "User"}, verbatim_quote=quote)
+        )
+        assert CandidateExtractor(llm=client).extract([event]).candidates[0].subject_entity_type == "User"
