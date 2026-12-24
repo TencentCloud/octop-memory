@@ -434,6 +434,34 @@ def test_mcp_search_corpora_and_paginated_get(backend, control, tmp_path, reques
         assert page["content"] == page["excerpt"] == doc["content"].splitlines()[1]
         assert page == _mcp_call(client, reader, "memory_get", path=path, from_line=2, lines=1)
 
+        observation = "RootWebArea 'Installations | Haven'\n" + "[15] heading 'Menu'\n" * 50
+        observation += "[24] button 'Reassign seat'\n  [25] StaticText 'Seats left: 12'"
+        _mcp_call(client, writer, "memory_capture", source="test", content=observation, extract=False)
+        evidence = _mcp_call(
+            client,
+            reader,
+            "memory_search",
+            query='I am working with our Haven portal. What is next to "Reassign seat"?',
+            corpus="evidence",
+        )["hits"][0]
+        assert evidence["evidence_kind"] == "page_observation"
+        focused = _mcp_call(
+            client,
+            reader,
+            "memory_get",
+            path=evidence["path"],
+            from_line=evidence["from_line"],
+            lines=evidence["lines"],
+        )
+        assert "Seats left: 12" in focused["content"]
+        assert focused["total_lines"] > evidence["lines"]
+
+        _mcp_call(
+            client, writer, "memory_capture", source="test", content="Please forget that " + raw_text, extract=False
+        )
+        for name in ("raw", "all", "evidence"):
+            assert _mcp_call(client, reader, "memory_search", query="slate", corpus=name)["hits"] == []
+
 
 @pytest.mark.parametrize("alias", ["relative", "symlink", "hardlink"])
 def test_sqlite_conflict_compares_actual_file(control, tmp_path, monkeypatch, alias):

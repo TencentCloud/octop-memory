@@ -462,6 +462,13 @@ a recent tail of 128 records once. Only eligible dialogue is ranked. Excerpts ar
 with the source path, timestamp and speaker. The shared raw path projection accepts colon-separated
 transcript keys. Other opaque external keys use one tilde-prefixed UTF-8 hex segment for round-trip
 lookup by ID. These virtual paths never become host file reads. The tool performs no writes, model calls or prompt injection.
+For explicit app lookups, `pipeline/recall/observations.py` detects an app introduction,
+limits index probes to the first seven discriminating terms with at most 16 hits per term,
+and checks visible product and navigation cues. It ranks accessibility excerpts only if there are
+eligible `RootWebArea` observations. Historical speaker questions still use dialogue ranking.
+`evidence_kind="page_observation"` identifies this source. Optional 1-based `from_line` and
+`lines` apply to the rendered Markdown document. An image-free projection may lack an exact range.
+`server/mcp.py` also screens its literal raw hits with `eligible_history` before returning paths.
 See [ADR-059](DECISIONS.md#adr-059-separate-quotation-lookup-from-automatic-recall-local-implementation).
 
 `pipeline/lifecycle/dreaming.py` audits a cursor-bounded page of active atoms. The idle worker, background `review_new_memory`, and CLI `entity dream` reuse it. Journal entries under `entity_review` identify the source atom, quote, owner and suggested matches. Inspect them with `journal list --action entity_review`. Name-only evidence cannot change ownership. Candidate approval accepts an explicit entity ID for reviewed ambiguities.

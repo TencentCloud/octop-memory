@@ -306,6 +306,14 @@ The library gate passed with the dedicated PG instance (1,646 passed, 12 skipped
 - **Validation:** The new old-link assertions reproduced on both SQLite quote variants before the fix. With a dedicated PostgreSQL DSN, `pytest -q tests/test_backend_parity.py::TestHistoryEvidence tests/test_managed_embeddings.py tests/test_recall_quality.py tests/test_local_onnx.py tests/test_vector_chroma.py` passed 166 tests. The expanded workplace regression checks include project switches, unrelated sites and requests for missing fields. Documentation and architecture checks passed 65 tests. `make all` passed on SQLite and a dedicated local PostgreSQL database with 2,146 passes and 11 skips (8 optional Harness, 2 live Hermes, 1 Linux descriptor check), strict mypy on 143 files and 88% coverage. A Starlette warning remains.
 - **Continuation:** Review tool path compatibility. Recheck end-to-end timings and answer quality independently of source coverage. No deployment.
 
+### Explicit archive checks on long browser observations (local candidate)
+
+- **Problem:** A small control may appear deep in a long captured page. An unrelated site with similar navigation can displace it, while unrestricted reads can return an entire document.
+- **Scope and acceptance:** ⚠️ Recall/write path change. Only explicit lookup over existing eligible dialogue. Keep automatic Atom sources, capture and model calls unchanged. Check the site and active conversation, retrieve a verbatim passage when supported, and verify the returned Markdown range. Recheck literal MCP raw search against withdrawal policy. No browser actions or schema changes.
+- **Implementation:** See ADR-062, `pipeline/recall/observations.py`, `evidence.py`, `application/runtime.py`, `domain/raw_search.py` and `server/mcp.py`. The shared text projection skips line scanning only when no image marker is possible.
+- **Validation:** With the dedicated local PostgreSQL DSN, `pytest -q tests/test_backend_parity.py::TestHistoryEvidence tests/test_server.py::test_mcp_search_corpora_and_paginated_get tests/test_recall_quality.py tests/test_fts_cjk.py tests/test_recall_pipeline.py tests/test_agent_docs.py tests/test_architecture_boundaries.py` passed 229 checks. The printed range indexes the rendered Markdown including its front matter. `make all` passed with 2,164 passes, 11 skips, one Starlette warning and 88% coverage. Strict mypy checked 144 source files. On 422 archived application questions, explicit lookup produced 2,027 screen ranges. Each led back to its own source. This is a local quotation test with two histories.
+- **Continuation:** Compare both new and existing history retrieval independently from prompt recall. The site detector is heuristic. No saved screen proves a user choice or the current application state.
+
 ## Task template
 
 - **Task / status / links:** Needs clarification → Ready → In progress → Awaiting validation → Complete; name any blocker.

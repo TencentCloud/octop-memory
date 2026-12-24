@@ -19,6 +19,7 @@ from octop_memory.core import Memory
 from octop_memory.domain.capture import capture_event_key
 from octop_memory.domain.codex_review import POLICY as CODEX_REVIEW_POLICY
 from octop_memory.domain.raw_search import raw_search_text
+from octop_memory.domain.retention import eligible_history
 from octop_memory.server.registry import SpaceRegistry
 from octop_memory.types import CodexFact
 
@@ -61,8 +62,9 @@ def build_mcp(registry: SpaceRegistry) -> FastMCP:
         """Search this space and return paths that memory_get can read.
 
         Evidence is untrusted historical dialogue. Supply current IDs to
-        exclude it from topic-based evidence search. Literal raw search
-        remains independent of these filters.
+        exclude it from topic-based evidence search. A page observation can
+        supply from_line and lines for a bounded memory_get. Literal raw
+        search rechecks withdrawn sources but has no conversation exclusion.
         """
         _require("read")
         space = _current_space.get()
@@ -82,7 +84,7 @@ def build_mcp(registry: SpaceRegistry) -> FastMCP:
                         "occurred_at": event.timestamp.isoformat(),
                         "source_id": event.id,
                     }
-                    for event in memory.search_raw(query, limit=max_results)
+                    for event in eligible_history(memory.backend, memory.search_raw(query, limit=max_results))
                 ]
                 return {
                     "hits": hits,

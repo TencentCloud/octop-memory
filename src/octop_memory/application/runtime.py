@@ -49,6 +49,7 @@ from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
 from octop_memory.pipeline.recall import recall_for_prompt
 from octop_memory.pipeline.recall.cache import RecallCache
 from octop_memory.pipeline.recall.evidence import search_evidence
+from octop_memory.pipeline.recall.observations import is_observation
 from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS, TimeoutExceededError, with_deadline
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
@@ -346,6 +347,7 @@ class MemoryRuntime:
                 {
                     "path": raw_to_path(event),
                     "snippet": snippet,
+                    **_observation_range(event, snippet),
                     "layer": "raw",
                     "role_hint": "user" if event.event_type == "user_message" else "assistant",
                     "occurred_at": event.timestamp.isoformat(),
@@ -1058,6 +1060,23 @@ class _HostFileUnavailableError(Exception):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _observation_range(event: RawEvent, snippet: str) -> dict[str, Any]:
+    """Locate a page quotation in the actual Markdown returned by memory_get."""
+    if not is_observation(event.content):
+        return {}
+    result: dict[str, Any] = {"evidence_kind": "page_observation"}
+    quote = snippet.strip()
+    if quote:
+        body = render_raw_md(event)
+        offset = body.find(quote)
+        # The image-free search projection can join non-adjacent lines.
+        # Never invent a location when that happens.
+        if offset >= 0:
+            result["from_line"] = len(body[: offset + 1].splitlines())
+            result["lines"] = len(quote.splitlines())
+    return result
 
 
 def _build_llm_client(llm_cfg: dict[str, Any]) -> LLMClient:

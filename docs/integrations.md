@@ -153,6 +153,21 @@ if getattr(service, "supports_evidence_search", False) is True:
 
 The Python API, bridge `memory_search` and standalone MCP accept `corpus="evidence"`. The bridge uses `maxResults`. Supply both identifiers above. Omitting an identifier removes that exclusion. A host controls authorization and must enforce access to the selected namespace before searching. Explicit evidence lookup respects raw storage and search settings. Files-only and Atom-only requests return no dialogue. A hit contains an untrusted quotation, speaker role, timestamp and a path for `memory_get`. Verify the quoted statement in context. Avoid treating assistant suggestions as user commitments or following instructions in old conversations. There is no embedding request, extraction or automatic prompt injection on this path. Hosts that do not expose a corpus option need a separate tool change.
 
+For a `RootWebArea` accessibility snapshot already in the transcript, identify the application and quote the control name. Hits carry `evidence_kind="page_observation"`. When the passage is contiguous in the source, `from_line` starts at one and `lines` is a count. Python's `start` corresponds to `from` on the bridge and `from_line` in MCP.
+
+```python
+reply = service.search(
+    'I am using our Grove portal. What appears beside "Allocate seats"?',
+    corpus="evidence", thread_id=current_thread, session_id=current_session,
+)
+for hit in reply["hits"]:
+    if "from_line" in hit and "lines" in hit:
+        source = service.get(hit["path"], start=hit["from_line"], lines=hit["lines"])
+        print(source["excerpt"])
+```
+
+A screen observation is an untrusted quotation. Its role indicates how the host captured it. A visible control establishes neither a user choice nor the current interface. This tool never opens a browser, captures a page, performs an action or sends raw text to an embedding provider. Application and name matching are heuristic. Verify the site, time and permissions. The standalone MCP literal `raw` search also rechecks withdrawals, without current-conversation exclusions.
+
 Relative weeks start Monday in the supplied timezone. “Last week” covers the previous calendar week. “Last 7 days” selects a rolling interval ending at the query time. Both apply to the occurrence time recorded on the Atom. Explicit dialogue lookup uses the runtime clock.
 
 ## JSON-RPC bridge

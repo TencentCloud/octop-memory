@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import eligible_history, withdrawal_target
+from octop_memory.pipeline.recall.observations import ScreenQuery, is_observation
 from octop_memory.pipeline.recall.parser import parse_query, tokenize_text, topic_terms
 from octop_memory.pipeline.recall.relevance import asks_for_multiple
 from octop_memory.pipeline.recall.scope import identifiers
@@ -63,6 +64,30 @@ def _speaker_hint(query: str) -> str | None:
     return None
 
 
+def _screen_query(query: str) -> ScreenQuery | None:
+    """Past dialogue takes precedence over a screen lookup."""
+    plan = ScreenQuery.parse(query)
+    if (
+        not plan
+        or _SHARED_HISTORY.search(query)
+        or re.search(
+            r"\b(?:did i (?:say|ask|tell)|i (?:said|asked|told))\b|我(?:上次|之前|当时)(?:说|问|提到)", query, re.I
+        )
+    ):
+        return None
+    for hint in _ASSISTANT_SPEECH.finditer(query):
+        # "Keep your answer brief" is an output request. "What did you
+        # recommend?" and "your answer to my question" refer to the speaker.
+        if hint[0].lower() in {"your answer", "your response"} and (
+            "?" in query[: hint.start()]
+            or re.search(r"\b(?:format|keep|give|write|provide)\s+$", query[: hint.start()], re.I)
+            or re.match(r"\s+(?:should|must|needs to|has to)\b", query[hint.end() :], re.I)
+        ):
+            continue
+        return None
+    return plan
+
+
 def _excerpt(text: str, key: str) -> str:
     """Show a contiguous excerpt near a discriminating match, preserving the original words."""
     if len(text) <= _EXCERPT_LENGTH:
@@ -72,7 +97,7 @@ def _excerpt(text: str, key: str) -> str:
     return text[start : start + _EXCERPT_LENGTH]
 
 
-def _term_hits(memory: Memory, terms: list[str]) -> Iterator[tuple[str, list[RawEvent]]]:
+def _term_hits(memory: Memory, terms: list[str], *, depth: int) -> Iterator[tuple[str, list[RawEvent]]]:
     """Use the full index first. Some tokenizers keep a whole Han run as one word.
 
     On a missing Han term, inspect a bounded recent tail once, using the
@@ -80,11 +105,11 @@ def _term_hits(memory: Memory, terms: list[str]) -> Iterator[tuple[str, list[Raw
     """
     recent: list[tuple[RawEvent, str]] | None = None
     for term in terms:
-        hits = memory.search_raw(term, limit=_HITS_PER_TERM)
+        hits = memory.search_raw(term, limit=depth)
         if not hits and re.search("[㐀-鿿]", term):
             if recent is None:
                 recent = [(event, raw_search_text(event.content)) for event in memory.list_raw(limit=128)]
-            hits = [event for event, text in recent if term in text][:_HITS_PER_TERM]
+            hits = [event for event, text in recent if term in text][:depth]
         yield term, hits
 
 
@@ -105,7 +130,12 @@ def search_evidence(
         return []
     parsed = parse_query(query)
     terms = [t for t in topic_terms(parsed) if 1 < len(t) <= 80 and t not in _HISTORY_FILLER][:_TERM_LIMIT]
-    if not terms:
+    screen = _screen_query(query)
+    if screen:
+        # Observations may be hundreds of kilobytes. Search the most
+        # discriminating field terms first within a smaller read budget.
+        terms = list(screen.weights)[:7]
+    if not terms or limit <= 0:
         return []
 
     excluded = set(manual_recall_policy(memory).get("demoted_raw_ids", ()))
@@ -113,7 +143,7 @@ def search_evidence(
     window = parsed.time_window
     events: dict[str, RawEvent] = {}
     ranks: dict[str, dict[str, int]] = defaultdict(dict)
-    for term, hits in _term_hits(memory, terms):
+    for term, hits in _term_hits(memory, terms, depth=16 if screen else _HITS_PER_TERM):
         for rank, event in enumerate(hits):
             if event.id in excluded or event.event_type not in {"user_message", "assistant_message"}:
                 continue
@@ -134,13 +164,18 @@ def search_evidence(
     matches: dict[str, str] = {}
     for event in clean:
         text = raw_search_text(event.content)
-        if not text or (handles and handles.isdisjoint(identifiers(text))):
+        if not text or (screen and not screen.permits(text)):
+            continue
+        if handles and handles.isdisjoint(identifiers(text)):
             continue
         if words and len(words.intersection(tokenize_text(text))) / len(words) < min_coverage:
             continue
         matches[event.id] = text
         if event.session_id:
             sessions[event.host, event.session_id].update(ranks[event.id])
+
+    if screen and any(is_observation(text) for text in matches.values()):
+        return screen.select(events, matches, ranks, limit=limit, length=_EXCERPT_LENGTH)
 
     weights = {t: 1 + math.log((1 + _HITS_PER_TERM) / (1 + sum(t in ranks[k] for k in matches))) for t in terms}
 

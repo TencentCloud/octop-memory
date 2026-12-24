@@ -25,9 +25,10 @@ def _is_image_block(line: str) -> bool:
 
 def raw_search_text(content: str) -> str:
     """Exclude serialized image blocks and image-only placeholders from search."""
-    if "{" not in content and "\n" not in content:
-        text = content.strip()
-        return "" if text in IMAGE_PLACEHOLDERS else text
+    # Long accessibility snapshots can contain thousands of lines. Neither
+    # an image object nor an exact placeholder can match without its marker.
+    if "{" not in content and not any(marker in content for marker in IMAGE_PLACEHOLDERS):
+        return content.strip()
 
     lines = []
     for line in content.split("\n"):
