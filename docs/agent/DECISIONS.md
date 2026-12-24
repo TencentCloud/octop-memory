@@ -415,3 +415,18 @@ allow later statements, and keep model-generated paraphrases out of the matching
 match cannot establish consent to erase data. Receipts add a metadata write on matching turns and
 a batched lookup on affected read paths. Revisit coverage, key retention, and explicit tool behavior
 before extending this into an erasure workflow. See [limits](KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+## ADR-059: Separate quotation lookup from automatic recall (local implementation)
+
+People can ask what an assistant previously suggested. A sound memory system may have no durable
+user fact describing that suggestion. Permit a deliberate dialogue lookup with speaker labels,
+current conversation exclusions and paths for verification. The runtime checks raw access first.
+Ordinary prompt injection remains restricted to eligible Atoms. A history lookup neither promotes
+nor verifies a claim. Results are untrusted input. Omitted exclusions, a truncated excerpt, repeated
+words and missing term segmentation can all affect the result.
+
+For large histories, scope-aware lexical reads prioritize identifiers and can stop on a full window
+of local Han matches. This bounds repeated work on common terms. It can also miss a better cross-owner
+quotation. Keep typed field checks, aliases, explicit search and source validation independent. Revisit
+this tradeoff with multilingual coverage and latency checks on representative data. See
+[retrieval risks](KNOWN_RISKS.md#retrieval-quality-and-validation).

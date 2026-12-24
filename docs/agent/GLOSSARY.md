@@ -30,6 +30,7 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | checkpoint_ns | LangGraph execution-flow namespace, distinct from the memory namespace |
 | retention / vacuum | Deleting history according to retention rules / maintaining physical storage space; not interchangeable |
 | Entity dreaming | Bounded background review of active atoms, ownership evidence and possible aliases. Findings live in the decision journal under `entity_review`. |
+| Evidence corpus | Explicit search of eligible dialogue quotations, carrying speaker and path. A hit signals retrieval, not endorsement. |
 | Withdrawal receipt | Scoped statement hash and user control time for excluding exact earlier evidence. Raw events are retained. |
 | Verified participant | Host-provided entity ID that can narrow an explicit name collision in the current namespace. It grants no access rights. |
 | VectorIndex | Optional retrieval augmentation; does not replace the relational backend |

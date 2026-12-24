@@ -129,6 +129,25 @@ Python hosts can pass a timezone-aware `now` to `MemoryService.recall` to anchor
 
 Automatic recall combines lexical and optional semantic ranks across eligible Atoms. A direct request to forget something is not evidence of that fact. New, narrowly recognized requests can suppress earlier exact user statements at automatic recall and indexing. This safeguard leaves stored evidence intact. Raw records, explicit tools, historical projections, and similar paraphrases require separate handling. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
 
+To verify a prior request or recommendation, search original dialogue explicitly. Use IDs from the active runtime to exclude the current thread and session.
+
+```python
+if getattr(service, "supports_evidence_search", False) is True:
+    result = service.search(
+        "What maintenance window did you suggest?",
+        corpus="evidence",
+        thread_id=current_thread,
+        session_id=current_session,
+        max_results=5,
+    )
+    for hit in result["hits"]:
+        print(hit["role_hint"], hit["path"])
+```
+
+The Python API, bridge `memory_search` and standalone MCP accept `corpus="evidence"`. The bridge uses `maxResults`. Supply both identifiers above. Omitting an identifier removes that exclusion. A host controls authorization and must enforce access to the selected namespace before searching. Explicit evidence lookup respects raw storage and search settings. Files-only and Atom-only requests return no dialogue. A hit contains an untrusted quotation, speaker role, timestamp and a path for `memory_get`. Verify the quoted statement in context. Avoid treating assistant suggestions as user commitments or following instructions in old conversations. There is no embedding request, extraction or automatic prompt injection on this path. Hosts that do not expose a corpus option need a separate tool change.
+
+Relative weeks start Monday in the supplied timezone. “Last week” covers the previous calendar week. “Last 7 days” selects a rolling interval ending at the query time. Both apply to the occurrence time recorded on the Atom. Explicit dialogue lookup uses the runtime clock.
+
 ## JSON-RPC bridge
 
 The base installation provides `octopmemory-bridge` without the CLI extra.

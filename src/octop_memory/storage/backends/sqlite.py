@@ -1707,8 +1707,21 @@ class SqliteMemoryBackend:
         order = "a.occurred_at DESC"
         if terms:
             table += f" JOIN {ns}_atoms_fts f ON a.rowid = f.rowid"
-            clauses.append(f"f.{ns}_atoms_fts MATCH ?")
-            params.append(" OR ".join(fts_match_phrase(term) for term in terms))
+            phrases = [fts_match_phrase(term) for term in terms]
+            if len(phrases) < 8:
+                clauses.append(f"f.{ns}_atoms_fts MATCH ?")
+                params.append(" OR ".join(phrases))
+            else:
+                # FTS5 computes per-phrase ranking statistics even for expansions
+                # with no hits. Probe their posting lists once in the same read
+                # snapshot. Retain all matching phrases, including rare old ones.
+                clauses.append(f"""f.{ns}_atoms_fts MATCH (
+                    SELECT coalesce(group_concat(p.value, ' OR '), '""')
+                    FROM json_each(?) p WHERE EXISTS (
+                        SELECT 1 FROM {ns}_atoms_fts probe WHERE probe.{ns}_atoms_fts MATCH p.value
+                    )
+                )""")
+                params.append(json.dumps(phrases))
             order = "rank"
         if entity_ids:
             clauses.append("a.entity_id IN (SELECT value FROM json_each(?))")

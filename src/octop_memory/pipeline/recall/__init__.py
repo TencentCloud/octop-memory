@@ -269,7 +269,11 @@ def _multi_token_atoms(memory: Memory, tokens: tuple[str, ...] | Sequence[str], 
                 if len(seen) >= limit:
                     return list(seen.values())[:limit]
         except DRIVER_ERRORS:
-            _log.warning("recall multi-token atom search failed for token %r", token, exc_info=True)
+            _log.warning(
+                "recall multi-token atom search failed for token %r",
+                token,
+                exc_info=True,
+            )
             continue
     return list(seen.values())[:limit]
 
@@ -287,7 +291,11 @@ def _multi_token_raw(memory: Memory, tokens: tuple[str, ...] | Sequence[str], *,
                 if len(seen) >= limit:
                     return list(seen.values())[:limit]
         except DRIVER_ERRORS:
-            _log.warning("recall multi-token raw search failed for token %r", token, exc_info=True)
+            _log.warning(
+                "recall multi-token raw search failed for token %r",
+                token,
+                exc_info=True,
+            )
             continue
     return list(seen.values())[:limit]
 
@@ -435,13 +443,20 @@ def _recall_for_prompt_impl(
     )
     from octop_memory.pipeline.recall.cache import RecallCache
     from octop_memory.pipeline.recall.diversify import select_for_prompt
-    from octop_memory.pipeline.recall.fields import PromptScope
     from octop_memory.pipeline.recall.multi_source import gather_candidates
-    from octop_memory.pipeline.recall.parser import parse_query, topic_terms
-    from octop_memory.pipeline.recall.relevance import TOPICAL_WEIGHTS, apply_relevance, asks_for_multiple
+    from octop_memory.pipeline.recall.parser import focused_topic, parse_query, topic_terms
+    from octop_memory.pipeline.recall.relevance import (
+        TOPICAL_WEIGHTS,
+        apply_relevance,
+        asks_for_multiple,
+    )
     from octop_memory.pipeline.recall.rerank import DEFAULT_WEIGHTS, rerank
     from octop_memory.pipeline.recall.router import route
-    from octop_memory.pipeline.recall.thread_state import push_query_mentions, push_recall_hits
+    from octop_memory.pipeline.recall.scope import PromptScope
+    from octop_memory.pipeline.recall.thread_state import (
+        push_query_mentions,
+        push_recall_hits,
+    )
     from octop_memory.pipeline.recall.timeout import Stopwatch
 
     sw = Stopwatch(total_budget_ms=total_budget_ms)
@@ -462,8 +477,19 @@ def _recall_for_prompt_impl(
             {
                 "atom_only": atom_only,
                 "store": (memory.namespace, id(memory)),
-                "route": (decision.sources, decision.resolved_entity_ids, decision.topic, decision.contextual),
-                "tuning": (weights, per_entity_cap, suppress_threshold, total_budget_tokens, total_budget_ms),
+                "route": (
+                    decision.sources,
+                    decision.resolved_entity_ids,
+                    decision.topic,
+                    decision.contextual,
+                ),
+                "tuning": (
+                    weights,
+                    per_entity_cap,
+                    suppress_threshold,
+                    total_budget_tokens,
+                    total_budget_ms,
+                ),
                 "clock": pin.isoformat() if now is not None else None,
                 "window": str(parsed.time_window),
                 "raw_policy": raw_policy,
@@ -490,7 +516,10 @@ def _recall_for_prompt_impl(
         for s in decision.sources
         if (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
     )
-    parsed = replace(parsed, topic=decision.topic)
+    parsed = replace(
+        parsed,
+        topic=focused_topic(query, decision.topic) if atom_only else decision.topic,
+    )
 
     if not sources:
         return RecallResult(snippets=[], rendered="")
@@ -508,6 +537,7 @@ def _recall_for_prompt_impl(
     # Pull a wider candidate pool than the final limit so rerank /
     # diversify / suppress have headroom. 4x is generous but cheap
     # (single SQLite call returns rows in ms).
+    scope = PromptScope.parse(query, decision.topic if decision.topic is not None else query) if atom_only else None
     candidates = gather_candidates(
         memory,
         parsed,
@@ -515,11 +545,12 @@ def _recall_for_prompt_impl(
         per_source_limit=max(limit * 4, 10),
         sw=sw,
         entity_anchor_ids=decision.resolved_entity_ids,
+        prompt_scope=scope,
         manual_context=manual_context,
         min_token_coverage=floor,
     )
     origins: dict[str, str] = {}
-    if atom_only:
+    if scope is not None:
         atoms = [c.raw_payload for c in candidates if isinstance(c.raw_payload, AtomCard)]
         if "vector" in sources and atoms:
             # An Atom may have been retired while we waited for the optional
@@ -529,7 +560,6 @@ def _recall_for_prompt_impl(
         allowed = eligible_origins(memory.backend, atoms)
         origins = {key: value for key, value in allowed.items() if value}
         candidates = [c for c in candidates if c.source_id in allowed]
-        scope = PromptScope.parse(query, parsed.topic if parsed.topic is not None else query)
         candidates = [c for c in candidates if scope.permits(c.text)]
     if decision.contextual:
         # Do not re-introduce a namesake through cross-owner lexical hits.

@@ -26,6 +26,7 @@ from octop_memory.application.path_projection import (
     PathRef,
     excerpt_metadata,
     parse_path,
+    raw_to_path,
     render_atom_md,
     render_page_md,
     render_raw_md,
@@ -39,7 +40,8 @@ from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
 from octop_memory.pipeline.recall import recall_for_prompt
 from octop_memory.pipeline.recall.cache import RecallCache
-from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
+from octop_memory.pipeline.recall.evidence import search_evidence
+from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS, TimeoutExceededError, with_deadline
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
 from octop_memory.ports.llm.reasoning import configure_reasoning
@@ -250,8 +252,8 @@ class MemoryRuntime:
         our additive ``thread_id`` extension::
 
             { query: string!, maxResults?: int>=1, minScore?: number,
-              corpus?: "memory" | "wiki" | "all" | "sessions",
-              thread_id?: string, atomOnly?: boolean }
+              corpus?: "memory" | "wiki" | "all" | "sessions" | "evidence",
+              thread_id?: string, session_id?: string, atomOnly?: boolean }
 
         ``thread_id`` enables the M4 thread features: co-reference
         resolution against the active-entity stack ("那个项目怎么样")
@@ -286,12 +288,16 @@ class MemoryRuntime:
         # error — agents will pass it through).
         _ = params.get("minScore")
         corpus = params.get("corpus") or recall_cfg["default_corpus"]
-        if corpus not in {"memory", "wiki", "all", "sessions"}:
+        explicit_evidence = params.get("corpus") == "evidence"
+        if not explicit_evidence and corpus not in {"memory", "wiki", "all", "sessions"}:
             raise ValueError(f"memory_search: unknown corpus {corpus!r}")
         thread_id = params.get("thread_id")
         if thread_id is not None and not isinstance(thread_id, str):
             raise ValueError("memory_search: 'thread_id' must be a string or null")
         thread_id = thread_id or None
+        session_id = params.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            raise ValueError("memory_search: 'session_id' must be a string or null")
         atom_only = params.get("atomOnly", False)
         if not isinstance(atom_only, bool):
             raise ValueError("memory_search: 'atomOnly' must be a boolean")
@@ -300,6 +306,47 @@ class MemoryRuntime:
 
         host_files_policy = recall_cfg["host_files_policy"]
         raw_policy = recall_cfg["raw_policy"]
+
+        if explicit_evidence:
+            # Only a deliberate tool invocation can access original dialogue.
+            # Never widen automatic injection, a files-only profile or a raw ban.
+            if (
+                atom_only
+                or raw_policy not in {"fallback", "always"}
+                or host_files_policy == "only"
+                or not self._privacy_cfg()["store_raw_content"]
+            ):
+                return {"hits": [], "total": 0, "empty_reason": "raw_disabled"}
+            scope = frozenset(key for key in (thread_id, session_id) if key)
+            try:
+                records = with_deadline(
+                    lambda: search_evidence(
+                        self._memory,
+                        query,
+                        limit=max_results,
+                        scope=scope,
+                        min_coverage=_coerce_ratio(recall_cfg.get("min_token_coverage")),
+                    ),
+                    stage="evidence",
+                    budget_ms=DEFAULT_TOTAL_BUDGET_MS,
+                )
+            except TimeoutExceededError:
+                return {"hits": [], "total": 0, "empty_reason": "timeout"}
+            except SearchIndexUpgradeRequired as exc:
+                return {"hits": [], "total": 0, "empty_reason": str(exc), "warning": str(exc)}
+            hits = [
+                {
+                    "path": raw_to_path(event),
+                    "snippet": snippet,
+                    "layer": "raw",
+                    "role_hint": "user" if event.event_type == "user_message" else "assistant",
+                    "occurred_at": event.timestamp.isoformat(),
+                    "source_id": event.id,
+                    "score": None,
+                }
+                for event, snippet in records
+            ]
+            return {"hits": hits, "total": len(hits), "empty_reason": None if hits else "no_matches"}
 
         upgrade_hint = None
 
@@ -320,6 +367,7 @@ class MemoryRuntime:
                 self._memory,
                 query,
                 thread_id=thread_id,
+                session_id=session_id,
                 limit=max_results * 3,
                 cache=self._recall_cache,
                 total_budget_ms=budget_ms,

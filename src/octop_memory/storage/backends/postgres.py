@@ -1790,36 +1790,42 @@ class PostgresMemoryBackend:
     ) -> list[AtomCard]:
         clauses = ["a.namespace = %s", "a.deprecated_at IS NULL"]
         args: list[object] = [self._ns]
-        order = "a.occurred_at DESC"
-        join = ""
-        if terms:
-            # Existing tsvectors keep continuous Han text in a single lexeme. Match
-            # CJK phrases as literal substrings, and Latin words via the native index.
-            han = [term for term in terms if re.search(r"[㐀-鿿]", term)]
-            latin = [term for term in terms if term not in han]
+        prepare = join = ""
+        han = [term for term in terms if re.search(r"[㐀-鿿]", term)]
+        latin = [term for term in terms if term not in han]
+        scores: list[str] = []
+        prefix: list[object] = []
+        if latin:
+            # A prepared plan can otherwise rebuild each phrase for every
+            # candidate row. Keep the native GIN operator on the column.
             query = " || ".join("phraseto_tsquery('simple', %s)" for _ in latin)
-            joins = []
-            scores = []
-            prefix: list[object] = []
-            matches = []
-            if latin:
-                joins.append(f"CROSS JOIN (SELECT {query} AS q) lexical")
-                prefix.extend(latin)
-                matches.append("a.fts_tsv @@ lexical.q")
+            prepare = f"WITH lexical AS MATERIALIZED (SELECT {query} AS q) "
+            join = "CROSS JOIN lexical"
+            prefix.extend(latin)
+            if not han:
+                clauses.append("a.fts_tsv @@ lexical.q")
                 scores.append("ts_rank(a.fts_tsv, lexical.q)")
-            if han:
-                joins.append("""CROSS JOIN LATERAL (
-                    SELECT coalesce(sum(length(t)),0) AS weight FROM unnest(%s::text[]) t
-                    WHERE strpos(a.assertion,t)>0 OR strpos(a.verbatim_quote,t)>0
-                       OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(a.search_terms) term WHERE strpos(term,t)>0)
-                ) cjk""")
-                prefix.append(han)
-                matches.append("cjk.weight > 0")
-                scores.append("cjk.weight")
-            join = " ".join(joins)
-            args = prefix + args
-            clauses.append("(" + " OR ".join(matches) + ")")
-            order = "(" + " + ".join(scores) + ") DESC"
+            else:
+                scores.append("CASE WHEN a.fts_tsv @@ lexical.q THEN ts_rank(a.fts_tsv, lexical.q) ELSE 0 END")
+        if han and not latin:
+            # A Han match needs multibyte text. ASCII-only rows can skip
+            # all literal comparisons, without excluding old or rare facts.
+            clauses.append("""(octet_length(a.assertion) <> length(a.assertion)
+                OR (a.verbatim_quote <> a.assertion AND octet_length(a.verbatim_quote) <> length(a.verbatim_quote))
+                OR a.search_terms <> '[]'::jsonb)""")
+        for term in han:
+            # PostgreSQL's simple tokenizer retains unsegmented Han runs.
+            # Alphanumeric phrases cannot cross JSON string delimiters or
+            # escapes. Only complex literals require expanding the JSON array.
+            auxiliary = (
+                "strpos(a.search_terms::text,%s)>0"
+                if term.isalnum()
+                else "EXISTS (SELECT 1 FROM jsonb_array_elements_text(a.search_terms) item WHERE strpos(item,%s)>0)"
+            )
+            scores.append(f"""CASE WHEN strpos(a.assertion,%s)>0
+                OR (a.verbatim_quote<>a.assertion AND strpos(a.verbatim_quote,%s)>0)
+                OR (a.search_terms<>'[]'::jsonb AND {auxiliary}) THEN {len(term)} ELSE 0 END""")
+            prefix.extend((term, term, term))
         if entity_ids:
             clauses.append("a.entity_id = ANY(%s)")
             args.append(list(entity_ids))
@@ -1829,11 +1835,17 @@ class PostgresMemoryBackend:
         if end is not None:
             clauses.append("a.occurred_at < %s")
             args.append(end)
+        score = " + ".join(scores) if scores else "a.occurred_at"
+        select = (
+            f"SELECT a.*, {score} AS relevance FROM atoms a {join} WHERE {' AND '.join(clauses)} "
+            "ORDER BY relevance DESC, a.id LIMIT %s"
+        )
+        if han:
+            # All matches score above zero. Filtering after Top K avoids
+            # evaluating every literal twice on the same row.
+            select = f"SELECT * FROM ({select}) ranked WHERE relevance>0 ORDER BY relevance DESC,id"
         with self._cursor() as cur:
-            cur.execute(
-                f"SELECT a.* FROM atoms a {join} WHERE {' AND '.join(clauses)} ORDER BY {order}, a.id LIMIT %s",
-                [*args, limit],
-            )
+            cur.execute(prepare + select, [*prefix, *args, limit])
             rows = cur.fetchall()
         return [self._row_to_atom(row) for row in rows]
 

@@ -119,6 +119,15 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   automatic stage budget does not bound all parsing, SQL validation, lock contention, or host operations.
   Use trusted local model files and bump the generation for sidecar changes. Matching dimensions alone do not
   establish pooling compatibility.
+- `corpus="evidence"` returns untrusted historical user and assistant snippets. Related snippets
+  can still appear for unanswerable questions. The tool cannot establish that an event happened.
+  Callers supply conversation IDs and enforce access. Literal raw tools, host file reads and direct
+  paths have independent behavior. An excerpt from a conversation can still contain a paraphrase of
+  a withdrawn statement. The fallback for a missing Han term inspects only a recent tail.
+- The query rules recognize specific word patterns. An unfamiliar product, mixed-purpose task or
+  implicit project can still yield a misleading scope. A full local Han result window may skip
+  stronger cross-owner evidence. PostgreSQL can still scan many rows for unsegmented Han text.
+  Shared load, long queries and large namespaces can exhaust a stage budget.
 - An unseen spelling can leave only a global topic match. Short overlapping terms may match the correct project but the wrong property. Widely paraphrased questions can still return no answer. The checked-in entity replay measures these separately.
 
 - Field rules cover file size limits, log/backup retention, weekly/monthly document formats, phone numbers and email addresses. Unrecognized fields use topical recall. Supported fields may abstain on unusual units, roles or values appearing only in a quote. Generated search phrases are optional indexing hints. Their quality depends on the extractor. The frozen replay uses legacy atoms and is a development regression set. Large concurrent workloads and real-world paraphrase coverage remain unmeasured.

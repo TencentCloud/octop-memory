@@ -136,6 +136,7 @@ higher threshold can discard useful paraphrases.
 | Python `MemoryService.search()` / bridge `memory_search` | Set `recall.min_token_coverage` in the configuration passed to the service or runtime. | Applies to that instance's recall pipeline. The thread cache distinguishes the effective threshold and result limit. |
 | Python `MemoryService.recall()` | Pass `min_token_coverage=0.05` on the call. Omitting it uses `0.0` even when a service search threshold is configured. | That call only. |
 | Python `MemoryService.recall()` context | Optional `now` (default current UTC, naive treated as UTC), `context_entity_ids` (default empty tuple, verified participants in this namespace), `per_entity_cap` (positive integer, default 3). | Per request. The caller supplies the history visible to this clock. Hosts must explicitly forward these options. |
+| Explicit dialogue evidence | Use `MemoryService.search(..., corpus="evidence")`, bridge `memory_search` or standalone MCP. `supports_evidence_search` is the service capability flag. Caller-provided `thread_id` and `session_id` exclude the active conversation. | Exclusions apply to this lookup only. Namespace access must already be authorized. |
 | Result count | Standalone MCP defaults to `max_results=8`. The Codex prompt hook requests `corpus="atom"` and reads `OCTOP_RECALL_MAX_RESULTS` from its environment, default `5`. Both counts are positive integers. | Per request. A higher cap allows more hits that qualify. |
 
 For standalone MCP, merge this field into the existing server configuration (by default
@@ -411,16 +412,30 @@ Ordinary page apply retains legacy backend signatures; explicit version conditio
 
 ## Recall and reads
 
-`pipeline/recall/names.py` resolves the longest known name or alias at each mention using one batched lookup. An ambiguous mention suppresses automatic atom injection unless the caller supplies exactly one matching participant ID. A contextual match restricts candidates to resolved owners. With a unique anchor, `multi_source._gather_atoms` searches both the owner's atoms and the global topic index. A global hit owned elsewhere must explicitly mention the requested entity in its assertion or quotation. Reciprocal rank fusion combines both lists before existing reranking and budgeting. A topic without an anchor searches globally. Date restrictions apply before the backend candidate limit.
+`pipeline/recall/names.py` resolves the longest known name or alias at each mention using one batched lookup. An ambiguous mention suppresses automatic atom injection unless the caller supplies exactly one matching participant ID. A contextual match restricts candidates to resolved owners. With a unique anchor, `multi_source._gather_atoms` searches the owner's atoms and normally also the global topic index. A full local window matching the scope can end a compact Han query early outside typed field lookups. A global hit owned elsewhere must explicitly mention the requested entity in its assertion or quotation. Reciprocal rank fusion combines both lists before existing reranking and budgeting. A topic without an anchor searches globally. Date restrictions apply before the backend candidate limit.
 
 `pipeline/recall/fields.py` identifies supported combinations of subject and requested value from the residual query. It expands the existing lexical searches and requires a matching value in the assertion. Scoped cross-owner field hits require a reference to the target in the evidence for that value. Extractor v2.5 accepts optional `search_phrases` in the candidate payload. Promotion copies bounded phrases into the atom index. Replacing an assertion discards its generated phrases.
+
+For automatic recall, `scope.py` checks identifiers, named projects, explicit environment conflicts,
+requested properties and cross-application conflicts in the displayed assertion. `multi_source.py`
+tries literal identifiers first and can search an unresolved project name if common words filled the
+window with unrelated hits. It removes redundant Han phrases from the index OR expression. The reranker
+keeps full lexical terms. SQLite removes absent expansions in the same FTS read. PostgreSQL evaluates
+the Latin query once and scores Han substrings before discarding zero-score rows. Both retain the
+active, time and namespace restrictions. No index migration is required.
+
+For the explicit evidence corpus, `application/runtime.py` applies policy before calling
+`pipeline/recall/evidence.py`. Up to 14 terms retrieve at most 32 raw hits each. A Han miss can inspect
+a recent tail of 128 records once. Only eligible dialogue is ranked. Excerpts are at most 360 characters
+with the source path, timestamp and speaker. The tool performs no writes, model calls or prompt injection.
+See [ADR-059](DECISIONS.md#adr-059-separate-quotation-lookup-from-automatic-recall-local-implementation).
 
 `pipeline/lifecycle/dreaming.py` audits a cursor-bounded page of active atoms. The idle worker, background `review_new_memory`, and CLI `entity dream` reuse it. Journal entries under `entity_review` identify the source atom, quote, owner and suggested matches. Inspect them with `journal list --action entity_review`. Name-only evidence cannot change ownership. Candidate approval accepts an explicit entity ID for reviewed ambiguities.
 
 Prompt recall follows parse → resolve → scoped cache check → source restrictions → gather → provenance and scope checks → rerank → select within budget → render.
 `relevance.py` bounds lexical expansion, combines local concept coverage with independent lexical and vector votes,
 and adds soft date and value cues. A single month supports ranking. Recognized day windows are half-open, based
-on caller-local boundaries then converted to UTC. `fields.py` checks visible handles, product names and
+on caller-local boundaries then converted to UTC. `scope.py` checks visible handles, product names and
 environment conflicts. Duplicate or over-budget candidates consume no owner quota. Comparison and total
 questions can favor complementary quote sessions. Generic overviews and explicit ranking weights preserve their priors.
 Automatic recall rechecks active candidates after a vector read. The optional thread cache checks live sources

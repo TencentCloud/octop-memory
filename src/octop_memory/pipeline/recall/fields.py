@@ -5,98 +5,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from octop_memory.domain.alias import normalize_alias
-
-# A number in an order, ticket, endpoint or release is part of its identity.
-# Deliberately exclude ordinary quantities, calendar dates and natural-language
-# comparisons. Entity names already consumed by the router are absent here.
-_IDENTIFIER = re.compile(
-    r"(?<![a-z0-9_-])(?:[a-z][a-z0-9_]*-\d+|v\d+(?:\.\d+){1,3}|"
-    r"\d+\.\d+\.\d+(?:\.\d+)?)(?![a-z0-9_-]|\.\d)"
-)
-_LABELLED_NUMBER = re.compile(
-    r"(?:(?P<port>(?<![a-z0-9_])port|端口(?:号)?)|(?<![a-z0-9_])(?:issue|pr|ticket)\s*#?|#|工单(?:号)?)"
-    r"\s*(?:是|为|is\b)?\s*[:=]?\s*(?P<number>\d+)(?![a-z0-9])"
-)
-
-
-def identifiers(text: str) -> set[str]:
-    """Literal mention keys. Do not treat 80, 8080 and ABC-80 as interchangeable."""
-    normalized = normalize_alias(text)
-    values = {
-        key.removeprefix("v") if key.startswith("v") and "." in key else key for key in _IDENTIFIER.findall(normalized)
-    }
-    for match in _LABELLED_NUMBER.finditer(normalized):
-        values.add(("port:" if match["port"] else "#") + match["number"])
-    return values
-
-
-# A product token can be present before a host has created an Entity for
-# it. Do not substitute the closest known project's facts just because
-# they have a similar field. Avoid treating ordinary capitalized words
-# (dates, sentence starts, personal names) as product identifiers.
-_PRODUCT = re.compile(
-    r"(?<![a-zA-Z0-9_])(?:"
-    r"(?i:(?:using|does|for|in|on|with|from|our|the)\s+)[A-Za-z][a-z]+[A-Z][A-Za-z0-9]+|"
-    r"(?i:project\s+)[A-Z][a-zA-Z0-9-]+|"
-    r"[A-Z][a-zA-Z0-9-]+(?=\s*(?:的?\s*(?:预发|生产|测试|开发|正式)环境|\s+(?i:portal|app|website|service)\b)))"
-    r"(?![a-zA-Z0-9_])"
-)
-_NAMED_PROJECT = re.compile(r"(?:^|[，、\s])(?:请问|关于|对于)?([㐀-鿿]{2,6})项目")
-_GENERIC_PROJECTS = {"这个", "那个", "我们", "当前", "上次", "上个", "其他", "我的", "所有", "这些", "哪些", "之前的"}
-
-_ENVIRONMENTS = (
-    re.compile(r"预发布?环境|预发(?!布)|\b(?:staging|pre-?prod(?:uction)?)\b", re.I),
-    re.compile(r"生产环境|正式环境|线上环境|(?<!pre-)\bprod(?:uction)?\b", re.I),
-    re.compile(r"测试环境|\b(?:test|qa) env(?:ironment)?\b", re.I),
-    re.compile(r"开发环境|\bdev(?:elopment)? env(?:ironment)?\b", re.I),
-)
-
-
-def _environments(text: str) -> set[int]:
-    return {i for i, pattern in enumerate(_ENVIRONMENTS) if pattern.search(text)}
-
-
-@dataclass(frozen=True)
-class PromptScope:
-    """Exact constraints apply equally to lexical and vector prompt hits."""
-
-    handles: set[str]
-    products: tuple[re.Pattern[str], ...]
-    environments: set[int]
-
-    @classmethod
-    def parse(cls, query: str, topic: str) -> PromptScope:
-        # The router removed resolved entity names from the normalized topic.
-        # Aliases stay usable even when absent from the displayed assertion.
-        query = " ".join(query.split())
-        names = {normalize_alias(m[0].split()[-1]) for m in _PRODUCT.finditer(query)}
-        names.update(
-            name
-            for name in _NAMED_PROJECT.findall(query)
-            if name not in _GENERIC_PROJECTS and not name.endswith(("那个", "这个", "哪个", "的", "这些", "那些"))
-        )
-        products = tuple(
-            re.compile(r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])")
-            for name in sorted(names)
-            if name in topic
-        )
-        return cls(identifiers(topic), products, _environments(topic))
-
-    def permits(self, text: str) -> bool:
-        # Questions comparing two handles may require separate facts.
-        if self.handles and self.handles.isdisjoint(identifiers(text)):
-            return False
-        if self.products:
-            normalized = normalize_alias(text)
-            if not any(p.search(normalized) for p in self.products):
-                return False
-        if self.environments:
-            other = _environments(text)
-            if other and self.environments.isdisjoint(other):
-                return False
-        return True
-
 
 @dataclass(frozen=True)
 class Vocabulary:
@@ -108,7 +16,14 @@ def _vocab(pattern: str, *terms: str) -> Vocabulary:
     return Vocabulary(re.compile(pattern, re.IGNORECASE), terms)
 
 
-_FILE = _vocab(r"附件|文件|上传|上载|attachment|\bupload|\bfiles?\b", "附件", "文件", "上传", "attachment", "upload")
+_FILE = _vocab(
+    r"附件|文件|上传|上载|attachment|\bupload|\bfiles?\b",
+    "附件",
+    "文件",
+    "上传",
+    "attachment",
+    "upload",
+)
 _LOG = _vocab(r"日志|(?:运行|系统|服务|执行)记录|\blogs?\b", "日志", "运行记录", "log")
 _BACKUP = _vocab(r"备份|\bbackups?\b", "备份", "backup")
 _WEEKLY = _vocab(
@@ -133,17 +48,32 @@ _MONTHLY = _vocab(
 
 # Contact roles are independent of the field (e.g. phone or e-mail).
 _OWNER = _vocab(
-    r"负责人|责任人|项目经理|牵头人|\b(?:owner|project lead|project manager)\b", "负责人", "项目经理", "owner"
+    r"负责人|责任人|项目经理|牵头人|\b(?:owner|project lead|project manager)\b",
+    "负责人",
+    "项目经理",
+    "owner",
 )
 _SIGNER = _vocab(r"签字人|签署人|签批人|\bsignator(?:y|ies)\b", "签字人", "签署人", "signatory")
-_SUPPORT = _vocab(r"客服|服务台|帮助台|\b(?:help ?desk|customer support)\b", "客服", "服务台", "help desk")
+_SUPPORT = _vocab(
+    r"客服|服务台|帮助台|\b(?:help ?desk|customer support)\b",
+    "客服",
+    "服务台",
+    "help desk",
+)
 _ON_CALL = _vocab(r"值班|\bon[- ]call\b", "值班", "on-call")
 _ROLES = (_OWNER, _SIGNER, _SUPPORT, _ON_CALL)
 
 _NUMBER = r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万半]+)"
 _SIZE_VALUE = rf"{_NUMBER}\s*(?:[kmgt]i?b(?![a-z])|bytes?(?![a-z])|兆(?:字节)?|吉字节|千字节|字节)"
-_DURATION_VALUE = rf"{_NUMBER}\s*(?:个?月|分钟|小时|天|周|年|days?\b|weeks?\b|months?\b|years?\b)"
-_KEEP = r"保留|留存|保存|存放|存储|留多久|留几|retain|retention|\bkept\b|\bkeep\b"
+_WORD_NUMBER = (
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|"
+    r"sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\b"
+)
+_DURATION_VALUE = (
+    rf"(?:{_NUMBER}|{_WORD_NUMBER})\s*(?:个?月|分钟|小时|天|周|年|"
+    r"minutes?\b|hours?\b|days?\b|weeks?\b|months?\b|years?\b)"
+)
+_KEEP = r"保留|留存|保存|存放|存储|留多久|留几|retain|retention|\b(?:kept|keeps?|store[ds]?|save[ds]?|retained)\b"
 _LIMIT = r"上限|封顶|最大|最多|限额|限制|不得超过|不能超过|不超过|不得大于|maximum|max\b|limit|up to"
 _RETENTION_ACTION = re.compile(_KEEP + r"|清理|清除|删除|过期|期限|expiration|expire|purge", re.I)
 _FORMAT = (
@@ -169,7 +99,8 @@ _CONTACT_FILLER = re.compile(
 )
 _DIFFERENT_SIZE_FIELD = re.compile(r"数量|几个|个数|次数|速度|速率|时长|带宽|how many|speed|bandwidth", re.I)
 _UPLOAD_OR_LIMIT = re.compile(
-    _LIMIT + r"|上传|上载|传文件|发文件|可.{0,3}多大|能.{0,3}多大|upload|attach.{0,12}size", re.I
+    _LIMIT + r"|上传|上载|传文件|发文件|可.{0,3}多大|能.{0,3}多大|upload|attach.{0,12}size",
+    re.I,
 )
 _NON_CONTACT_LOOKUP = re.compile(
     r"流程|会议|回访|诈骗|型号|修改|更改|更换|申请|接听|接电话|打电话|拨电话|推销|营销|policy|change|update|meeting|model",
@@ -188,7 +119,10 @@ class AnswerField:
 
 def _field(ask: str, value: str, terms: tuple[str, ...], qualifier: str | None = None) -> AnswerField:
     return AnswerField(
-        re.compile(ask, re.I), re.compile(value, re.I), terms, re.compile(qualifier, re.I) if qualifier else None
+        re.compile(ask, re.I),
+        re.compile(value, re.I),
+        terms,
+        re.compile(qualifier, re.I) if qualifier else None,
     )
 
 

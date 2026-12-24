@@ -10,10 +10,10 @@ import pytest
 from octop_memory.domain.retention import withdrawal_target
 from octop_memory.pipeline.recall.budget import make_budget_state
 from octop_memory.pipeline.recall.diversify import select_for_prompt
-from octop_memory.pipeline.recall.fields import PromptScope, identifiers
-from octop_memory.pipeline.recall.parser import mentioned_month, parse_query, topic_terms
+from octop_memory.pipeline.recall.parser import focused_topic, mentioned_month, parse_query, topic_terms
 from octop_memory.pipeline.recall.relevance import apply_relevance, expanded_terms
 from octop_memory.pipeline.recall.rerank import RankedSnippet, RerankCandidate, score_candidate
+from octop_memory.pipeline.recall.scope import PromptScope, identifiers
 from octop_memory.pipeline.recall.suppress import near_duplicate
 
 NOW = datetime(2025, 3, 10, 7, 15, tzinfo=timezone(timedelta(hours=8)))
@@ -52,6 +52,38 @@ def test_local_day_spans_dst_and_does_not_reinterpret_named_history() -> None:
     assert parse_query("9999-12-31", now=NOW).time_window is None
     before = parse_query("before today", now=NOW).time_window
     assert before and before.start is None and before.end == datetime(2025, 3, 9, 16, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("weekday", range(7))
+def test_explicit_rolling_days_are_distinct_from_last_calendar_week(weekday: int) -> None:
+    monday = datetime(2026, 1, 5, tzinfo=UTC)
+    asked = monday + timedelta(days=weekday, hours=12)
+    for phrase in ("last week", "上周"):
+        calendar = parse_query(phrase, now=asked).time_window
+        assert calendar and calendar.start == datetime(2025, 12, 29, tzinfo=UTC) and calendar.end == monday
+    for phrase in ("past seven days", "the last 7 days", "过去7天", "最近七天"):
+        rolling = parse_query(phrase, now=asked).time_window
+        assert (
+            rolling and rolling.start == asked - timedelta(days=7) and rolling.end == asked + timedelta(microseconds=1)
+        )
+        assert topic_terms(parse_query(phrase, now=asked)) == ()
+    assert parse_query("过去0天", now=asked).time_window is None
+    assert parse_query("during the past 7 days", now=asked).time_window is not None
+
+
+def test_interface_context_is_not_the_search_subject() -> None:
+    from octop_memory.domain.alias import normalize_alias
+
+    for header, question in [
+        ("I am using our discussion forum website. ", "How do I disable alerts?"),
+        ("I am working in the support portal. ", "Which tools did we use?"),
+        ("我正在使用企业工作平台。", "工单号是多少？"),
+    ]:
+        full = header + question
+        assert focused_topic(full, normalize_alias(full)) == normalize_alias(question)
+        assert focused_topic(header, normalize_alias(header)) == normalize_alias(header)
+    q = "I was shopping yesterday. What did I buy?"
+    assert focused_topic(q, normalize_alias(q)) == normalize_alias(q)
 
 
 def test_terms_are_bounded_preserve_identifiers_and_exclude_glue() -> None:
@@ -189,6 +221,24 @@ def test_user_controls_are_not_ordinary_facts(text: str) -> None:
         ("staging deployment plan", "A staggered pre-production deployment.", True),
         ("测试环境的备份", "生产环境每日备份", False),
         ("生产环境和测试环境比较", "每天对测试环境做一次备份", True),
+        ("How does Archway handle support requests?", "Pinnacle has a support desk.", False),
+        ("How does Archway handle support requests?", "Archway has a support desk.", True),
+        ("Do we ship orders in March?", "We will resume shipping orders this spring.", True),
+        ("WindRoad checklist", "Cypress checklist ready.", True),
+        ("SkyLine 的验收安排？", "另一个项目三月验收。", False),
+        ("月桂的日志保留时间？", "老榆的日志保留十天。", False),
+        ("线上环境的日志保留多久？", "日志保留两周。", True),
+        ("项目的预算是多少？", "这个项目上线时间是明年。", False),
+        ("项目的预算是多少？", "核准经费 30 万元。", True),
+        ("How tall is the door?", "The door is on the right.", False),
+        ("How tall is the door?", "The opening is 8 feet tall.", True),
+        ("Who can sign off on reports?", "We publish new reports weekly.", False),
+        ("Who can sign off on reports?", "Maya can approve all reports.", True),
+        ("I am using our forum website. Who edits the title?", "Change the shopping cart title.", False),
+        ("I am using our forum website. How do I discuss my order?", "Check the last order.", True),
+        ("I am using our forum website. Who edits the title?", "Edit the forum title about shopping.", True),
+        ("I am using the shopping website. Where are settings?", "Change the community settings.", False),
+        ("我在用公司的社区平台。怎样置顶？", "购物车管理页可以置顶商品。", False),
         ("贵司的文档有更新吗？", "昨天更新了操作手册", True),
     ],
 )

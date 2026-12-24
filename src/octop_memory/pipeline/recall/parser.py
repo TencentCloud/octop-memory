@@ -151,6 +151,19 @@ def mentioned_month(query: str, now: datetime) -> TimeWindow | None:
 _PREVIOUS_DAY = re.compile(r"\b(?:the )?day before yesterday\b|前天", re.I)
 
 
+_DAYS = re.compile(
+    r"\b(?:last|past|previous)\s+([1-9][0-9]{0,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+days?\b"
+    r"|(?:最近|过去|近)\s*([1-9][0-9]{0,2}|[一二两三四五六七八九十])\s*天",
+    re.I,
+)
+_DAY_NUMBERS = {
+    word: value
+    for value, word in enumerate(["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"], 1)
+}
+_DAY_NUMBERS.update({word: value for value, word in enumerate("一二三四五六七八九十", 1)})
+_DAY_NUMBERS["两"] = 2
+
+
 def _parse_time_window(query: str, *, now: datetime) -> TimeWindow | None:
     """Detect the *first* recognised time hint and return its window.
 
@@ -167,6 +180,16 @@ def _parse_time_window(query: str, *, now: datetime) -> TimeWindow | None:
     def window(start: datetime, end: datetime, label: str) -> TimeWindow:
         return TimeWindow(start=start.astimezone(UTC), end=end.astimezone(UTC), label=label)
 
+    if days := _DAYS.search(query):
+        amount = (days[1] or days[2]).lower()
+        count = int(amount) if amount.isdecimal() else _DAY_NUMBERS[amount]
+        # A rolling interval ends at the supplied instant, inclusive. Calendar
+        # weeks below end at the next local Monday, exclusive.
+        instant = local.astimezone(UTC)
+        try:
+            return window(instant - timedelta(days=count), instant + timedelta(microseconds=1), "past_days")
+        except OverflowError:
+            return None
     if _BEFORE_TODAY.search(query):
         return TimeWindow(start=None, end=today.astimezone(UTC), label="before_today")
     if _PREVIOUS_DAY.search(query):
@@ -318,6 +341,36 @@ _SCAFFOLD = re.compile(
 )
 
 
+_INTERFACE = re.compile(
+    r"^(?:(?:i(?: am|'m)|we(?: are|'re))\s+(?:using|working (?:on|in|with))\s+"
+    r"[^.!?。\uff01？\n]{1,120}\b(?:app|platform|portal|website|workspace|dashboard)|"
+    r"(?:我|我们)(?:正在|目前)?(?:使用|在用)[^.!?。\uff01？\n]{1,50}(?:系统|平台|网站|应用|工作区))"
+    r"[.。]\s*(?=\S)",
+    re.I,
+)
+
+
+def split_interface(query: str) -> tuple[str, str]:
+    """Separate an explicit application introduction from a second sentence."""
+    if prefix := _INTERFACE.match(query):
+        return query[: prefix.end()], query[prefix.end() :]
+    return "", query
+
+
+def focused_topic(query: str, topic: str | None) -> str | None:
+    """Keep a declared workspace for routing, then rank the concrete request."""
+    if topic is None:
+        return None
+    from octop_memory.domain.alias import normalize_alias
+
+    normalized = normalize_alias(query)
+    header, _ = split_interface(normalized)
+    if not header or len(normalized) != len(topic):
+        return topic
+    subject = topic[len(header) :]
+    return subject if subject.strip() else topic
+
+
 # Remove low-information English glue only from the lexical subject.
 # Preserve the original query for names, semantic recall and explicit
 # coverage floors. Never treat negation as a stopword.
@@ -342,7 +395,13 @@ _GENERIC = frozenset(_GENERIC_TEXT.split())
 def topic_terms(parsed: ParsedQuery) -> tuple[str, ...]:
     text = parsed.topic if parsed.topic is not None else parsed.text
     if parsed.time_window:
-        for date_pattern in (_ISO_DATE_RE, _HAN_DATE_RE, _BEFORE_TODAY, _PREVIOUS_DAY):
+        for date_pattern in (
+            _ISO_DATE_RE,
+            _HAN_DATE_RE,
+            _DAYS,
+            _BEFORE_TODAY,
+            _PREVIOUS_DAY,
+        ):
             text = date_pattern.sub(" ", text)
     text = _SCAFFOLD.sub(" ", text)
     terms = tuple(term for term in tokenize_text(text) if term not in _QUESTION_WORDS)

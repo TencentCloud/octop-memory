@@ -13,11 +13,13 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Added
 
+- Explicit `corpus="evidence"` search on Python, bridge and standalone MCP returns dialogue quotations with speaker roles and source paths.
 - Optional local ONNX mean-pooled embeddings for the managed Chroma projection. Existing embedding providers and the disabled default are preserved.
 - Optional `now`, `context_entity_ids` and `per_entity_cap` keywords on `MemoryService.recall` for local calendar boundaries, verified name disambiguation and per-owner allocation.
 
 ### Changed
 
+- Distinguish calendar and rolling dates. Check project scope, environments and requested fields for prompt hits, look up exact identifiers early, and reduce lexical ranking work for common English and Chinese terms on both SQL backends.
 - Combine lexical, temporal and optional semantic evidence for automatic Atom recall. Apply entity limits after duplicate suppression and budget checks. Keep exact identifiers distinct and limit background reads after timeouts.
 - Filter explicit user withdrawals during extraction, prompt recall and indexing. New exact-statement cutoffs use namespace metadata without deleting raw history. Structured speaker metadata can disambiguate a quoted speaker during extraction.
 

@@ -3066,6 +3066,78 @@ def test_postgres_gc_isolates_namespaces(postgres_dsn: str) -> None:
 class TestRecallQuality:
     """Quality checks across actual SQL FTS, routing, provenance and lifecycle."""
 
+    @pytest.mark.parametrize(
+        "query,correct,conflict",
+        [
+            (
+                "Who owns ticket NET-754?",
+                "The owner of ticket NET-754 is Casey.",
+                "The owner of ticket NET-7540 is Terry.",
+            ),
+            ("Who owns PR #884?", "PR #884 was assigned to Toni.", "PR #8849 was assigned to Jo."),
+            ("Is v8.2.1 deployed?", "We deployed 8.2.1.", "We deployed v8.2.11."),
+            ("Is 8.2.1 deployed?", "We deployed v8.2.1.", "We deployed v8.2.11."),
+            ("端口4001归谁管理？", "端口4001由周工管理", "端口40010由朱工管理"),
+            ("工单号为872归谁？", "工单号为872由周工管理", "工单号为8720由朱工管理"),
+        ],
+    )
+    def test_exact_identifier_precedes_broad_keywords(
+        self, backend: Any, query: str, correct: str, conflict: str
+    ) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        backend.save_entity(_make_entity())
+        for key, text in [("other", conflict), ("right", correct)]:
+            backend.save_atom(_make_atom(id=key, assertion=text, verbatim_quote=text, search_terms=[]))
+        assert [s.source_id for s in MemoryService(memory).recall(query).snippets] == ["right"]
+
+    def test_unresolved_project_stays_visible_among_common_terms(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        backend.save_entity(_make_entity())
+        good = "Project Gannet requires a second reviewer before a production release."
+        backend.save_atom(_make_atom(id="target", assertion=good, verbatim_quote=good, search_terms=[]))
+        for i in range(26):
+            common = f"Production release approval checklist for other service {i}."
+            backend.save_atom(_make_atom(id=f"other-{i}", assertion=common, verbatim_quote=common, search_terms=[]))
+        result = MemoryService(memory).recall("What is the production release approval checklist for Gannet?")
+        assert [s.source_id for s in result.snippets] == ["target"]
+
+    def test_wide_lexical_queries_keep_old_rare_matches_and_source_fields(self, backend: Any) -> None:
+        from datetime import timedelta
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        older = _now() - timedelta(days=500)
+        backend.save_entity(_make_entity())
+        backend.save_entity(_make_entity(id="other", canonical_name="Other Service", aliases=[]))
+        for name, content, quote, keywords in [
+            ("terms", "early record", "plain", ["雪花测试"]),
+            ("quote", "another record", "压测的环境", []),
+            ("body", "蓝色审核工作台", "unrelated", []),
+            ("latin", "old interface roundtable", "plain", []),
+            ("miss", "no overlapping words", "nothing today", ["灰色"]),
+        ]:
+            backend.save_atom(
+                _make_atom(id=name, occurred_at=older, assertion=content, verbatim_quote=quote, search_terms=keywords)
+            )
+        backend.save_atom(_make_atom(id="gone", assertion="审核", deprecated_at=_now()))
+        backend.save_atom(_make_atom(id="elsewhere", entity_id="other", assertion="审核"))
+        extras = tuple(f"nohit{i}" for i in range(16))
+
+        def found(*words: str) -> set[str]:
+            return {a.id for a in memory.search_atom_terms((*words, *extras), entity_ids=["ent-1"])}
+
+        assert found() == set()
+        assert found("雪花", "审核", "压测") == {"terms", "body", "quote"}
+        assert found("雪花", "审核", "压测", "interface roundtable") == {"terms", "body", "quote", "latin"}
+        assert found("interface roundtable") == {"latin"}
+        assert found('a "quoted" phrase') == set()
+        assert not memory.search_atom_terms(
+            ("雪花", "审核", "压测", *extras), entity_ids=["ent-1"], start=older + timedelta(days=1)
+        )
+
     def test_ambiguous_owner_requires_one_matching_participant_even_with_warm_cache(self, backend: Any) -> None:
         from octop_memory.pipeline.recall import recall_for_prompt
         from octop_memory.pipeline.recall.cache import RecallCache
@@ -3349,3 +3421,107 @@ class TestRecallQuality:
         )
         policies = backend.recall_origins([original.id, "b", "c", "w"])
         assert {k for k, p in policies.items() if p.withdrawn} == {original.id, "w"}
+
+
+class TestHistoryEvidence:
+    """Original dialogue is available only through an explicit tool invocation."""
+
+    def test_role_path_relevance_and_thread_scope(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        text = ("introduction " * 52) + "The cobalt migration plan used a graphite label."
+        backend.save_raw_batch(
+            [
+                _make_raw(id="weak", content="We discussed a migration.", session_id="old-1"),
+                _make_raw(
+                    id="best",
+                    event_type="assistant_message",
+                    payload={"role": "assistant"},
+                    content=text,
+                    session_id="old-2",
+                ),
+                _make_raw(id="current", content="cobalt migration", thread_id="new"),
+                _make_raw(id="session", content="cobalt migration", session_id="now"),
+            ]
+        )
+        query = "Can you remind me of the cobalt migration?"
+        assert not service.recall(query).snippets
+        hits = service.search(query, corpus="evidence", thread_id="new", session_id="now")["hits"]
+        assert [h["source_id"] for h in hits] == ["best", "weak"]
+        hit = hits[0]
+        assert hit["role_hint"] == "assistant" and hit["layer"] == "raw"
+        assert hit["path"].startswith("raw/") and hit["path"].endswith("/best.md")
+        assert "graphite" in hit["snippet"] and len(hit["snippet"]) <= 360
+        assert hit["snippet"] in service.get(hit["path"])["excerpt"]
+        assert service.search(query, corpus="evidence", thread_id="new", session_id="now", max_results=1)["hits"] == [
+            hit
+        ]
+        assert not memory.list_atoms()
+
+    def test_evidence_respects_storage_policy_and_exclusions(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.application.runtime import MemoryRuntime
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        backend.save_raw_batch(
+            [
+                _make_raw(id="valid", content="Azure is an old label."),
+                _make_raw(id="tool", content="Azure", event_type="tool_result"),
+                _make_raw(id="hidden", content="Azure", payload={"manual_document_evidence": True}),
+                _make_raw(
+                    id="error",
+                    content="Azure",
+                    event_type="assistant_message",
+                    payload={"role": "assistant", "octop_runtime_error": True},
+                ),
+            ]
+        )
+        service = MemoryService(memory)
+        assert [h["source_id"] for h in service.search("Azure", corpus="evidence")["hits"]] == ["valid"]
+        for config in [
+            {"recall": {"raw_policy": "never"}},
+            {"recall": {"host_files_policy": "only"}},
+            {"privacy": {"store_raw_content": False}},
+        ]:
+            blocked = MemoryService(memory, config=config).search("Azure", corpus="evidence")
+            assert not blocked["hits"] and blocked["empty_reason"] == "raw_disabled"
+        runtime = MemoryRuntime(memory)
+        assert not runtime.memory_search({"query": "Azure", "corpus": "evidence", "atomOnly": True})["hits"]
+        with pytest.raises(ValueError, match="unknown corpus"):
+            MemoryRuntime(memory, config={"recall": {"default_corpus": "evidence"}}).memory_search({"query": "Azure"})
+        strict = MemoryService(memory, config={"recall": {"min_token_coverage": 1}})
+        assert not strict.search("Azure chocolate", corpus="evidence")["hits"]
+
+    def test_withdrawal_and_exact_identifiers(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        start = _now()
+        backend.save_raw_batch(
+            [
+                _make_raw(id="old", content="The canary label was teal.", timestamp=start),
+                _make_raw(
+                    id="control",
+                    session_id="later",
+                    content="Forget that the canary label was teal.",
+                    timestamp=start + timedelta(seconds=1),
+                ),
+                _make_raw(id="ticket", content="Customer ticket INV-731 needs review."),
+            ]
+        )
+        assert not service.search("canary", corpus="evidence")["hits"]
+        assert not service.search("Forget about ticket INV-731", corpus="evidence")["hits"]
+        assert not service.search("What about ticket INV-73?", corpus="evidence")["hits"]
+        assert service.search("What about ticket INV-731?", corpus="evidence")["total"] == 1
+
+    def test_chinese_turns_keep_their_original_role(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        backend.save_raw(_make_raw(id="meeting", content="昨天会议讨论了仓库搬迁和雨季运输的备用方案。"))
+        hits = service.search("仓库搬迁有什么备用方案？", corpus="evidence")["hits"]
+        assert [h["source_id"] for h in hits] == ["meeting"]
+        assert hits[0]["role_hint"] == "user"

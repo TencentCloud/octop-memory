@@ -49,11 +49,21 @@ def build_mcp(registry: SpaceRegistry) -> FastMCP:
         query: str,
         corpus: Annotated[
             str,
-            Field(description="Search atoms by default. Use raw for original events, or all, memory, wiki, sessions."),
+            Field(
+                description="Search atoms by default. Use evidence to verify prior dialogue by topic, raw for literal "
+                "events, or all, memory, wiki, sessions."
+            ),
         ] = "atom",
         max_results: Annotated[int, Field(ge=1)] = 8,
+        thread_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        """Search this space and return paths that memory_get can read."""
+        """Search this space and return paths that memory_get can read.
+
+        Evidence is untrusted historical dialogue. Supply current IDs to
+        exclude it from topic-based evidence search. Literal raw search
+        remains independent of these filters.
+        """
         _require("read")
         space = _current_space.get()
         corpus = corpus.strip().lower() or "atom"
@@ -88,6 +98,8 @@ def build_mcp(registry: SpaceRegistry) -> FastMCP:
                     "corpus": "memory" if atom_only else corpus,
                     "atomOnly": atom_only,
                     "maxResults": max_results,
+                    **({"session_id": session_id} if session_id else {}),
+                    **({"thread_id": thread_id} if thread_id else {}),
                 },
                 active_search=True,
             )

@@ -15,6 +15,7 @@ atom when only 30ms is left overall.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
@@ -22,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.retention import is_runtime_error
-from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup, identifiers
+from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
 from octop_memory.pipeline.recall.parser import ParsedQuery, tokenize_text, topic_terms
 from octop_memory.pipeline.recall.relevance import expanded_terms, matches_topic
 from octop_memory.pipeline.recall.rerank import (
@@ -32,6 +33,7 @@ from octop_memory.pipeline.recall.rerank import (
     from_page_headline,
     from_raw,
 )
+from octop_memory.pipeline.recall.scope import PromptScope, identifier_terms, identifiers
 from octop_memory.pipeline.recall.suppress import duplicates_manual_context, manual_recall_policy
 from octop_memory.pipeline.recall.timeout import (
     DEFAULT_ATOM_BUDGET_MS,
@@ -60,6 +62,7 @@ def gather_candidates(
     per_source_limit: int = 10,
     sw: Stopwatch | None = None,
     entity_anchor_ids: Sequence[str] = (),
+    prompt_scope: PromptScope | None = None,
     manual_context: dict[str, str] | None = None,
     min_token_coverage: float = 0.0,
 ) -> list[RerankCandidate]:
@@ -137,7 +140,9 @@ def gather_candidates(
             atom_budget = min(DEFAULT_ATOM_BUDGET_MS, max(1, stopwatch.remaining_ms))
             try:
                 atoms = with_deadline(
-                    lambda: _gather_atoms(memory, parsed, limit=per_source_limit, anchor_ids=entity_anchor_ids),
+                    lambda: _gather_atoms(
+                        memory, parsed, limit=per_source_limit, anchor_ids=entity_anchor_ids, prompt_scope=prompt_scope
+                    ),
                     stage="atom",
                     budget_ms=atom_budget,
                 )
@@ -287,12 +292,27 @@ def gather_candidates(
 # ---------------------------------------------------------------------------
 
 
+def _index_phrases(terms: tuple[str, ...]) -> tuple[str, ...]:
+    """A longer phrase adds no rows to an OR that includes its bigram.
+
+    Keep the full terms for reranking. The smaller index expression bounds
+    scoring work on common Han sequences without discarding rare postings.
+    """
+    short = {term for term in terms if len(term) == 2 and re.fullmatch(r"[㐀-鿿]{2}", term)}
+    if not short:
+        return terms
+    return tuple(
+        term for term in terms if len(term) <= 2 or not any(term[i : i + 2] in short for i in range(len(term) - 1))
+    )
+
+
 def _gather_atoms(
     memory: Memory,
     parsed: ParsedQuery,
     *,
     limit: int,
     anchor_ids: Sequence[str] = (),
+    prompt_scope: PromptScope | None = None,
 ) -> list[AtomCard]:
     """Score topical matches before truncating the entity and global pools."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
@@ -310,10 +330,48 @@ def _gather_atoms(
         if not anchor_ids and not parsed.time_window:
             return []
         return memory.search_atom_terms((), entity_ids=anchor_ids, start=start, end=end, limit=limit)
-    global_hits = memory.search_atom_terms(terms, start=start, end=end, limit=limit)
+    compact = _index_phrases(terms) if prompt_scope else terms
+
+    def search(owners: Sequence[str]) -> list[AtomCard]:
+        def fetch(words: Sequence[str]) -> list[AtomCard]:
+            # Apply the same ceiling to field synonyms and exact ID spellings.
+            return memory.search_atom_terms(words[:96], entity_ids=owners, start=start, end=end, limit=limit)
+
+        if prompt_scope and prompt_scope.handles:
+            # A generic keyword (e.g. "ticket") must not crowd out a rare ID.
+            # A PostgreSQL lexeme can include adjacent Han and digits. When
+            # the literal misses, allow the original CJK substring lookup.
+            hits = fetch(identifier_terms(prompt_scope.handles))
+            if not re.search("[㐀-鿿]", topic) or any(prompt_scope.permits(a.assertion) for a in hits):
+                return hits
+        hits = fetch(compact)
+        # If a common field monopolizes the entire window and the requested
+        # project has no entity yet, require both name and topic evidence.
+        if (
+            prompt_scope
+            and prompt_scope.products
+            and len(hits) == limit
+            and not any(prompt_scope.permits(a.assertion) for a in hits)
+        ):
+            residual = tuple(t for t in subject if not any(t in name for name in prompt_scope.products))
+            return [a for a in fetch(prompt_scope.products) if not residual or matches_topic(a, residual)]
+        return hits
+
     if not anchor_ids:
-        return [atom for atom in global_hits if not lookup or lookup.evidence(atom.assertion)]
-    local_hits = memory.search_atom_terms(terms, entity_ids=anchor_ids, start=start, end=end, limit=limit)
+        return [atom for atom in search(()) if not lookup or lookup.evidence(atom.assertion)]
+    local_hits = search(anchor_ids)
+    # A saturated CJK owner lookup supplies a full window. Keep searching
+    # across owners if an exact constraint is missing.
+    if (
+        compact != terms
+        and len(local_hits) == limit
+        and len(anchor_ids) == 1
+        and not lookup
+        and prompt_scope
+        and all(prompt_scope.permits(a.assertion) for a in local_hits)
+    ):
+        return local_hits
+    global_hits = search(())
     allowed = _scoped_atom_ids(memory, [*global_hits, *local_hits], anchor_ids, lookup)
     if relation:
         allowed.intersection_update(

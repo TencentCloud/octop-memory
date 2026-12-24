@@ -60,6 +60,7 @@ class MemoryService:
     supports_recall_time = True
     supports_recall_entity_context = True
     supports_recall_entity_cap = True
+    supports_evidence_search = True
     supports_extraction_rules = True
     supports_adaptive_extraction = True
     supports_memory_reasoning = True
@@ -184,8 +185,14 @@ class MemoryService:
         max_results: int = 5,
         corpus: str = "all",
         thread_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Multi-source search for the ``memory_search`` tool.
+
+        Pass ``corpus="evidence"`` explicitly to look up original dialogue.
+        Supply the current thread and session IDs to exclude both. Results
+        are source excerpts, including assistant statements that may be
+        incorrect. They never become formal memory through this operation.
 
         Returns the documented hit payload::
 
@@ -194,7 +201,13 @@ class MemoryService:
              "total": int, "empty_reason": str | None}
         """
         return self._runtime.memory_search(
-            {"query": query, "maxResults": max_results, "corpus": corpus, "thread_id": thread_id}
+            {
+                "query": query,
+                "maxResults": max_results,
+                "corpus": corpus,
+                "thread_id": thread_id,
+                **({"session_id": session_id} if session_id else {}),
+            }
         )
 
     def get(self, path: str, *, start: int | None = None, lines: int | None = None) -> dict[str, Any]:

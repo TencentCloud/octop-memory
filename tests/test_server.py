@@ -418,6 +418,12 @@ def test_mcp_search_corpora_and_paginated_get(backend, control, tmp_path, reques
         assert [hit["layer"] for hit in raw["hits"]] == ["raw"]
         captured = _mcp_call(client, reader, "memory_search", query="slate", corpus="raw")
         assert captured["hits"][0]["snippet"] == raw_text
+        evidence = _mcp_call(
+            client, reader, "memory_search", query="What label was used at the cobalt meeting?", corpus="evidence"
+        )
+        assert evidence["hits"][0]["source_id"] == captured["hits"][0]["source_id"]
+        assert evidence["hits"][0]["layer"] == "raw"
+        assert raw_text in _mcp_call(client, reader, "memory_get", path=evidence["hits"][0]["path"])["content"]
         raw_doc = _mcp_call(client, reader, "memory_get", path=captured["hits"][0]["path"])
         assert raw_text in raw_doc["content"]
 

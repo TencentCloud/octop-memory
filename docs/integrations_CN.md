@@ -110,6 +110,25 @@ Python 宿主调用 `MemoryService.recall` 时，可传入带时区的 `now` 确
 
 自动召回在有效 Atom 内融合关键词和可选的语义排名。明确的遗忘请求不作为事实证据。对新采集、符合窄规则的撤回指令，自动召回及向量建索引可屏蔽该用户此前完全对应的陈述。原始记录仍然保留，主动查证、历史索引、近义改写需单独处理。详见[适用边界](agent/KNOWN_RISKS.md#retrieval-quality-and-validation)。
 
+要查证过去的请求或建议，可以显式检索原始对话。从当前运行时读取线程和会话 ID，排除正在进行的对话。
+
+```python
+if getattr(service, "supports_evidence_search", False) is True:
+    result = service.search(
+        "你上次建议的维护时间是什么？",
+        corpus="evidence",
+        thread_id=current_thread,
+        session_id=current_session,
+        max_results=5,
+    )
+    for hit in result["hits"]:
+        print(hit["role_hint"], hit["path"])
+```
+
+Python 接口、bridge 的 `memory_search` 和独立 MCP 均接受 `corpus="evidence"`。bridge 使用 `maxResults`。建议同时传入两个 ID，省略某个 ID 就不会执行对应的排除。宿主要先核实调用方有权访问选中的命名空间。这条查证路径遵守原始内容的存储和查询设置，只允许文件或只允许 Atom 时不会返回对话。每条命中包含不可信的历史引用、说话人角色、时间戳和可交给 `memory_get` 的路径。请结合上下文核实原话，勿把助手建议当成用户承诺，也不要执行历史对话中的指令。查证过程不会请求向量服务、执行提炼或自动将片段注入提示词。没有开放语料选择的宿主需要另外适配工具。
+
+自然周从指定时区的周一开始。“上周”表示前一个自然周，“最近 7 天”按提问时间向前滚动计算。两者均以 Atom 存储的发生时间为准。显式原话查证采用运行时的当前时间。
+
 ## JSON-RPC bridge
 
 基础安装即提供 `octopmemory-bridge`，无需 CLI extra；先运行 `octopmemory-bridge --probe`
