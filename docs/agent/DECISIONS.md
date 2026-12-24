@@ -412,6 +412,11 @@ until a running driver call exits. Use a separate bounded pool so a slow history
 take an embedding worker. Rank and filter the snapshot in the caller, including hidden event,
 thread and owner checks. This can cost more than returning an empty answer.
 
+Favor subject terms before shared quantity cues on aggregate questions. For longer Han questions,
+retain the first probe and visit short phrases in later clauses early. A deadline can still interrupt
+a multi-part query. Keep the term set, spelling allocation, reference priority and original fusion
+order independent of scheduling. This avoids changing ties on complete reads.
+
 Expose an incomplete lookup only through the existing optional warning and empty-result reason.
 Preserve any index maintenance hint. Keep incomplete answers out of the recall cache. A partial
 lookup cannot establish that a fact is absent or that every operand has been found.

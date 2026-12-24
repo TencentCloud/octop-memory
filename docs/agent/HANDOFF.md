@@ -24,7 +24,18 @@ and the number of requests are unchanged. The 142 focused checks passed on SQLit
 including the service total, mixed batches and cursor retries. Replaying 2,661 archived candidate
 records with a fixed client and fixed promotion IDs preserved both sets of 1,527 rendered results.
 Two PostgreSQL history searches missed late terms in a loaded full run. All 107 related tests
-passed on rerun. Check partial results under a short deadline before integration.
+passed on rerun. The full gate passed 2,286 tests (11 skipped).
+
+**Partial history search.** ⚠️ Recall/write path change. A cost question used to look up the
+verb before its second expense. A Han preamble could consume nearly every raw read. The
+`multi_source.py` schedule now prioritizes distinct subjects under the same raw deadline.
+Completed batches still use their original fusion order. Automatic Atom retrieval is unchanged.
+All six two-probe checks failed before the fix. Afterward 129 focused checks passed, including
+SQLite and PostgreSQL interruption and full-order tests. A fixture with 3 or 6 ms extra delay
+per query retained both amounts or the requested phrase across 60 searches. A timeout remains
+partial even when the expected results appear. Keep the warning visible. In the four raw replay
+sets, all 3,406 ordered responses matched the parent. The full gate passed 2,296 tests with
+11 optional or platform-specific skips. Check the host integration before release.
 
 **Earlier integration checks (before the combined candidate).**
 

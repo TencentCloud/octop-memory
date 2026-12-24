@@ -17,7 +17,6 @@ import logging
 import math
 import re
 import time
-from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -568,6 +567,24 @@ def _raw_terms(terms: tuple[str, ...], topic: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys((*words, *pairs, *terms)))[:24]
 
 
+def _literal_schedule(tokens: tuple[str, ...], topic: str, aggregate: AggregateQuery | None) -> tuple[str, ...]:
+    """Front-load different subjects without changing the admitted terms or their ranking."""
+    if aggregate:
+        return tuple(sorted(tokens, key=aggregate.is_quantity_cue))
+    if len(tokens) < 4 or not re.search(r"[㐀-鿿]", topic):
+        return tokens
+    # Long Han questions often put the actual subject after a preamble.
+    # Visit the middle of each clause, starting at the end, before filling
+    # in overlapping pairs. Preserve the first probe and the original cap.
+    anchors = dict.fromkeys(tokens[:1])
+    available = set(tokens)
+    for clause in reversed(re.findall(r"[㐀-鿿]{2,}", topic)):
+        pairs = [clause[i : i + 2] for i in range(len(clause) - 1) if clause[i : i + 2] in available]
+        if pairs:
+            anchors[pairs[len(pairs) // 2]] = None
+    return tuple(dict.fromkeys((*anchors, *tokens)))
+
+
 @dataclass(frozen=True, slots=True)
 class _RawProbe:
     token: str
@@ -575,6 +592,7 @@ class _RawProbe:
     weight: float
     events: list[RawEvent]
     scoped_name: re.Pattern[str] | None
+    order: int
 
 
 def _raw_probes(
@@ -609,44 +627,61 @@ def _raw_probes(
     depth = min(limit, 32)
     # Exact probes always run first. Use spare slots only for sparse
     # multiword queries. A derived spelling contributes less than a literal.
-    probes = OrderedDict.fromkeys(terms if refs else _raw_terms(terms, topic), 1.0)
-    stems: dict[str, str] = {}
-    remaining = max(0, 16 - len(probes))
-    # The topical parser may strip the question down to one verb.
-    # Keep literal single-word lookups exact.
-    natural_query = len(terms) > 1 or len(parsed.raw_tokens) > 1
-    while probes:
-        # Owner resolution and a failed driver call can also consume the budget.
+    exact = tuple(dict.fromkeys(terms if refs else _raw_terms(terms, topic)))
+    positions = {term: i for i, term in enumerate(exact)}
+    schedule = exact if refs else _literal_schedule(exact, topic, aggregate)
+
+    def lookup(token: str, stem: str, boost: float) -> _RawProbe | None:
+        # Owner resolution and failed driver calls also consume time.
         if time.monotonic() >= deadline:
-            return
-        token, boost = probes.popitem(last=False)
+            raise TimeoutError
         try:
             events = memory.search_raw(token, limit=depth)
         except TimeoutError:
             raise
         except DRIVER_ERRORS as exc:
             _log.warning("recall raw search failed for token %r: %s", token, exc, exc_info=True)
-            continue
+            return None
         if aggregate and (scope or hidden):
             # Ineligible rows must not displace other sessions in the diversity pass.
             events = [
                 e for e in events if e.id not in hidden and e.session_id not in scope and e.thread_id not in scope
             ]
-        # A frequent plural in advice can hide individual reports using the singular.
-        plural = aggregate and token.endswith("s") and term_weight(token) == 1.0
-        if not refs and boost == 1.0 and (len(events) < 4 or plural) and natural_query:
-            alternatives = _inflections(token)
-            if aggregate and "-" in token:
-                alternatives = tuple(part for part in token.split("-") if len(part) > 2)
-            for alt in alternatives:
-                if remaining > 0 and alt not in terms and alt not in probes:
-                    probes[alt] = 0.7
-                    stems[alt] = token
-                    remaining -= 1
         weight = boost * math.log1p(depth / (1 + len(events)))
         if aggregate:
             weight *= term_weight(token)
-        yield _RawProbe(token, stems.get(token, token), weight, events, scoped_name)
+        return _RawProbe(token, stem, weight, events, scoped_name, positions.get(token, len(exact)))
+
+    expandable: set[str] = set()
+    for token in schedule:
+        batch = lookup(token, token, 1.0)
+        if batch is None:
+            continue
+        # A frequent plural in advice can hide individual reports using the singular.
+        plural = aggregate and token.endswith("s") and term_weight(token) == 1.0
+        if len(batch.events) < 4 or plural:
+            expandable.add(token)
+        yield batch
+
+    # Allocate scarce spelling slots in the original order. Keep single-word lookups exact.
+    if refs or (len(terms) == 1 and len(parsed.raw_tokens) <= 1):
+        return
+    used = set(exact)
+    for token in exact:
+        if token not in expandable:
+            continue
+        alternatives = _inflections(token)
+        if aggregate and "-" in token:
+            alternatives = tuple(part for part in token.split("-") if len(part) > 2)
+        for alt in alternatives:
+            if len(used) >= 16:
+                return
+            if alt in terms or alt in used:
+                continue
+            used.add(alt)
+            batch = lookup(alt, token, 0.7)
+            if batch is not None:
+                yield batch
 
 
 def _rank_raw_probes(
@@ -676,7 +711,8 @@ def _rank_raw_probes(
         r"\b(?:did|would|have) you (?:recommend|suggest|estimate|quote|budget)\b", parsed.text, re.I
     ):
         asks_assistant = True
-    for batch in batches:
+    # Execution order only affects which terms fit before interruption, never tie breaks.
+    for batch in sorted(batches, key=lambda item: item.order):
         events, weight, scoped_name = batch.events, batch.weight, batch.scoped_name
         if events:
             weights[batch.token] = weight

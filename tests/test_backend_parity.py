@@ -3517,6 +3517,79 @@ class TestIncompleteSearch:
 
         return MemoryService(Memory(namespace="timeouts", backend=backend))
 
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("还有一件事我想请你帮忙回想一下前面说过的内容，灰度清单呢？", ("灰度清单已经更新",)),
+            ("我们前几天讨论过不少事情，后来又改了几轮，那次成本核算放在哪？", ("成本核算放在财务目录",)),
+            (
+                "How much did I spend on hosting and backups in total?",
+                ("I paid $42 for hosting.", "I paid $18 for backups."),
+            ),
+        ],
+    )
+    def test_first_probes_cover_distinct_subjects(self, service, monkeypatch, query, expected):
+        from octop_memory.pipeline.recall import multi_source
+
+        memory = service.memory
+        targets = {
+            memory.add_raw(content, event_type="user_message", session_id=str(i)).id
+            for i, content in enumerate(expected)
+        }
+        memory.add_raw("How much did you spend in total?", event_type="assistant_message")
+        read = memory.search_raw
+        calls = []
+
+        def two_results(token, *, limit):
+            calls.append(token)
+            if len(calls) > 2:
+                raise TimeoutError("simulated interruption")
+            return read(token, limit=limit)
+
+        # Exercise the interruption deterministically, independently of CPU load.
+        monkeypatch.setattr(multi_source, "DEFAULT_RAW_BUDGET_MS", 140)
+        monkeypatch.setattr(memory, "search_raw", two_results)
+        result = service.search(query, max_results=len(targets))
+        assert len(calls) == 3 and "incomplete" in result["warning"]
+        assert {hit["source_id"] for hit in result["hits"]} == targets
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "How much did I spend on lodging, reservations, tours and taxis in total?",
+            "能再回忆一下接下来安排吗，重点讲讲设备报销清单。",
+        ],
+    )
+    def test_complete_search_retains_term_set_and_ranking(self, service, monkeypatch, query):
+        from octop_memory.pipeline.recall import multi_source
+
+        memory = service.memory
+        for text in ("I spend $80.", "Lodging was $24.", "Tour cost $2.", "安排在周五。", "设备报销在清单上。"):
+            memory.add_raw(text, event_type="user_message")
+        read = memory.search_raw
+        calls = []
+
+        def observe(token, *, limit):
+            calls.append(token)
+            return read(token, limit=limit)
+
+        monkeypatch.setattr(multi_source, "DEFAULT_RAW_BUDGET_MS", 150)
+        monkeypatch.setattr(memory, "search_raw", observe)
+
+        def lookup():
+            calls.clear()
+            result = service.search(query)
+            assert result["hits"] and "warning" not in result
+            return list(calls), [(hit["source_id"], hit["snippet"]) for hit in result["hits"]]
+
+        scheduled, actual = lookup()
+        monkeypatch.setattr(multi_source, "_literal_schedule", lambda tokens, *_: tokens)
+        original, expected = lookup()
+        assert scheduled != original
+        assert len(scheduled) <= (16 if query.isascii() else 24)
+        assert sorted(original) == sorted(scheduled)
+        assert actual == expected
+
     def test_slow_term_preserves_only_finished_evidence(self, service, monkeypatch):
         from octop_memory.pipeline.recall import multi_source
 

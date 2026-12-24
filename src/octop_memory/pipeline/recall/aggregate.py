@@ -76,6 +76,16 @@ class AggregateQuery:
     estimates: bool
     units: tuple[re.Pattern[str], ...]
 
+    @staticmethod
+    def is_quantity_cue(token: str) -> bool:
+        """Look up subjects before the cost, distance and duration cues they have in common."""
+        return bool(
+            _GENERIC.fullmatch(token)
+            or _COST.fullmatch(token)
+            or _DISTANCE.fullmatch(token)
+            or _DURATION.fullmatch(token)
+        )
+
     def unrelated_setting(self, text: str) -> bool:
         """A port or version alone does not answer a request for measured quantities."""
         if not self.units or not _SETTING.search(text):

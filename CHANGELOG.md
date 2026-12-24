@@ -19,6 +19,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
+- Look up separate subjects early in explicit history searches for totals and long Chinese questions. Preserve complete rankings and flag interrupted results.
 - Include inconclusive alias lookups and handled client errors in promotion and extraction `llm_calls`. This corrects reporting without adding requests or changing promotion decisions.
 - Match regular English `-es` variants such as `switch` and `switches` in both directions.
 - Track project switches and field follow-ups within a thread. Attribute facts from multiple named owners in the prompt, including equal values. Respect explicit current-message-only wording.
