@@ -136,6 +136,17 @@ class TestMemorySearch:
         assert resp["result"]["hits"] == []
         assert resp["result"]["empty_reason"] == "no_matches"
 
+    def test_incomplete_search_warning_excludes_auto_prefetch(self, bridge: Bridge, monkeypatch) -> None:
+        from octop_memory.pipeline.recall import multi_source
+
+        monkeypatch.setattr(multi_source, "collect_raw", lambda *_args, **_kw: ([], False))
+        request = {"jsonrpc": "2.0", "id": 1, "method": "memory_search", "params": {"query": "orchid"}}
+        result = bridge.handle(request)["result"]
+        assert result["hits"] == [] and result["warning"] == result["empty_reason"]
+        assert "timed out" in result["warning"]
+        auto = bridge.handle({**request, "params": {"query": "orchid", "atomOnly": True}})["result"]
+        assert auto == {"hits": [], "total": 0, "empty_reason": "no_matches"}
+
     def test_finds_raw_event(self, bridge: Bridge, memory: Memory) -> None:
         # Use enough content that the recall layer doesn't skip it.
         memory.add_raw_batch(

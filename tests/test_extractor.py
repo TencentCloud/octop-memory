@@ -605,3 +605,56 @@ def test_budget_growth_shares_json_repair_allowance() -> None:
 
     result = CandidateExtractor(llm=Client(), max_retries=1).extract([_make_event("e", "short")])
     assert result.llm_calls == 2 and "parse failed" in (result.failure_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("speaker", "is_owner"),
+    [
+        ({"name": "Riley", "entity_type": "Person"}, False),
+        ({"name": "RILEY", "entity_type": "Person", "role": "participant"}, False),
+        ({"name": "Riley", "entity_type": "User"}, True),
+        ({"name": "Riley", "entity_type": "Person", "role": "owner"}, True),
+        ({"name": "Another", "entity_type": "Person"}, True),
+        ({"name": "Riley"}, True),
+        ("Riley", True),
+        (None, True),
+    ],
+)
+def test_named_transcript_speaker_corrects_legacy_user_role(speaker: object, is_owner: bool) -> None:
+    event = _make_event("raw-1", "Riley: I am a bus driver.")
+    if speaker is not None:
+        event.payload["speaker"] = speaker
+    client = MockLLMClient(
+        default_response=_candidate_payload(
+            subject={"name": "Riley", "entity_type": "User"},
+            verbatim_quote="I am a bus driver.",
+            assertion="Riley is a bus driver.",
+        )
+    )
+    item = CandidateExtractor(llm=client).extract([event]).candidates[0]
+    assert item.subject_entity_type == "Person" and item.subject_is_owner is is_owner
+    assert item.subject_name == "Riley" and item.target_entity_id is None
+
+
+def test_speaker_projection_excludes_private_payload_and_unknown_roles() -> None:
+    from octop_memory.pipeline.extractor import _serialize_events_for_prompt
+
+    event = _make_event("raw-1", "I work at a library.")
+    event.payload = {"speaker": {"name": "Riley", "entity_type": "Person", "id": "private-id"}, "token": "secret"}
+    projected = json.loads(_serialize_events_for_prompt([event]))[0]
+    assert projected["speaker"] == {"name": "Riley", "entity_type": "Person", "role": "participant"}
+    assert "secret" not in str(projected) and "private-id" not in str(projected)
+    for unknown in ("Person", {"entity_type": [], "name": "Riley"}, {"entity_type": "Project", "name": "Riley"}):
+        event.payload["speaker"] = unknown
+        assert "speaker" not in json.loads(_serialize_events_for_prompt([event]))[0]
+
+
+def test_transcript_metadata_cannot_reassign_the_account_or_an_unverified_quote() -> None:
+    event = _make_event("raw-1", "Riley: I am a bus driver.")
+    for subject, quote in [("User", "I am a bus driver."), ("Riley", "I am a pilot.")]:
+        event.payload["speaker"] = {"name": subject, "entity_type": "Person"}
+        client = MockLLMClient(
+            default_response=_candidate_payload(subject={"name": subject, "entity_type": "User"}, verbatim_quote=quote)
+        )
+        candidate = CandidateExtractor(llm=client).extract([event]).candidates[0]
+        assert candidate.subject_entity_type == "Person" and candidate.subject_is_owner

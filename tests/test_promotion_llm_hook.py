@@ -251,7 +251,8 @@ def test_model_suggestion_requires_explicit_approval(memory: Memory) -> None:
     assert len(memory.list_entities(entity_type="Project")) == 1
 
 
-def test_hook_uncertain_falls_through_to_new_entity(memory: Memory) -> None:
+@pytest.mark.parametrize("reply", ['{"entity_id": null}', '{"entity_id": "unlisted"}', "not JSON"])
+def test_hook_uncertain_falls_through_to_new_entity(memory: Memory, reply: str) -> None:
     """Hook returns None → rule path keeps its tentative answer (new entity)."""
     from octop_memory.pipeline.promotion import PromotionWorker
 
@@ -263,10 +264,11 @@ def test_hook_uncertain_falls_through_to_new_entity(memory: Memory) -> None:
 
     PromotionWorker(memory).promote([c1])  # type: ignore[arg-type]
 
-    llm = MockLLMClient(default_response='{"entity_id": null}')
+    llm = MockLLMClient(default_response=reply)
     hook = ModelEscalationHook(llm)
     result = PromotionWorker(memory, llm_hook=hook).promote([c2])  # type: ignore[arg-type]
 
+    assert result.llm_calls == len(llm.calls) == 1
     # Two distinct entities expected.
     assert result.promoted == 1
     entities = memory.list_entities(entity_type="Project")
@@ -278,7 +280,10 @@ def test_hook_failure_does_not_block_promotion(memory: Memory) -> None:
     from octop_memory.pipeline.promotion import PromotionWorker
 
     class _Boom:
+        calls = 0
+
         def call_llm(self, *a, **kw) -> str:
+            self.calls += 1
             raise LLMClientError("network down")
 
     ev = memory.add_raw(content="raw", event_type="user_message")
@@ -289,8 +294,10 @@ def test_hook_failure_does_not_block_promotion(memory: Memory) -> None:
 
     PromotionWorker(memory).promote([c1])  # type: ignore[arg-type]
 
-    hook = ModelEscalationHook(_Boom())  # type: ignore[arg-type]
+    client = _Boom()
+    hook = ModelEscalationHook(client)  # type: ignore[arg-type]
     result = PromotionWorker(memory, llm_hook=hook).promote([c2])  # type: ignore[arg-type]
     # Despite LLM error, c2 still got promoted (with a new entity).
     assert result.promoted == 1
-    assert result.llm_calls == 0
+    # The provider may have processed the request before the connection failed.
+    assert result.llm_calls == client.calls == 1

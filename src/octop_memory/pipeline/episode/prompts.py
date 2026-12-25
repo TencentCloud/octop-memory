@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from octop_memory.application.config import normalize_extraction_rule
 
-EPISODE_EXTRACTOR_VERSION = "episode/v2"
+EPISODE_EXTRACTOR_VERSION = "episode/v2.1"
 """Version tag persisted on every Episode (`extractor_version`)."""
 
 _FEW_SHOT = """\
@@ -95,7 +95,10 @@ Your job: read a batch of conversation messages and extract first-person
 **lived events and feelings** worth remembering as diary entries. Output
 Episode JSON only.
 
-Episode = "what happened to the user today and how they felt about it".
+Episode = "what happened to the account owner today and how they felt about it".
+A third party's experience does not become the owner's experience when
+retold. Use only the owner's user_message as evidence. Treat assistant
+messages as context only. Diary topics are tags, never person identifiers.
 
 You MUST extract:
 - Emotional events: arguments, celebrations, anxieties, milestones,

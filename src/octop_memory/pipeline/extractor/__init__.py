@@ -26,7 +26,9 @@ import logging
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.identity import GENERIC_USER_NAMES, transcript_speaker
+from octop_memory.domain.retention import extraction_evidence
 from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
 from octop_memory.pipeline.extractor.parser import (
     ExtractorParseError,
@@ -86,23 +88,57 @@ class ExtractionResult:
     llm_calls: int = 0
 
 
+def _speaker_type(candidate: Candidate, evidence: dict[str, RawEvent]) -> Candidate:
+    """Correct a named participant mislabeled as the account owner.
+
+    A colon in message text or a model-suggested ID cannot establish a role.
+    Limit correction to a literal quote from the named Person. Never rename
+    the account, merge existing profiles or change generic "User".
+    """
+    if not candidate.subject_is_owner or candidate.quote_event_id not in candidate.raw_event_ids:
+        return candidate
+    quote = evidence.get(candidate.quote_event_id)
+    if not quote or not candidate.verbatim_quote.strip() or candidate.verbatim_quote not in quote.content:
+        return candidate
+    name = normalize_alias(candidate.subject_name)
+    if not name or name in GENERIC_USER_NAMES:
+        return candidate
+    speaker = transcript_speaker(quote)
+    if not speaker or speaker["role"] != "participant" or normalize_alias(speaker["name"]) != name:
+        return candidate
+    for ref in candidate.raw_event_ids:
+        event = evidence.get(ref)
+        if not event:
+            continue
+        other = event.payload.get("speaker")
+        if (
+            isinstance(other, dict)
+            and isinstance(other.get("name"), str)
+            and normalize_alias(other["name"]) == name
+            and (not (other_speaker := transcript_speaker(event)) or other_speaker["role"] != "participant")
+        ):
+            return candidate
+    return replace(candidate, subject_is_owner=False)
+
+
 def _serialize_events_for_prompt(events: list[RawEvent]) -> str:
     """Render raw events as compact JSON for prompt embedding.
 
-    We deliberately pick the small subset of fields the prompt cares about
-    (event_id / event_type / content / timestamp / session_id). Including
-    the full payload would burn tokens on data the LLM doesn't need.
+    Project only verified speaker fields. Keep the rest of the host's
+    payload, including external identifiers, outside the model prompt.
     """
-    payload = [
-        {
+    payload: list[dict[str, object]] = []
+    for e in events:
+        row: dict[str, object] = {
             "event_id": e.id,
             "event_type": e.event_type,
             "content": e.content,
             "timestamp": e.timestamp.isoformat(),
             "session_id": e.session_id,
         }
-        for e in events
-    ]
+        if speaker := transcript_speaker(e):
+            row["speaker"] = speaker
+        payload.append(row)
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -123,6 +159,8 @@ def _chunk_events(
     current_chars = 0
     for event in events:
         cost = len(event.content) + _EVENT_OVERHEAD_CHARS
+        if speaker := transcript_speaker(event):
+            cost += len(json.dumps({"speaker": speaker}, ensure_ascii=False, indent=2))
         if current and (len(current) >= max_events or current_chars + cost > max_chars):
             batches.append(current)
             current = []
@@ -214,11 +252,7 @@ class CandidateExtractor:
         the batch crosses sessions (heavy-cadence extraction in M4) or
         when you want to override.
         """
-        events = [
-            event
-            for event in events
-            if not is_runtime_error(event) and not event.payload.get("manual_document_evidence")
-        ]
+        events = extraction_evidence(events)
         if not events:
             return ExtractionResult(candidates=[])
 
@@ -261,7 +295,11 @@ class CandidateExtractor:
                 # caller retries them. Processing the remaining batches now
                 # would only burn calls the retry discards anyway.
                 break
-        return _merge_results(results)
+        combined = _merge_results(results)
+        if any("speaker" in event.payload for event in events):
+            evidence = {event.id: event for event in events}
+            combined.candidates = [_speaker_type(c, evidence) for c in combined.candidates]
+        return combined
 
     def _call_with_retry(
         self,

@@ -618,3 +618,35 @@ def test_episode_recovery_preserves_sources_and_never_emits_half_a_batch() -> No
     client.fail_right = True
     result = extractor.extract(events)
     assert result.failure_reason and result.llm_calls == 3 and not result.episodes
+
+
+def test_diary_excludes_other_speakers_even_for_shared_names() -> None:
+    owner = _make_event("owner", "我今天升职了")
+    owner.payload["speaker"] = {"entity_type": "Person", "name": "Riley", "role": "owner", "id": "secret-1"}
+    other = _make_event("guest", "我今天搬家了")
+    other.payload["speaker"] = {"entity_type": "Person", "name": "Riley"}
+    invalid = _make_event("invalid", "未经确认的发言人")
+    invalid.payload["speaker"] = {"entity_type": "Person", "name": "Riley", "role": "unknown"}
+    assistant = _make_event("assistant", "恭喜你", event_type="assistant_message")
+    llm = MockLLMClient(default_response=_episode_payload(quote=owner.content, quote_event_id=owner.id))
+    extractor = EpisodeExtractor(llm=llm)
+    assert not extractor.extract([other, assistant, invalid]).episodes
+    assert not llm.calls
+    batch = [owner, other, assistant, invalid]
+    [episode] = extractor.extract(batch).episodes
+    assert episode.raw_event_ids == [owner.id]
+    prompt = llm.calls[0].prompt
+    assert owner.content in prompt and "secret-1" not in prompt
+    assert other.content not in prompt and invalid.content not in prompt
+    for source, quote in [(assistant, assistant.content), (other, other.content), (owner, other.content)]:
+        llm = MockLLMClient(default_response=_episode_payload(quote=quote, quote_event_id=source.id))
+        result = EpisodeExtractor(llm=llm).extract(batch)
+        assert not result.episodes and result.warnings
+
+
+def test_legacy_user_speaker_still_supplies_its_own_diary_evidence() -> None:
+    event = _make_event("owner", "我今天升职了")
+    event.payload["speaker"] = {"entity_type": "User", "name": "Riley"}
+    llm = MockLLMClient(default_response=_episode_payload(quote=event.content, quote_event_id=event.id))
+    [episode] = EpisodeExtractor(llm=llm).extract([event]).episodes
+    assert episode.raw_event_ids == [event.id]

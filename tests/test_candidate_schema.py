@@ -119,6 +119,7 @@ def test_candidate_field_count_locked() -> None:
         "quote_event_id",
         "subject_name",
         "subject_entity_type",
+        "subject_is_owner",
         "target_entity_id",
         "confidence",
         "importance",

@@ -24,11 +24,12 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
 from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.identity import GENERIC_USER_NAMES, UNASSIGNED_ENTITY_ID
 from octop_memory.pipeline.promotion.checks import (
     LLMEscalationHook,
     PromotionOutcome,
@@ -75,7 +76,8 @@ class PromotionResult:
 
     Counts are derived from ``decisions`` but pre-computed for
     convenience in tests / CLI summaries. ``llm_calls`` is the **total**
-    consumed by this batch (each candidate is capped at 1 individually).
+    number of hook calls attempted by this batch, including abstentions
+    and handled errors (at most one per candidate).
     """
 
     decisions: list[CandidateDecision] = field(default_factory=list)
@@ -204,6 +206,9 @@ class PromotionWorker:
                 return self._apply_drop(candidate, outcome)
             return self._apply_needs_review(candidate, outcome)
 
+        if candidate.target_entity_id == UNASSIGNED_ENTITY_ID:
+            return self._unassigned_write(candidate, approved=False)
+
         # ---- check 3: entity resolution -----------------------------
         entity_outcome = check_entity(
             candidate,
@@ -225,6 +230,7 @@ class PromotionWorker:
             entity_id = self._create_entity(
                 canonical_name=entity_outcome.new_entity_canonical_name or candidate.subject_name,
                 entity_type=entity_outcome.new_entity_type or candidate.subject_entity_type,
+                is_owner=candidate.subject_is_owner,
             )
         # ---- check 4: duplicate -------------------------------------
         outcome = check_duplicate(
@@ -256,6 +262,9 @@ class PromotionWorker:
     def replace_from_evidence(
         self, candidate: Candidate, target: AtomCard, *, actor: Literal["auto", "user"]
     ) -> CandidateDecision:
+        entity = self._memory.get_entity(target.entity_id)
+        if entity is None or entity.is_owner != candidate.subject_is_owner:
+            raise ValueError("the referenced memory has a different account role")
         outcome = PromotionOutcome(
             kind="promote",
             reason="Replace the previous value using new evidence",
@@ -266,44 +275,107 @@ class PromotionWorker:
             candidate, entity_id=target.entity_id, entity_outcome=outcome, actor=actor, supersede_atom_id=target.id
         )
 
+    def _unassigned_write(self, candidate: Candidate, *, approved: bool) -> CandidateDecision:
+        """Recognize a manual replay by provenance, never by the shared General label."""
+        key = UNASSIGNED_ENTITY_ID
+        raw = self._memory.get_raw(candidate.quote_event_id)
+        if (
+            candidate.target_entity_id == key
+            and candidate.subject_entity_type == "Fact"
+            and candidate.subject_name == "General"
+            and raw is not None
+            and raw.event_type == "manual"
+            and raw.content == candidate.assertion
+            and candidate.raw_event_ids == [raw.id]
+        ):
+            if raw.host == "manual" and candidate.extractor_version == "manual/v1":
+                # Never merge independent saves just because their text matches.
+                for atom in self._memory.list_atoms(entity_id=key, limit=200):
+                    if atom.quote_event_id == raw.id and atom.assertion == raw.content:
+                        outcome = PromotionOutcome(
+                            kind="merge", reason="replayed manual evidence", entity_id=key, matched_atom_id=atom.id
+                        )
+                        return self._apply_merge(candidate, outcome, actor="user" if approved else "rule")
+            elif (
+                approved
+                and raw.host == "manual_document"
+                and candidate.extractor_version == "manual-documents/v2"
+                and candidate.payload.get("manual_revision")
+                and raw.payload.get("revision") == candidate.payload["manual_revision"]
+                and isinstance(demoted := candidate.payload.get("demoted_atom_id"), str)
+                and (previous := self._memory.get_atom(demoted))
+                and previous.entity_id == key
+                and previous.deprecated_at is not None
+            ):
+                outcome = PromotionOutcome(kind="promote", reason="approved manual replacement", entity_id=key)
+                return self._apply_promote(candidate, entity_id=key, entity_outcome=outcome, actor="user")
+        # If the original is no longer live or outside the bounded scan, keep
+        # the draft for explicit resolution. Never revive retired evidence.
+        return self._apply_needs_review(
+            candidate, PromotionOutcome(kind="needs_review", reason="unverified unassigned evidence", entity_id=key)
+        )
+
     def _approve_one(self, candidate: Candidate, *, selected_id: str | None) -> CandidateDecision:
         """Force-promote after resolving the entity (and maybe superseding)."""
+        if (selected_id or candidate.target_entity_id) == UNASSIGNED_ENTITY_ID:
+            if candidate.target_entity_id != UNASSIGNED_ENTITY_ID:
+                raise ValueError("the unassigned anchor is not a selectable entity")
+            return self._unassigned_write(candidate, approved=True)
         # A reviewer's approval confirms the saved suggestion. Check its type
         # again and reject stale suggestions contradicted by a current exact name.
         if candidate.status == "conflict" and (target_id := candidate.payload.get("codex_target")):
             with self._memory.backend.transaction():
                 target_atom = self._memory.get_atom(target_id)
+                if target_atom and target_atom.deprecated_at is not None:
+                    raise ValueError("the referenced memory has since changed")
+                if target_atom and selected_id and selected_id != target_atom.entity_id:
+                    raise ValueError("selected entity does not own the referenced memory")
+                previous = self._memory.get_candidate(target_atom.candidate_id if target_atom else target_id)
+                if previous and previous.subject_is_owner != candidate.subject_is_owner:
+                    raise ValueError("the referenced fact has a different account role")
+                if candidate.subject_is_owner:
+                    resolution = check_entity(candidate, resolver=self._memory)
+                    if not selected_id and resolution.kind == "needs_review":
+                        # Retain the conflict and its link. A later explicit choice can resolve it.
+                        return CandidateDecision(candidate_id=candidate.id, outcome=resolution)
+                    if target_atom:
+                        owner = self._memory.get_entity(target_atom.entity_id)
+                        if not owner or not owner.is_owner or (selected_id or resolution.entity_id) != owner.id:
+                            raise ValueError("the referenced memory has a different owner")
+                        if selected_id and resolution.kind == "needs_review":
+                            candidate = replace(candidate, subject_name=owner.canonical_name)
                 if target_atom:
-                    if target_atom.deprecated_at is not None:
-                        raise ValueError("the referenced memory has since changed")
                     return self.replace_from_evidence(candidate, target_atom, actor="user")
-                if not self._memory.backend.retire_codex_draft(target_id, candidate.id):
+                # Retire a draft only if the new fact actually took its place.
+                payload = {key: value for key, value in candidate.payload.items() if key != "codex_target"}
+                result = self._approve_one(replace(candidate, payload=payload), selected_id=selected_id)
+                if result.outcome.kind in ("promote", "merge") and not self._memory.backend.retire_codex_draft(
+                    target_id, candidate.id
+                ):
                     raise ValueError("the referenced draft has since changed")
-                # The reviewer approves the new draft in the same transaction.
-                candidate.payload.pop("codex_target")
-                try:
-                    return self._approve_one(candidate, selected_id=selected_id)
-                finally:
-                    candidate.payload["codex_target"] = target_id
+                return result
         entity_outcome = check_entity(candidate, resolver=self._memory)
         target_id = selected_id or candidate.target_entity_id
         target = self._memory.get_entity(target_id) if target_id else None
-        if selected_id and (target is None or target.entity_type != candidate.subject_entity_type):
-            raise ValueError("selected entity must exist and match the candidate type")
-        if (
-            target is not None
-            and target.entity_type == candidate.subject_entity_type
-            and (
-                selected_id
-                or (entity_outcome.kind == "needs_review" and not candidate.subject_name.strip())
-                or (
-                    candidate.promotion_reason.startswith("possible entity alias ")
-                    and entity_outcome.kind == "promote"
-                    and entity_outcome.new_entity_canonical_name is not None
-                )
+        if target is not None and (
+            target.entity_type != candidate.subject_entity_type or target.is_owner != candidate.subject_is_owner
+        ):
+            target = None
+        if selected_id and target is None:
+            raise ValueError("selected entity must exist and match the candidate type and account role")
+        if target is not None and (
+            selected_id
+            or (entity_outcome.kind == "needs_review" and not candidate.subject_name.strip())
+            or (
+                candidate.promotion_reason.startswith("possible entity alias ")
+                and entity_outcome.kind == "promote"
+                and entity_outcome.new_entity_canonical_name is not None
             )
         ):
             entity_id = target.id
+            if selected_id and candidate.subject_is_owner and entity_outcome.kind == "needs_review":
+                # Choosing an owner for a fact does not confirm a proposed account alias.
+                candidate = replace(candidate, subject_name=target.canonical_name)
         elif entity_outcome.kind == "needs_review":
             return self._apply_needs_review(candidate, entity_outcome)
         elif entity_outcome.entity_id is not None:
@@ -312,6 +384,7 @@ class PromotionWorker:
             entity_id = self._create_entity(
                 canonical_name=entity_outcome.new_entity_canonical_name or candidate.subject_name,
                 entity_type=entity_outcome.new_entity_type or candidate.subject_entity_type,
+                is_owner=candidate.subject_is_owner,
             )
 
         if (
@@ -335,6 +408,7 @@ class PromotionWorker:
                     subject_name=candidate.subject_name,
                     entity_id=entity_id,
                     entity_type=candidate.subject_entity_type,
+                    is_owner=candidate.subject_is_owner,
                 )
                 return self._apply_merge(candidate, duplicate, actor="user")
 
@@ -406,26 +480,40 @@ class PromotionWorker:
         actor: Literal["user", "auto", "rule"] = "rule",
     ) -> CandidateDecision:
         now = self._clock.now(UTC)
-        self._memory.update_candidate_status(
-            candidate.id,
-            status="promoted",
-            decided_by=actor,
-            decided_at=now,
-            target_entity_id=outcome.entity_id,
-            promotion_reason=outcome.reason,
-        )
-        self._memory.append_journal(
-            JournalEntry(
-                id=str(uuid.uuid4()),
-                timestamp=now,
-                action="merge",
-                actor=actor,
+        with self._memory.backend.transaction():
+            labels = candidate.payload.get("topics")
+            if (
+                outcome.entity_id != UNASSIGNED_ENTITY_ID
+                and outcome.matched_atom_id
+                and labels
+                and isinstance(labels, list)
+            ):
+                # Exact duplicates keep one atom. Preserve both sets of labels.
+                existing = self._memory.topics_for_atom(outcome.matched_atom_id)
+                self._memory.set_atom_topics(
+                    outcome.matched_atom_id,
+                    [t.name for t in existing] + [label for label in labels if isinstance(label, str)],
+                )
+            self._memory.update_candidate_status(
+                candidate.id,
+                status="promoted",
+                decided_by=actor,
+                decided_at=now,
                 target_entity_id=outcome.entity_id,
-                target_atom_id=outcome.matched_atom_id,
-                target_candidate_id=candidate.id,
-                note=outcome.reason,
+                promotion_reason=outcome.reason,
             )
-        )
+            self._memory.append_journal(
+                JournalEntry(
+                    id=str(uuid.uuid4()),
+                    timestamp=now,
+                    action="merge",
+                    actor=actor,
+                    target_entity_id=outcome.entity_id,
+                    target_atom_id=outcome.matched_atom_id,
+                    target_candidate_id=candidate.id,
+                    note=outcome.reason,
+                )
+            )
         return CandidateDecision(candidate_id=candidate.id, outcome=outcome)
 
     def _apply_conflict(self, candidate: Candidate, outcome: PromotionOutcome) -> CandidateDecision:
@@ -483,8 +571,10 @@ class PromotionWorker:
         with self._memory._backend.transaction():
             # Ensure the entity has a branch node in the tree, then link the
             # new atom leaf under it so promoted facts are organized by entity.
-            entity_branch = self._memory.get_or_create_entity_branch(entity_id)
-            self._memory.add_atom(atom, parent_id=entity_branch.id)
+            parent_id = (
+                None if entity_id == UNASSIGNED_ENTITY_ID else self._memory.get_or_create_entity_branch(entity_id).id
+            )
+            self._memory.add_atom(atom, parent_id=parent_id)
             if supersede_atom_id:
                 # Replacement: old row already counted on the entity.
                 superseded = self._memory.supersede_atom(
@@ -516,11 +606,12 @@ class PromotionWorker:
                 subject_name=candidate.subject_name,
                 entity_id=entity_id,
                 entity_type=candidate.subject_entity_type,
+                is_owner=candidate.subject_is_owner,
             )
-            # User singleton upgrade: if the existing canonical_name is a
+            # Account owner upgrade: if the existing canonical_name is a
             # generic placeholder (e.g. "User") and the candidate provides a
             # real name, promote the real name to canonical_name.
-            if candidate.subject_entity_type == "User":
+            if candidate.subject_is_owner:
                 self._upgrade_user_canonical_name(
                     entity_id=entity_id,
                     new_subject_name=candidate.subject_name,
@@ -569,7 +660,7 @@ class PromotionWorker:
     # Internal: helpers
     # ------------------------------------------------------------------
 
-    def _create_entity(self, *, canonical_name: str, entity_type: str) -> str:
+    def _create_entity(self, *, canonical_name: str, entity_type: str, is_owner: bool) -> str:
         """Insert a new Entity row and return its id.
 
         Also eagerly creates the corresponding branch node in the memory
@@ -581,6 +672,7 @@ class PromotionWorker:
         entity = Entity(
             id=entity_id,
             entity_type=entity_type,  # type: ignore[arg-type]
+            is_owner=is_owner,
             canonical_name=canonical_name,
             aliases=[],
             atom_count=0,
@@ -598,23 +690,21 @@ class PromotionWorker:
         subject_name: str,
         entity_id: str,
         entity_type: str,
+        is_owner: bool,
     ) -> None:
         normalized = normalize_alias(subject_name)
-        if not normalized:
+        if not normalized or entity_id == UNASSIGNED_ENTITY_ID:
             return
         self._memory.add_alias(
             Alias(
                 alias=normalized,
                 entity_id=entity_id,
                 entity_type=entity_type,  # type: ignore[arg-type]
+                is_owner=is_owner,
                 created_by=created_by,
                 created_at=self._clock.now(UTC),
             )
         )
-
-    # Generic placeholder names that should be replaced by a real name
-    # when the user later reveals their actual name.
-    _GENERIC_USER_NAMES = frozenset({"user", "the user", "用户", "我", "i"})
 
     def _upgrade_user_canonical_name(
         self,
@@ -622,9 +712,9 @@ class PromotionWorker:
         entity_id: str,
         new_subject_name: str,
     ) -> None:
-        """Upgrade a generic User canonical_name (e.g. 'User') to a real name.
+        """Upgrade a generic owner canonical_name (e.g. 'User') to a real name.
 
-        When the extractor first sees a User candidate it may use a generic
+        When the extractor first sees an owner candidate it may use a generic
         placeholder like 'User'. Once the user reveals their real name
         (e.g. 'Eileen'), we upgrade the canonical_name so the entity is
         human-readable. The old name is kept as an alias.
@@ -637,9 +727,9 @@ class PromotionWorker:
         # Only upgrade if the current name is a known generic placeholder
         # and the new name looks like a real name (not also a placeholder).
         if (
-            current.lower() in self._GENERIC_USER_NAMES
+            normalize_alias(current) in GENERIC_USER_NAMES
             and new_name
-            and new_name.lower() not in self._GENERIC_USER_NAMES
+            and normalize_alias(new_name) not in GENERIC_USER_NAMES
             and current.lower() != new_name.lower()
         ):
             self._memory.update_entity_canonical_name(entity_id, new_name)

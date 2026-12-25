@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 from octop_memory.application.config import MemoryRuntimeConfig
 from octop_memory.application.runtime import MemoryRuntime
 from octop_memory.core import Memory
 from octop_memory.pipeline.recall import DEFAULT_RECALL_LIMIT, RecallResult, recall_for_prompt
+from octop_memory.pipeline.recall.diversify import DEFAULT_PER_ENTITY_CAP
 from octop_memory.ports.llm import LLMClient
 from octop_memory.types import CandidateType, MemoryNode
 
@@ -55,6 +57,11 @@ class MemoryService:
     """
 
     # Hosts can feature-detect rule support during independent package upgrades.
+    supports_recall_time = True
+    supports_recall_entity_context = True
+    supports_recall_entity_cap = True
+    supports_recall_stage_timings = True
+    supports_evidence_search = True
     supports_extraction_rules = True
     supports_adaptive_extraction = True
     supports_memory_reasoning = True
@@ -98,6 +105,10 @@ class MemoryService:
         limit: int = DEFAULT_RECALL_LIMIT,
         manual_context: dict[str, str] | None = None,
         min_token_coverage: float = 0.0,
+        now: datetime | None = None,
+        context_entity_ids: tuple[str, ...] = (),
+        per_entity_cap: int = DEFAULT_PER_ENTITY_CAP,
+        stage_timings_ms: dict[str, float] | None = None,
     ) -> RecallResult:
         """Recall canonical atoms as prompt-injectable text.
 
@@ -109,6 +120,17 @@ class MemoryService:
         markdown block or ``.snippets`` to format your own. No model required.
         ``session_id`` (falling back to ``thread_id``) excludes raw from
         the current conversation so auto-inject does not echo this turn.
+        ``now`` anchors relative dates and recency in the supplied timezone.
+        Use a matching history snapshot for replay. This clock does not
+        reconstruct historical revisions of a live store.
+        ``context_entity_ids`` may contain verified participant IDs in this
+        namespace. They can disambiguate an explicit name. Never derive this
+        argument from untrusted query text. It is not an access control list.
+        ``per_entity_cap`` limits repeats for one owner. Raise it deliberately
+        for histories about a single owner, within the same total prompt budget.
+        Pass a separate ``stage_timings_ms`` dict per call to capture cumulative
+        elapsed milliseconds at pipeline boundaries. The dict is cleared on
+        entry. Labels ending in ``_timeout`` record missed deadlines.
         ``manual_context`` is the actual session document snapshot; duplicates
         are suppressed only against that supplied context.
         """
@@ -120,6 +142,10 @@ class MemoryService:
             limit=limit,
             manual_context=manual_context,
             min_token_coverage=min_token_coverage,
+            now=now,
+            context_entity_ids=context_entity_ids,
+            per_entity_cap=per_entity_cap,
+            stage_timings_ms=stage_timings_ms,
         )
 
     def set_manual_review_scheduler(self, scheduler: Callable[[], None] | None) -> None:
@@ -165,17 +191,32 @@ class MemoryService:
         max_results: int = 5,
         corpus: str = "all",
         thread_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Multi-source search for the ``memory_search`` tool.
+
+        Pass ``corpus="evidence"`` explicitly to look up original dialogue.
+        Supply the current thread and session IDs to exclude both. Results
+        are source excerpts, including assistant statements that may be
+        incorrect. They never become formal memory through this operation.
 
         Returns the documented hit payload::
 
             {"hits": [{"path", "score", "snippet", "layer", "role_hint",
                        "occurred_at", "source_id"}, ...],
              "total": int, "empty_reason": str | None}
+
+        Check the optional ``warning`` even when hits are present. An
+        unfinished search or pending raw index can omit relevant evidence.
         """
         return self._runtime.memory_search(
-            {"query": query, "maxResults": max_results, "corpus": corpus, "thread_id": thread_id}
+            {
+                "query": query,
+                "maxResults": max_results,
+                "corpus": corpus,
+                "thread_id": thread_id,
+                **({"session_id": session_id} if session_id else {}),
+            }
         )
 
     def get(self, path: str, *, start: int | None = None, lines: int | None = None) -> dict[str, Any]:

@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from octop_memory.domain.search_terms import search_phrases
+from octop_memory.domain.topics import normalize_topics
 from octop_memory.pipeline.extractor.prompts import EXTRACTOR_VERSION, NEGATION_TOKENS
 from octop_memory.types import (
     Candidate,
@@ -249,6 +250,14 @@ def _map_candidate_dict(
     subject_name = _validate_str(subject.get("name", ""), "subject.name")
     subject_entity_type_str = _validate_enum(subject.get("entity_type"), _VALID_ENTITY_TYPES, "subject.entity_type")
 
+    # v2.7 and older used User for the owner and Person for everyone else.
+    # Reject conflicting roles instead of silently attaching a fact to a namesake.
+    role = subject.get("role")
+    if role is not None:
+        _validate_enum(role, {"owner", "participant"}, "subject.role")
+        if subject_entity_type_str != "Person" and not (subject_entity_type_str == "User" and role == "owner"):
+            raise ExtractorParseError("subject.role is incompatible with subject.entity_type")
+
     # --- subject.name format check (warn only, do not reject) -----------
     if _YEAR_IN_NAME_RE.search(subject_name):
         logger.warning(
@@ -283,6 +292,14 @@ def _map_candidate_dict(
         warnings.append("verbatim_quote: truncated to 200 chars (model output exceeded max)")
 
     phrases = search_phrases(item.get("search_phrases"), subject=subject_name)
+    payload: dict[str, Any] = {}
+    if phrases:
+        payload["search_phrases"] = phrases
+    labels = item.get("topics")
+    if isinstance(labels, list):
+        topics = normalize_topics([s for s in labels if isinstance(s, str) and len(s) <= 48])[:3]
+        if topics:
+            payload["topics"] = topics
     candidate = Candidate(
         id=str(uuid.uuid4()),  # worker-assigned, NOT from LLM
         raw_event_ids=source_refs,
@@ -294,6 +311,7 @@ def _map_candidate_dict(
         quote_event_id=quote_event_id,
         subject_name=subject_name,
         subject_entity_type=subject_entity_type_str,  # type: ignore[arg-type]
+        subject_is_owner=role == "owner" or subject_entity_type_str == "User",
         target_entity_id=None,  # worker resolves later in promotion
         confidence=confidence,  # type: ignore[arg-type]
         importance=importance,  # type: ignore[arg-type]
@@ -302,7 +320,7 @@ def _map_candidate_dict(
         extractor_version=extractor_version,
         created_at=datetime.now(UTC),
         session_id=session_id,
-        payload={"search_phrases": phrases} if phrases else {},
+        payload=payload,
     )
     return candidate, warnings
 

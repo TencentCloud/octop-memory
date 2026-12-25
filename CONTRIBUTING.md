@@ -37,8 +37,9 @@ format rewrites files. The pre-commit hook runs the same gate.
 
 The [basic example](examples/basic_usage.py) demonstrates public APIs, the organization tree, and prompt recall.
 The [decision walkthrough](examples/decision_conflict_walkthrough.py) shows how to correct a decision and trace the edit.
-Both examples use a temporary SQLite database. `evals/recall/` provides synthetic
-regression evaluation; see TEST_MATRIX for metric limitations. `scripts/` contains plugin builds, deployments,
+Both examples use a temporary SQLite database. This repository keeps behavior tests and the
+bilingual negative-case fixture. Run the reusable recall benchmarks, version comparisons and
+model diagnostics in [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval), with the Memory checkout's `src` directory on `PYTHONPATH`. `scripts/` contains plugin builds, deployments,
 and real-host acceptance checks. Deployment/E2E scripts need dedicated environments and are not ordinary unit tests.
 Keep personal settings in ignored `.claude/`, `.codebuddy/`, and `.cursor/` directories. The tracked
 `.cursor/skills/publish` and `.codebuddy/skills/publish` are shared release workflows, not personal settings.

@@ -94,6 +94,19 @@ class RerankCandidate:
     """Optional handle back to the original ``AtomCard`` / ``RawEvent`` /
     ``EntityPage``. Used by renderers; never inspected here."""
 
+    topic_scope: str | None = None
+
+    @property
+    def scope_key(self) -> str | None:
+        """Use comparison groups for presentation without changing subject identity."""
+        return self.topic_scope or self.entity_id
+
+    lexical_rank: int | None = None
+    vector_rank: int | None = None
+    """Independent zero-based positions for a single admitted Atom."""
+    retrieval_score: float | None = None
+    """Calibrated topical relevance, when available, in [0, 1]."""
+
 
 @dataclass
 class RankedSnippet:
@@ -156,7 +169,7 @@ def score_candidate(
 ) -> RankedSnippet:
     """Score a single candidate. Returns ranked snippet with factor map."""
     cur = now or datetime.now(UTC)
-    f1 = _bm25_factor(candidate.rank_index)
+    f1 = candidate.retrieval_score if candidate.retrieval_score is not None else _bm25_factor(candidate.rank_index)
     f2 = _importance_factor(candidate.importance)
     f3 = _confidence_factor(candidate.confidence)
     f4 = _recency_factor(candidate.occurred_at, now=cur)

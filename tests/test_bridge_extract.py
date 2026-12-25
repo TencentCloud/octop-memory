@@ -176,6 +176,21 @@ class TestExtract:
         again = _call(bridge, "extract", {"session_id": "sess-1", "incremental": False})["result"]
         assert again["events_extracted"] == 2
 
+    def test_forced_rescan_cannot_restore_removed_topics_or_retired_facts(self, memory: Memory) -> None:
+        ids = _seed_session(memory)
+        response = json.loads(_extractor_json(ids[0], ids))
+        response["candidates"][0]["topics"] = ["Release"]
+        bridge = Bridge(memory, llm=TierLLM(light=json.dumps(response), heavy=_REGEN_JSON))
+        args = {"session_id": "sess-1", "incremental": False}
+        _call(bridge, "extract", args)
+        [atom] = memory.atoms_for_topic("Release")
+        memory.set_atom_topics(atom.id, [])
+        assert _call(bridge, "extract", args)["result"]["promotion"] is None
+        assert not memory.topics_for_atom(atom.id)
+        assert memory.deprecate_atom(atom.id)
+        assert _call(bridge, "extract", args)["result"]["promotion"] is None
+        assert memory.list_atoms() == [] and len(memory.list_candidates()) == 1
+
     def test_promote_false_leaves_candidates_pending(self, memory: Memory) -> None:
         ids = _seed_session(memory)
         bridge, _ = _bridge_with_tier_llm(memory, ids)

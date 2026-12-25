@@ -11,6 +11,39 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Added
+
+- Store independent topics across facts. People share one Person model with an account role. Upgrades retain legacy User inputs, IDs, evidence and v1 backups. Explicit participants stay out of owner diaries and ambiguous account writes enter review.
+- Explicit `corpus="evidence"` search on Python, bridge and standalone MCP returns dialogue quotations with speaker roles and source paths.
+- Optional local ONNX mean-pooled embeddings for the managed Chroma projection. Existing embedding providers and the disabled default are preserved.
+- Optional `now`, `context_entity_ids` and `per_entity_cap` keywords on `MemoryService.recall` for local calendar boundaries, verified name disambiguation and per-owner allocation.
+
+### Changed
+
+- Look up separate subjects early in explicit history searches for totals and long Chinese questions. Preserve complete rankings and flag interrupted results.
+- Include inconclusive alias lookups and handled client errors in promotion and extraction `llm_calls`. This corrects reporting without adding requests or changing promotion decisions.
+- Match regular English `-es` variants such as `switch` and `switches` in both directions.
+- Track project switches and field follow-ups within a thread. Attribute facts from multiple named owners in the prompt, including equal values. Respect explicit current-message-only wording.
+- For explicit history checks, locate nearby controls in archived accessibility snapshots and return a line range when available. Literal MCP raw search also checks withdrawn sources.
+- Recheck withdrawn Atom and raw sources in tool searches and older links, including assistant-only citations. Improve handling of project switches and missing fields.
+- Report optional per-call stage timings and skip caching timed-out results. Allow shorter ONNX queries and break equal-distance ties within returned Chroma hits by ID.
+- Filter managed vector neighbors by resolved owner before truncation. Share the local CPU graph across live providers with the same model file, revision and thread count.
+- Distinguish calendar and rolling dates. Check project scope, environments and requested fields for prompt hits, look up exact identifiers early, and reduce lexical ranking work for common English and Chinese terms on both SQL backends.
+- Combine lexical, temporal and optional semantic evidence for automatic Atom recall. Apply entity limits after duplicate suppression and budget checks. Keep exact identifiers distinct and limit background reads after timeouts.
+- Filter explicit user withdrawals during extraction, prompt recall and indexing. New exact-statement cutoffs use namespace metadata without deleting raw history. Structured speaker metadata can disambiguate a quoted speaker during extraction.
+
+### Fixed
+
+- Keep account writes and duplicate detection scoped to one owner. Conflicting transcript speakers, ambiguous accounts and unsafe preference changes stay in review. Personal follow-ups and contact lookups check the resolved person.
+- Explicit history lookup keeps evidence from completed terms when another term times out. Search warns about incomplete results, including when there are no hits.
+- Aggregate questions give distinct supporting records priority. A deployment port alone no longer answers a request for elapsed minutes. Explicit raw search identifies known speakers in `role_hint`. Try `/history` and `/open 1` in [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval). The general recall benchmarks and trial now live there.
+
+- Explicit search can return a passage from a long raw turn that would exceed the result budget. It prioritizes the requested speaker and checks nearby evidence for supported personal questions. Read the source by its original path. The interactive trial keeps project focus for `/search`.
+
+- Recall checks ticket numbers and release identifiers in the displayed fact, and topical requests about the last conversation can reach older decisions. PostgreSQL can find Chinese phrases inside longer archived sentences. Tool search combines terms across archived turns, refreshes after edits, and returns readable `page/<entity_id>.md` paths for matching headlines.
+- Preserve externally assigned dialogue IDs when a search hit is opened with `memory_get`.
+- Roll back entity merges on journal failure, update both owner counts and refresh derived owner metadata after commit. Recheck cached ownership before returning a hit.
+
 ## [1.0.9] - 2026-12-16
 
 ### Added

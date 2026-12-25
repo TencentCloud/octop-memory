@@ -18,15 +18,22 @@ without touching the orchestration loop.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
 from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.identity import (
+    GENERIC_USER_NAMES,
+    UNASSIGNED_ENTITY_ID,
+    AccountDirectory,
+    AmbiguousAccount,
+    account_owner,
+    transcript_speaker,
+)
 from octop_memory.domain.retention import is_runtime_error_candidate
 from octop_memory.domain.search_terms import search_phrases
-from octop_memory.types import AtomCard, Candidate, Entity, RawEvent
+from octop_memory.types import AtomCard, Candidate, RawEvent
 
 # ---------------------------------------------------------------------------
 # Negation-token dictionary used by check 5
@@ -248,19 +255,8 @@ def check_evidence(
 # ---------------------------------------------------------------------------
 
 
-class EntityResolver(Protocol):
+class EntityResolver(AccountDirectory, EvidenceLookup, Protocol):
     """Duck-typed interface for entity / alias lookups."""
-
-    def match_entity_names(self, names: Sequence[str]) -> dict[str, list[Entity]]: ...
-
-    def list_entities(
-        self,
-        *,
-        entity_type: str | None = ...,
-        limit: int = ...,
-    ) -> list[object]:
-        """List entities, optionally filtered by type."""
-        ...
 
 
 # Cap how many existing entities we surface to the LLM in a single
@@ -277,7 +273,7 @@ def check_entity(
 ) -> PromotionOutcome:
     """Resolve which entity this candidate's atom should hang off.
 
-    Reuse the User singleton or one exact owner of the declared type.
+    Reuse the account owner or one exact match for the declared type and role.
     Ambiguous exact names and model-suggested aliases enter review with
     their evidence intact. Unmatched names start separate entities.
     """
@@ -292,28 +288,43 @@ def check_entity(
 
     normalized = normalize_alias(subject)
 
-    # 0. User-type singleton rule: there is only ONE user per agent session.
-    #    Any candidate with entity_type="User" must always resolve to the
-    #    single existing User entity (if one exists), regardless of how the
-    #    LLM named the subject ("User", "Eileen", a first-person pronoun, etc.).
-    #    The new subject_name is saved as an alias so future lookups hit step 1.
-    if candidate.subject_entity_type == "User":
-        existing_users = resolver.list_entities(entity_type="User", limit=1)
-        if existing_users:
-            existing_user = existing_users[0]
-            return PromotionOutcome(
-                kind="promote",
-                reason=(
-                    f"User singleton rule: merged {subject!r} into existing "
-                    f"User entity {getattr(existing_user, 'canonical_name', '?')!r}"
-                ),
-                entity_id=getattr(existing_user, "id", None),
-            )
+    # A message's speaker and a fact's subject can differ. An unconfirmed
+    # owner label must never rename an account from a participant quote.
+    if candidate.subject_is_owner:
+        if candidate.quote_event_id not in candidate.raw_event_ids:
+            return PromotionOutcome(kind="needs_review", reason="ambiguous account: quote outside cited events")
+        quote = resolver.get_raw(candidate.quote_event_id)
+        speaker = transcript_speaker(quote) if quote is not None else None
+        if quote is not None:
+            if quote.event_type not in ("user_message", "manual"):
+                return PromotionOutcome(kind="needs_review", reason="ambiguous account: no user-authored evidence")
+            if quote.payload.get("speaker") is not None and (not speaker or speaker["role"] != "owner"):
+                return PromotionOutcome(kind="needs_review", reason="ambiguous account: unverified account speaker")
+            if speaker and (
+                not candidate.verbatim_quote.strip()
+                or candidate.verbatim_quote not in quote.content
+                or (normalized not in GENERIC_USER_NAMES and normalize_alias(speaker["name"]) != normalized)
+            ):
+                return PromotionOutcome(kind="needs_review", reason="ambiguous account: speaker or quote mismatch")
+        try:
+            # A single host-attributed quote can identify an owner even
+            # when a participant has the same name. Mixed evidence cannot.
+            account = account_owner(resolver, subject, inferred=speaker is None or len(candidate.raw_event_ids) != 1)
+        except AmbiguousAccount as exc:
+            return PromotionOutcome(kind="needs_review", reason=str(exc))
+        if account is not None:
+            return PromotionOutcome(kind="promote", reason="unique account in this namespace", entity_id=account.id)
+        return PromotionOutcome(
+            kind="promote",
+            reason="first account in this namespace",
+            new_entity_canonical_name=subject,
+            new_entity_type="Person",
+        )
 
     owners = [
         e
         for e in resolver.match_entity_names([normalized]).get(normalized, [])
-        if e.entity_type == candidate.subject_entity_type
+        if e.id != UNASSIGNED_ENTITY_ID and e.entity_type == candidate.subject_entity_type and not e.is_owner
     ]
     if len(owners) > 1:
         return PromotionOutcome(kind="needs_review", reason=f"ambiguous entity name: {subject!r}")
@@ -322,7 +333,8 @@ def check_entity(
             kind="promote", reason=f"entity resolved by name or alias {normalized!r}", entity_id=owners[0].id
         )
 
-    # 3. LLM disambiguation (M2.5b) — one call total per candidate.
+    # 3. Count the lookup even if the hook abstains or handles a client error.
+    llm_calls = 0
     if llm_hook is not None:
         existing = resolver.list_entities(
             entity_type=candidate.subject_entity_type,
@@ -330,15 +342,13 @@ def check_entity(
         )
         if existing:
             pairs: list[tuple[str, str]] = [
-                (
-                    str(getattr(e, "id", "")),
-                    str(getattr(e, "canonical_name", "")),
-                )
+                (e.id, e.canonical_name)
                 for e in existing
-                if getattr(e, "id", None) and getattr(e, "canonical_name", None)
+                if e.id != UNASSIGNED_ENTITY_ID and not e.is_owner and e.id and e.canonical_name
             ]
             if pairs:
                 allowed_ids = {pid for pid, _ in pairs}
+                llm_calls = 1
                 picked = llm_hook.resolve_entity_match(
                     candidate_subject=subject,
                     candidate_entity_type=candidate.subject_entity_type,
@@ -351,7 +361,7 @@ def check_entity(
                         kind="needs_review",
                         reason=f"possible entity alias {subject!r}; review match with {picked}",
                         entity_id=picked,
-                        llm_calls=1,
+                        llm_calls=llm_calls,
                     )
 
     # 4. New entity
@@ -360,6 +370,7 @@ def check_entity(
         reason=f"no existing entity matched {subject!r}; will create",
         new_entity_canonical_name=subject,
         new_entity_type=candidate.subject_entity_type,
+        llm_calls=llm_calls,
     )
 
 
@@ -371,8 +382,6 @@ def check_entity(
 class AtomLookup(Protocol):
     """Duck-typed interface for finding existing atoms within an entity."""
 
-    def get_entity(self, entity_id: str) -> Entity | None: ...
-
     def list_atoms(
         self,
         *,
@@ -382,17 +391,6 @@ class AtomLookup(Protocol):
         limit: int = ...,
     ) -> list[AtomCard]:
         """List atoms matching the given filters."""
-        ...
-
-    def find_atom_by_signature(self, sig: str) -> AtomCard | None:
-        """Find a non-deprecated atom with assertion signature ``sig``.
-
-        Find the first non-deprecated atom globally whose assertion
-        signature matches ``sig`` (normalized via ``_assertion_signature``).
-
-        Used by ``check_duplicate`` to detect cross-entity exact duplicates.
-        Returns ``None`` if no match is found.
-        """
         ...
 
 
@@ -416,17 +414,8 @@ def check_duplicate(
 ) -> PromotionOutcome | None:
     """Detect an exact duplicate of this candidate.
 
-    Detect exact-match duplication against existing atoms on the same entity,
-    then fall back to a global cross-entity signature scan.
-
-    Strategy:
-    1. List all non-deprecated atoms on this entity (worst case a handful —
-       entities are narrow by design) and compare normalized assertion
-       signatures. This is the fast intra-entity path.
-    2. If no intra-entity duplicate is found, call
-       ``atom_lookup.find_atom_by_signature(sig)`` to scan globally (LIMIT 200
-       in the backend). If a match is found on a *different* entity, we still
-       return ``merge`` — the candidate is a cross-entity duplicate.
+    Compare normalized signatures only within the resolved owner. Even
+    identical first-person assertions can belong to different accounts.
 
     ``llm_hook`` is reserved by the shared promotion contract, but this
     check currently flags exact matches only. Semantic duplicate
@@ -440,7 +429,6 @@ def check_duplicate(
     if not sig:
         return None
 
-    # ---- Step 1: exact signature match within the same entity ----
     # Cap at 200 — entities with more atoms are pathological and we'd
     # rather skip dedup than scan unbounded.
     existing = atom_lookup.list_atoms(
@@ -455,30 +443,6 @@ def check_duplicate(
                 reason="exact-match assertion already in atom store",
                 entity_id=entity_id,
                 matched_atom_id=atom.id,
-            )
-
-    # ---- Step 2: cross-entity global signature scan (User entity_type only) ----
-    # For the User entity (a singleton), the same fact should not be stored
-    # redundantly under multiple User entities. For Project, Person, and other
-    # entity types, the same assertion is legitimately valid under different
-    # entities (e.g. different projects can each use PostgreSQL), so no
-    # cross-entity detection is done for those.
-    if candidate.subject_entity_type == "User":
-        cross_atom = atom_lookup.find_atom_by_signature(sig)
-        owner = atom_lookup.get_entity(cross_atom.entity_id) if cross_atom is not None else None
-        if (
-            cross_atom is not None
-            and cross_atom.entity_id != entity_id
-            and owner is not None
-            and owner.entity_type == "User"
-        ):
-            return PromotionOutcome(
-                kind="merge",
-                reason=(
-                    f"cross-entity exact-match assertion already in atom store (source entity: {cross_atom.entity_id})"
-                ),
-                entity_id=cross_atom.entity_id,
-                matched_atom_id=cross_atom.id,
             )
 
     return None

@@ -16,7 +16,14 @@ def _vocab(pattern: str, *terms: str) -> Vocabulary:
     return Vocabulary(re.compile(pattern, re.IGNORECASE), terms)
 
 
-_FILE = _vocab(r"附件|文件|上传|上载|attachment|\bupload|\bfiles?\b", "附件", "文件", "上传", "attachment", "upload")
+_FILE = _vocab(
+    r"附件|文件|上传|上载|attachment|\bupload|\bfiles?\b",
+    "附件",
+    "文件",
+    "上传",
+    "attachment",
+    "upload",
+)
 _LOG = _vocab(r"日志|(?:运行|系统|服务|执行)记录|\blogs?\b", "日志", "运行记录", "log")
 _BACKUP = _vocab(r"备份|\bbackups?\b", "备份", "backup")
 _WEEKLY = _vocab(
@@ -24,24 +31,49 @@ _WEEKLY = _vocab(
     "周报",
     "每周总结",
     "weekly report",
+    "weekly reports",
+    "weekly update",
+    "weekly updates",
+    "weekly summary",
+    "weekly summaries",
 )
 _MONTHLY = _vocab(
-    r"月报|(?:每月|本月)(?:的)?(?:工作)?(?:报告|汇总|总结|小结)|\bmonthly (?:report|summary)", "月报", "monthly report"
+    r"月报|(?:每月|本月)(?:的)?(?:工作)?(?:报告|汇总|总结|小结)|\bmonthly (?:report|summary)",
+    "月报",
+    "monthly report",
+    "monthly reports",
+    "monthly summary",
+    "monthly summaries",
 )
 
 # Contact roles are independent of the field (e.g. phone or e-mail).
 _OWNER = _vocab(
-    r"负责人|责任人|项目经理|牵头人|\b(?:owner|project lead|project manager)\b", "负责人", "项目经理", "owner"
+    r"负责人|责任人|项目经理|牵头人|\b(?:owner|project lead|project manager)\b",
+    "负责人",
+    "项目经理",
+    "owner",
 )
 _SIGNER = _vocab(r"签字人|签署人|签批人|\bsignator(?:y|ies)\b", "签字人", "签署人", "signatory")
-_SUPPORT = _vocab(r"客服|服务台|帮助台|\b(?:help ?desk|customer support)\b", "客服", "服务台", "help desk")
+_SUPPORT = _vocab(
+    r"客服|服务台|帮助台|\b(?:help ?desk|customer support)\b",
+    "客服",
+    "服务台",
+    "help desk",
+)
 _ON_CALL = _vocab(r"值班|\bon[- ]call\b", "值班", "on-call")
 _ROLES = (_OWNER, _SIGNER, _SUPPORT, _ON_CALL)
 
 _NUMBER = r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万半]+)"
 _SIZE_VALUE = rf"{_NUMBER}\s*(?:[kmgt]i?b(?![a-z])|bytes?(?![a-z])|兆(?:字节)?|吉字节|千字节|字节)"
-_DURATION_VALUE = rf"{_NUMBER}\s*(?:个?月|分钟|小时|天|周|年|days?\b|weeks?\b|months?\b|years?\b)"
-_KEEP = r"保留|留存|保存|存放|存储|留多久|留几|retain|retention|\bkept\b|\bkeep\b"
+_WORD_NUMBER = (
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|"
+    r"sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\b"
+)
+_DURATION_VALUE = (
+    rf"(?:{_NUMBER}|{_WORD_NUMBER})\s*(?:个?月|分钟|小时|天|周|年|"
+    r"minutes?\b|hours?\b|days?\b|weeks?\b|months?\b|years?\b)"
+)
+_KEEP = r"保留|留存|保存|存放|存储|留多久|留几|retain|retention|\b(?:kept|keeps?|store[ds]?|save[ds]?|retained)\b"
 _LIMIT = r"上限|封顶|最大|最多|限额|限制|不得超过|不能超过|不超过|不得大于|maximum|max\b|limit|up to"
 _RETENTION_ACTION = re.compile(_KEEP + r"|清理|清除|删除|过期|期限|expiration|expire|purge", re.I)
 _FORMAT = (
@@ -67,7 +99,8 @@ _CONTACT_FILLER = re.compile(
 )
 _DIFFERENT_SIZE_FIELD = re.compile(r"数量|几个|个数|次数|速度|速率|时长|带宽|how many|speed|bandwidth", re.I)
 _UPLOAD_OR_LIMIT = re.compile(
-    _LIMIT + r"|上传|上载|传文件|发文件|可.{0,3}多大|能.{0,3}多大|upload|attach.{0,12}size", re.I
+    _LIMIT + r"|上传|上载|传文件|发文件|可.{0,3}多大|能.{0,3}多大|upload|attach.{0,12}size",
+    re.I,
 )
 _NON_CONTACT_LOOKUP = re.compile(
     r"流程|会议|回访|诈骗|型号|修改|更改|更换|申请|接听|接电话|打电话|拨电话|推销|营销|policy|change|update|meeting|model",
@@ -86,7 +119,10 @@ class AnswerField:
 
 def _field(ask: str, value: str, terms: tuple[str, ...], qualifier: str | None = None) -> AnswerField:
     return AnswerField(
-        re.compile(ask, re.I), re.compile(value, re.I), terms, re.compile(qualifier, re.I) if qualifier else None
+        re.compile(ask, re.I),
+        re.compile(value, re.I),
+        terms,
+        re.compile(qualifier, re.I) if qualifier else None,
     )
 
 
@@ -108,13 +144,14 @@ _DOCUMENT_FORMAT = _field(
     ("格式", "导出", "format"),
 )
 _PHONE_NUMBER = _field(
-    _PHONE + r"\s*(?:(?:是|有)?(?:多少|什么|哪个)|给我|发我|[？?]?\s*$)|(?:拨|要打|拨打)(?:哪个|什么)号(?:码)?"
+    _PHONE + r"\s*(?:(?:是|有)?(?:多少|什么|哪个)|给我|发我|(?:呢\s*)?[？?]?\s*$)"
+    r"|(?:拨|要打|拨打)(?:哪个|什么)号(?:码)?"
     r"|\b(?:phone number|mobile number|telephone number)\b",
     _PHONE_VALUE,
     ("电话", "手机号", "phone"),
 )
 _EMAIL_ADDRESS = _field(
-    _EMAIL + r"\s*(?:(?:是|有)?(?:多少|什么|哪个)|[？?]?\s*$)|\be-?mail address\b",
+    _EMAIL + r"\s*(?:(?:是|有)?(?:多少|什么|哪个)|(?:呢\s*)?[？?]?\s*$)|\be-?mail address\b",
     _MAIL_VALUE,
     ("邮箱", "邮件地址", "email"),
 )
@@ -125,8 +162,22 @@ class FieldLookup:
     field: AnswerField
     subject: Vocabulary | None
     contact_context: tuple[str, ...] = ()
+    alternatives: tuple[FieldLookup, ...] = ()
+
+    def contact_clauses(self, assertion: str) -> tuple[str, ...]:
+        """Include other contacts visible in a returned phone or email result."""
+        if self.field not in (_PHONE_NUMBER, _EMAIL_ADDRESS):
+            return ()
+        return tuple(
+            part
+            for sentence in _CLAUSE.split(assertion)
+            for part in _CONTACT_CLAUSE.split(sentence)
+            if _PHONE_NUMBER.value.search(part) or _EMAIL_ADDRESS.value.search(part)
+        )
 
     def expand(self, topic: str, terms: tuple[str, ...]) -> tuple[str, ...]:
+        for other in self.alternatives:
+            terms = other.expand(topic, terms)
         # Preserve the whole subject. Fragments of an identified compound
         # (e.g. 记录 in 运行记录) can swamp both bounded pools before admission.
         if not self.subject:
@@ -149,7 +200,9 @@ class FieldLookup:
                     pair = parts[index - 1] + "，" + part
                     if self.field.value.search(part) and self._supports(pair):
                         supported.append(pair)
-        return tuple(supported)
+        for other in self.alternatives:
+            supported.extend(other.evidence(assertion))
+        return tuple(dict.fromkeys(supported))
 
     def _supports(self, clause: str) -> bool:
         if self.field.qualifier and not self.field.qualifier.search(clause):
@@ -172,7 +225,44 @@ class FieldLookup:
         return all(term in prefix.casefold() for term in self.contact_context)
 
 
-def field_lookup(topic: str) -> FieldLookup | None:
+# Keep the requested property together. Sharing a verb such as "deploy"
+# or "release" is not evidence of a port, an owner, or an image tag.
+_MERGE_TARGET = _vocab(r"合入目标|目标分支|\b(?:target branch|merge target)\b", "合入目标", "目标分支", "merge target")
+_BRANCH = _vocab(r"分支|\bbranch\b", "分支", "branch")
+_PORT = _vocab(r"端口|\bports?\b", "端口", "port")
+_IMAGE = _vocab(r"镜像|\bimages?\b", "镜像", "image")
+_PROJECT_OWNER = _vocab(
+    _OWNER.match.pattern + r"|由[^，。\uff1b\n]{1,24}负责|\b(?:maintainers?|responsible for|maintained by)\b",
+    *_OWNER.terms,
+    "负责",
+    "maintainer",
+)
+_REVIEW_NOTE = _vocab(r"评审说明|评审意见|审查说明|\breview (?:notes?|comments?|descriptions?)\b", "评审说明", "review")
+_TITLE = _vocab(r"标题|\btitles?\b", "标题", "title")
+_BUDGET = _vocab(r"预算|\bbudget\b", "预算", "budget")
+_LANGUAGE = _field(
+    r"语言|\blanguage\b", r"语言|[中英日法德西韩]文|[汉英日法德俄韩]语|\b(?:english|chinese|language)\b", ()
+)
+_PROJECT_FIELDS = (
+    (
+        _PORT,
+        _field(
+            r"多少|什么|哪个|几号|端口(?:号)?(?:呢)?[？?]?\s*$|\b(?:what|which|compare|both)\b",
+            r"(?:端口号?|\bports?\b)\s*(?:为|是|设为|改为|用|is|number|on)?\s*[:：=]?\s*\d{1,5}(?!\d|年)",
+            (),
+        ),
+    ),
+    (_MERGE_TARGET, _field(_MERGE_TARGET.match.pattern, _MERGE_TARGET.match.pattern, ())),
+    (_BRANCH, _field(r"哪个|什么|哪条|分支(?:呢)?[？?]?\s*$|\b(?:what|which)\b", _BRANCH.match.pattern, ())),
+    (_IMAGE, _field(r"标签|\btags?\b", r"标签|\btags?\b|:[a-z0-9][a-z0-9_.-]+", ("标签", "tag"))),
+    (_PROJECT_OWNER, _field(r"谁|负责人(?:呢)?[？?]?\s*$|\bwho\b", _PROJECT_OWNER.match.pattern, ())),
+    (_BUDGET, _field(r"多少|几|预算(?:呢)?[？?]?\s*$|\b(?:what|how much)\b", _BUDGET.match.pattern, ())),
+    (_TITLE, _LANGUAGE),
+    (_REVIEW_NOTE, _LANGUAGE),
+)
+
+
+def field_lookup(topic: str, *, scoped: bool = False) -> FieldLookup | None:
     """Analyze the residual topic before question scaffolding or units are stripped."""
     for field in (_PHONE_NUMBER, _EMAIL_ADDRESS):
         if field.ask.search(topic) and not _NON_CONTACT_LOOKUP.search(topic):
@@ -182,6 +272,12 @@ def field_lookup(topic: str) -> FieldLookup | None:
                 rest = role.match.sub(" ", rest)
             context = tuple(re.findall(r"[㐀-鿿]+|[a-z0-9]+", _CONTACT_FILLER.sub(" ", rest).casefold()))
             return FieldLookup(field, role, context)
+    if scoped:
+        requested = [(subject, field) for subject, field in _PROJECT_FIELDS if subject.match.search(topic)]
+        if requested and any(field.ask.search(topic) for _, field in requested):
+            subject, field = requested[0]
+            others = tuple(FieldLookup(f, s) for s, f in requested[1:])
+            return FieldLookup(field, subject, alternatives=others)
     for subject, field in (
         (_FILE, _SIZE),
         (_LOG, _RETENTION),

@@ -23,12 +23,13 @@ run on a cron / Code Studio nightly task.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
-from octop_memory.pipeline.promotion.checks import build_atom_from_candidate
+from octop_memory.domain.identity import HUMAN_TYPES, UNASSIGNED_ENTITY_ID
+from octop_memory.pipeline.promotion.checks import build_atom_from_candidate, check_entity, check_evidence
 from octop_memory.types import (
     Alias,
     Candidate,
@@ -122,7 +123,7 @@ def _promote_stale_needs_review(
         # to resolve / create the entity, mirroring the worker happy path
         # but with actor="rule" + reason flagging the fallback.
         downgraded = _downgrade_for_fallback(cand)
-        if cand.promotion_reason.startswith(("ambiguous entity name:", "possible entity alias ")):
+        if cand.promotion_reason.startswith(("ambiguous entity name:", "possible entity alias ", "ambiguous account:")):
             continue
         entity_id = _resolve_or_create_entity(memory, downgraded, when=when)
         if entity_id is None:
@@ -161,57 +162,27 @@ def _promote_stale_needs_review(
 
 def _downgrade_for_fallback(c: Candidate) -> Candidate:
     """Return a copy with confidence forced to 'low' for fallback promotion."""
-    return Candidate(
-        id=c.id,
-        raw_event_ids=list(c.raw_event_ids),
-        candidate_type=c.candidate_type,
-        status=c.status,
-        title=c.title,
-        assertion=c.assertion,
-        verbatim_quote=c.verbatim_quote,
-        quote_event_id=c.quote_event_id,
-        subject_name=c.subject_name,
-        subject_entity_type=c.subject_entity_type,
-        target_entity_id=c.target_entity_id,
-        confidence="low",  # forced
-        importance=c.importance,
-        recommended_action=c.recommended_action,
-        promotion_reason=c.promotion_reason,
-        extractor_version=c.extractor_version,
-        created_at=c.created_at,
-        decided_at=c.decided_at,
-        decided_by=c.decided_by,
-        session_id=c.session_id,
-        payload=dict(c.payload),
-    )
+    return replace(c, confidence="low")
 
 
 def _resolve_or_create_entity(memory: Memory, c: Candidate, *, when: datetime) -> str | None:
-    """Mini version of check 3 happy path (no LLM). Returns entity_id.
-
-    Mirrors the User singleton rule from ``check_entity``: if the candidate
-    is of entity_type "User", always resolve to the single existing User
-    entity (if any) rather than creating a duplicate.
-    """
-    # User singleton rule: one agent → one User entity, regardless of subject_name.
-    if c.subject_entity_type == "User":
-        existing_users = memory.list_entities(entity_type="User", limit=1)
-        if existing_users:
-            return existing_users[0].id
-
-    normalized = normalize_alias(c.subject_name)
-    owners = [
-        e for e in memory.match_entity_names([normalized]).get(normalized, []) if e.entity_type == c.subject_entity_type
-    ]
-    if len(owners) > 1:
+    """Recheck current ownership even for old rows with no review reason."""
+    if c.target_entity_id == UNASSIGNED_ENTITY_ID:
+        return None  # Expiry cannot prove a shared subject or restore retired manual evidence.
+    if c.subject_entity_type in HUMAN_TYPES and check_evidence(c, evidence_store=memory) is not None:
         return None
-    if owners:
-        return owners[0].id
+    decision = check_entity(c, resolver=memory)
+    if decision.kind != "promote":
+        return None
+    if decision.entity_id:
+        return decision.entity_id
+    normalized = normalize_alias(c.subject_name)
     new_id = str(uuid.uuid4())
     memory.add_entity(
         Entity(
             id=new_id,
             entity_type=c.subject_entity_type,
+            is_owner=c.subject_is_owner,
             canonical_name=c.subject_name or "(unknown)",
             aliases=[],
             atom_count=0,
@@ -224,6 +195,7 @@ def _resolve_or_create_entity(memory: Memory, c: Candidate, *, when: datetime) -
                 alias=normalized,
                 entity_id=new_id,
                 entity_type=c.subject_entity_type,
+                is_owner=c.subject_is_owner,
                 created_by="rule",
                 created_at=when,
             )
@@ -254,10 +226,15 @@ def _re_escalate_repeated_rejections(
     if not rejected:
         return []
 
-    rejection_counts: dict[str, int] = {}
+    def key(c: Candidate) -> tuple[str, bool, str, str]:
+        # Identical first-person text can refer to distinct people.
+        name = "" if c.subject_is_owner else normalize_alias(c.subject_name)
+        return c.subject_entity_type, c.subject_is_owner, name, normalize_alias(c.assertion)
+
+    rejection_counts: dict[tuple[str, bool, str, str], int] = {}
     for r in rejected:
-        sig = normalize_alias(r.assertion)
-        if sig:
+        if r.assertion.strip():
+            sig = key(r)
             rejection_counts[sig] = rejection_counts.get(sig, 0) + 1
 
     if not rejection_counts:
@@ -266,8 +243,7 @@ def _re_escalate_repeated_rejections(
     pending = memory.list_candidates(status="pending", limit=limit)
     escalated: list[str] = []
     for cand in pending:
-        sig = normalize_alias(cand.assertion)
-        count = rejection_counts.get(sig, 0)
+        count = rejection_counts.get(key(cand), 0)
         if count < threshold:
             continue
         memory.update_candidate_status(

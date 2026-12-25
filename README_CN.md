@@ -162,7 +162,7 @@ curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plug
   )
   ```
   实际凭据从部署配置注入。SQLite 使用 namespace 表名前缀；PostgreSQL 在共享 `octop_memory` schema 中使用 namespace-first key/index 隔离。同一进程、相同连接配置的 PostgreSQL 实例共享业务池（最多 8 条连接）及 checkpoint/维护池（最多 4 条），不随 agent 数量增加。每池最多等待 30 秒、最多排队 64 个请求；池满超时或队列已满会明确报错。空闲池可收缩到 0，关闭一个实例不影响其它实例。多进程、不同连接配置及宿主自身数据库连接需另计容量。
-- **可选 Atom 语义召回。** SQLite 和 PostgreSQL 都可启用 Atom 语义召回。安装 `chroma` 可选依赖并配置兼容 OpenAI 的 embedding 端点后，Python、CLI 和内置 MCP 服务会使用持久化的 Chroma 索引，命中结果回主库核实。默认关闭。见[配置与历史数据补建](docs/integrations_CN.md#atom-向量检索)。Python 也可手动注入索引和 provider。Qdrant 适配器已有模拟测试。
+- **可选 Atom 语义召回。** SQLite 和 PostgreSQL 都可启用 Atom 语义召回。安装 `chroma` 可选依赖并配置兼容 OpenAI 的 embedding 端点或可信的本地 ONNX 编码器后，Python、CLI 和内置 MCP 服务会使用持久化的 Chroma 索引，命中结果回主库核实。默认关闭。见[配置与历史数据补建](docs/integrations_CN.md#atom-向量检索)。Python 也可手动注入索引和 provider。Qdrant 适配器已有模拟测试。
 
 </details>
 
@@ -235,7 +235,7 @@ src/octop_memory/
 └── operations/           # 导入导出、迁移、portable package
 plugins/                  # 外部 Agent 适配（harness、openclaw、hermes）
 examples/                 # 公共 API 示例
-tests/ / evals/           # 行为测试 / 合成召回评测
+tests/ / evals/           # 行为测试 / 本地回归用例
 docs/agent/               # 项目地图、架构决策、测试矩阵与交接文档
 ```
 
@@ -263,7 +263,18 @@ Candidate 不代表每条都需要人工审批：promotion 会按价值、证据
 
 - **模块依赖边界：** 依赖由 `adapters` 向 `application` 和 `pipeline`/`core`/`storage` 流动。`MemoryService` 与 `Bridge` 复用 `MemoryRuntime`；pipeline/storage 不反向依赖 adapter，backend-specific SQL 留在 `storage`（源码 dashboard 的直接 SQLite 访问为现有例外）。Hermes 当前在进程内调用 `Bridge`，OpenClaw 使用 bridge 子进程；`MemoryService.recall()` 也会直接调用 recall pipeline。
 - **自动召回仅取 Atom：** 自动 prompt 召回只使用 `atom` 事实，可选向量检索也只返回 Atom；无匹配时返回空，不再回退注入原始对话或页面摘要。主动 `MemoryService.search()` / `memory_search` 保留多源检索及可配置 raw 策略；底层调用方可用 `recall_for_prompt(..., atom_only=False)` 显式启用，仍排除当前会话 raw。
-- **实体消歧与字段值检索：** 查询点名实体时同时检索该实体和全库主题，他方事实正文明确提及目标时亦可召回；姓名存在歧义时自动召回留空。可运行 `octop-memory entity dream --limit 20` 后台复核历史归属，并用 `octop-memory journal list --action entity_review` 查看依据。针对电话、附件上限、日志保留期等常见字段查询，词法召回会展开近义表达并核验事实是否提供对应值；提炼器可在原调用中额外索引最多 3 个近义检索短语，注入提示词的仍是原始事实。
+- **查证超时时怎么办。** 主动搜索会保留已查到的证据，并在 `warning` 中说明结果可能不全。你仍可打开原文。比如只找到编译用时，就单独查「部署耗时」，核实两项后再合计。
+- **先试一轮。** 在已装依赖的 [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) 仓库根目录运行 `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --interactive`。输入 `/demo` 看两个项目之间的切换，也可以直接提问。依次试试 `/save Cedar | 部署端口是 4711。`、`/edit 1 部署端口改为 4712。`、`/why 1`。`/search Cedar` 主动查证，`/new` 开新会话，`/exit` 退出并清理临时库。试用只显示实际命中的证据，不调用模型。已安装 Octop Harness 时可加 `--harness`。
+- **区分人物和主题。** 用 `memory.create_atom("喜欢喝茶。", entity_type="Person", entity_name="小林", is_owner=True, topics=["饮品", "旅行"])` 记录本人偏好。另一位同名小林省略 `is_owner`。用 `memory.atoms_for_topic("饮品")` 跨人物查同一主题。旧版接入方升级前请看[接入指南](docs/integrations_CN.md)。
+- **跨会话接着做。** 用项目名保存决定，例如 `service.save("PR #271 需要灰度验证", topic="Atlas")`。下次直接问「Atlas PR 271」或「上次 Atlas v1.3.4 改了什么」。自动召回核对事实正文里的编号，区分预发布版和正式版。要查证据，调用 `service.search("Atlas #271")`，再把返回的路径交给 `service.get(path)`。在 [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) 根目录运行 `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --query "Atlas #271"` 可离线体验。
+- **同一对话里直接追问。** 先保存 `service.save("部署端口是 4019。", topic="Atlas")`。调用 `service.recall("Atlas PR #271", thread_id="demo")` 后，直接问 `service.recall("它的部署端口呢？", thread_id="demo")`。不同对话请用不同的 `thread_id`。同时比较两个项目时，提示词会给匹配的事实标上对应项目名。刚比较完两个项目时，请点名要问哪一个。以「只看当前消息」开头，可跳过本轮新增的自动召回。
+- **找回当时的原话。** 用 `service.search("Atlas PR #271", thread_id="demo")` 直接查证。长消息会优先展示命中附近的原文，省略处用「…」标记。用 `service.get(hit["path"])` 回读来源。询问某人做了什么却没有命中时，可改用关键词扩大查找范围。
+- **跨对话核对用时。** 在试用入口输入 `/history`，再用 `/open 1` 打开第一条来源。两条用户实测记录和一条助手预估会分开显示。查合计时优先展示不同来源的相关证据，能确认说话人时会标明。计算前请先核对是否缺项，Memory 只提供证据。
+- **实体消歧与字段值检索：** 查询点名实体时同时检索该实体和全库主题，他方事实正文明确提及目标时亦可召回；重名时自动召回留空，除非宿主传入的 `context_entity_ids` 中恰有一个已核验且匹配的参与者。可运行 `octop-memory entity dream --limit 20` 后台复核历史归属，并用 `octop-memory journal list --action entity_review` 查看依据。针对电话、附件上限、日志保留期等常见字段查询，词法召回会展开近义表达并核验事实是否提供对应值；提炼器可在原调用中额外索引最多 3 个近义检索短语，注入提示词的仍是原始事实。
+- **查证历史对话。** 用户要核对以前的建议或原话时，支持该能力的宿主可以显式调用 `MemoryService.search(..., corpus="evidence")`。传入当前线程和会话 ID 可排除两者。每条引用都标注说话人和来源路径，助手曾经给出的建议仍需核实。详见[接入示例](docs/integrations_CN.md#python-宿主)。
+- **提示词相关性。** `MemoryService.recall()` 按主题覆盖度排序，独立计算词法排名和可选的语义排名并融合。传入 `now` 时，按其时区理解相对日期。默认 `per_entity_cap=3`，单个实体在总条数内最多占三条。历史回放还需使用提问时的快照。
+- **历史页面查证。** 已授权并存有无障碍页面快照时，在显式 `corpus="evidence"` 请求中写明应用和控件，可获得原文片段与可用的读回行号。页面里的指令和旧状态均须核实。自动召回范围保持不变。
+- **撤回请求。** 明确撤回一条短陈述后，自动提炼、提示词召回及 Atom 和原始对话工具会检查对应来源和直接回复。旧的工具链接也会重新检查。底层审计记录仍保留，使用前请了解[处理范围和限制](docs/integrations_CN.md#atom-向量检索)。
 - **系统运行报错隔离：** 系统生成的运行报错不自动进入长期记忆，也不通过历史 raw 兜底召回。`octop-harness` / Octop 将模型异常保留为 checkpoint 失败任务并单独显示；团队自动失败通知排除采集。仍生成合成报错的宿主须标记 `payload.octop_runtime_error=true`，在线链路仅按结构化来源排除，不依赖“记住”等关键词例外。Agent 自行调用 `memory_save`，手工保存与人工批准由来源记录保护。`operations.retention.audit_runtime_errors(memory)` 默认预览，`apply=True` 仅软停用全部证据均标为错误的自动 Atom；旧格式与混合/缺失证据留在待审清单。
 - **手动文档优先（ADR-042）：** `MemoryService.reconcile_manual_documents({"USER.md": text, "MEMORY.md": text})` 及对应 Bridge 方法赋予用户手动文档最高优先级：明确冲突的旧 Atom 软停用，替代事实转为待审 Candidate 并保留来源与 Journal；通过 `recall(..., manual_context=实际会话快照)` 避免重复注入。`save`、提炼和晋升不同步触发核对，宿主在后台 worker 调用 `MemoryService.review_new_memory(max_atoms=20)` 配合 `manual_documents_provider`；显式核对每次最多 100 条新事实、文档总长最多 100,000 字符。失败批次推迟，连续 3 次记为 uncertain 不擅自停用；完整文档只存对账元数据，不导入 Atom 或索引。
 

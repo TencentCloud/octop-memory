@@ -5,22 +5,41 @@ and returns a flat ``list[RerankCandidate]`` ready for the reranker.
 Per D39-A this is **synchronous sequential** in the router-provided
 source order.
 
-Each source call is wrapped in :func:`octop_memory.pipeline.recall.timeout.with_deadline`
-so a stuck SQLite call can't drag the whole pipeline past the global
-hard deadline. Per-source timeouts are taken from D43-A defaults but
-clamped to the remaining global budget so we don't spend 50ms on
-atom when only 30ms is left overall.
+Each source has a deadline within the remaining recall budget. Raw
+queries publish completed term lists for fusion before snippet selection.
+Vector and raw workers use separate pools. A timeout can leave only part
+of the requested evidence available.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+import math
+import re
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
+from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.datetime import as_utc
+from octop_memory.domain.identity import HUMAN_TYPES
+from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.topics import topic_id
+from octop_memory.pipeline.recall.aggregate import (
+    AggregateQuery,
+    aggregate_query,
+    split_subjects,
+    spread_evidence,
+    term_weight,
+)
 from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
-from octop_memory.pipeline.recall.parser import ParsedQuery, tokenize_text, topic_terms
+from octop_memory.pipeline.recall.names import project_hint
+from octop_memory.pipeline.recall.parser import ParsedQuery, reference_terms, references, tokenize_text, topic_terms
+from octop_memory.pipeline.recall.passage import excerpt, passage_pattern, personal_question
+from octop_memory.pipeline.recall.relevance import expanded_terms, matches_topic
 from octop_memory.pipeline.recall.rerank import (
     RerankCandidate,
     from_atom,
@@ -28,12 +47,14 @@ from octop_memory.pipeline.recall.rerank import (
     from_page_headline,
     from_raw,
 )
+from octop_memory.pipeline.recall.scope import PromptScope, identifier_terms, identifiers
 from octop_memory.pipeline.recall.suppress import duplicates_manual_context, manual_recall_policy
 from octop_memory.pipeline.recall.timeout import (
     DEFAULT_ATOM_BUDGET_MS,
     DEFAULT_RAW_BUDGET_MS,
     Stopwatch,
     TimeoutExceededError,
+    collect_raw,
     vector_with_deadline,
     with_deadline,
 )
@@ -56,8 +77,13 @@ def gather_candidates(
     per_source_limit: int = 10,
     sw: Stopwatch | None = None,
     entity_anchor_ids: Sequence[str] = (),
+    topic_ids: Sequence[str] = (),
+    resolved_labels: Mapping[str, str] | None = None,
+    prompt_scope: PromptScope | None = None,
     manual_context: dict[str, str] | None = None,
     min_token_coverage: float = 0.0,
+    raw_scope: frozenset[str] = frozenset(),
+    ambiguous_names: tuple[str, ...] = (),
 ) -> list[RerankCandidate]:
     """Run each enabled source, collect ``RerankCandidate``s.
 
@@ -82,12 +108,20 @@ def gather_candidates(
     out: list[RerankCandidate] = []
     manual_policy = manual_recall_policy(memory)
     raw_seen_ids: set[str] = set(manual_policy.get("demoted_raw_ids", []))
-    seen_atom_ids: set[str] = set()
+    atom_candidates: dict[str, RerankCandidate] = {}
+    refs = set(references(parsed.topic if parsed.topic is not None else parsed.text)) if prompt_scope is None else set()
+    aggregate = None if refs else aggregate_query(parsed.text)
     query_terms = frozenset(tokenize_text(parsed.text)) if min_token_coverage > 0 else frozenset()
     # For one resolved owner, the router already matched its name or alias.
     # Its facts still need to match the rest of the question. Raw and
     # cross-owner candidates must match against the full query.
-    owner = entity_anchor_ids[0] if len(entity_anchor_ids) == 1 else None
+    anchors = entity_anchor_ids or topic_ids
+    owner = anchors[0] if len(anchors) == 1 else None
+    # An explicit switch to an unknown project must not broaden a tool
+    # query into all known projects with a similar field. Automatic
+    # recall checks the visible text in PromptScope instead.
+    hint = project_hint(parsed.text) if not anchors and prompt_scope is None else None
+    required_name = re.compile(r"(?<![a-z0-9_-])" + re.escape(hint) + r"(?![a-z0-9_-])", re.I) if hint else None
     owner_terms = (
         frozenset(tokenize_text(parsed.topic))
         if query_terms and owner is not None and parsed.topic is not None
@@ -95,8 +129,16 @@ def gather_candidates(
     )
 
     def admit(candidate: RerankCandidate, *, semantic: bool = False) -> bool:
+        # Search terms and the original quote can outlive a user correction.
+        # Require the reference in the text the host will actually display.
+        if aggregate and aggregate.unrelated_setting(candidate.text):
+            return False
+        if required_name and not required_name.search(normalize_alias(candidate.text)):
+            return False
+        if refs and refs.isdisjoint(references(candidate.text)):
+            return False
         if min_token_coverage > 0 and not semantic:
-            terms = owner_terms if owner is not None and candidate.entity_id == owner else query_terms
+            terms = owner_terms if owner is not None and candidate.scope_key == owner else query_terms
             if not candidate.text.strip():
                 return False
             if terms and len(terms.intersection(tokenize_text(candidate.text))) / len(terms) < min_token_coverage:
@@ -104,28 +146,59 @@ def gather_candidates(
         out.append(candidate)
         return True
 
-    def add_atoms(atoms: Sequence[AtomCard], rank_offset: int, *, semantic: bool = False) -> None:
-        for idx, atom in enumerate(atoms, start=rank_offset):
-            if atom.id in seen_atom_ids:
-                continue
-            # Hidden manual duplicates also hide their evidence. An atom
-            # rejected only by coverage leaves its original evidence eligible.
-            if duplicates_manual_context(atom, manual_policy, manual_context) or admit(
-                from_atom(atom, rank_index=idx), semantic=semantic
-            ):
-                seen_atom_ids.add(atom.id)
+    def add_atoms(atoms: Sequence[AtomCard], *, vector: bool = False, semantic: bool = False) -> None:
+        # SQL filters lexical results before LIMIT. Vector indexes only know
+        # entity IDs, so verify their topic membership against the live links.
+        scoped = memory.atom_topic_names([a.id for a in atoms]) if topic_ids and (vector or len(topic_ids) > 1) else {}
+        for idx, atom in enumerate(atoms):
+            group = None
+            if topic_ids:
+                if vector or len(topic_ids) > 1:
+                    linked = {topic_id(name) for name in scoped.get(atom.id, ())}
+                    group = next((tid for tid in topic_ids if tid in linked), None)
+                    if group is None:
+                        continue
+                else:
+                    group = topic_ids[0]
+            candidate = atom_candidates.get(atom.id)
+            if candidate is None:
+                if duplicates_manual_context(memory, atom, manual_policy, manual_context):
+                    raw_seen_ids.add(atom.quote_event_id)
+                    raw_seen_ids.update(atom.raw_event_ids)
+                    continue
+                # Keep the legacy flat rank for explicit multi-layer search.
+                candidate = from_atom(atom, rank_index=idx + (per_source_limit if vector else 0))
+                if not entity_anchor_ids:
+                    candidate.topic_scope = group
+                if not admit(candidate, semantic=semantic):
+                    continue
+                atom_candidates[atom.id] = candidate
                 raw_seen_ids.add(atom.quote_event_id)
                 raw_seen_ids.update(atom.raw_event_ids)
+            # One vote per source. Agreement never consumes two prompt slots.
+            if vector and candidate.vector_rank is None:
+                candidate.vector_rank = idx
+            if not vector and candidate.lexical_rank is None:
+                candidate.lexical_rank = idx
 
     for source in sources:
         if stopwatch.expired:
+            stopwatch.split("total_timeout")
             break
 
         if source == "atom":
             atom_budget = min(DEFAULT_ATOM_BUDGET_MS, max(1, stopwatch.remaining_ms))
             try:
                 atoms = with_deadline(
-                    lambda: _gather_atoms(memory, parsed, limit=per_source_limit, anchor_ids=entity_anchor_ids),
+                    lambda: _gather_atoms(
+                        memory,
+                        parsed,
+                        limit=per_source_limit,
+                        anchor_ids=entity_anchor_ids,
+                        topic_ids=topic_ids,
+                        resolved_labels=resolved_labels,
+                        prompt_scope=prompt_scope,
+                    ),
                     stage="atom",
                     budget_ms=atom_budget,
                 )
@@ -135,25 +208,42 @@ def gather_candidates(
             except DRIVER_ERRORS:
                 _log.warning("recall atom gather failed", exc_info=True)
                 continue
-            add_atoms(atoms, rank_offset=0)
+            add_atoms(atoms)
             stopwatch.split("atom")
             continue
 
         if source == "raw":
-            raw_budget = min(DEFAULT_RAW_BUDGET_MS, max(1, stopwatch.remaining_ms))
+            deadline = time.monotonic() + min(DEFAULT_RAW_BUDGET_MS, stopwatch.remaining_ms) / 1000
             try:
-                events = with_deadline(
-                    lambda: _per_token_raw_search(memory, parsed, limit=per_source_limit * 2),
-                    stage="raw",
-                    budget_ms=raw_budget,
+                batches, complete = collect_raw(
+                    _raw_probes(
+                        memory,
+                        parsed,
+                        limit=per_source_limit * 2,
+                        owner=owner,
+                        ambiguous_names=ambiguous_names,
+                        scope=raw_scope,
+                        hidden=frozenset(raw_seen_ids),
+                        deadline=deadline,
+                        aggregate=aggregate,
+                    ),
+                    deadline=deadline,
                 )
-            except TimeoutExceededError:
-                stopwatch.split("raw_timeout")
-                continue
             except DRIVER_ERRORS:
                 _log.warning("recall raw gather failed", exc_info=True)
                 continue
+            if not complete:
+                stopwatch.split("raw_timeout")
+            if stopwatch.expired:
+                stopwatch.split("total_timeout")
+                break
+            if not batches:
+                continue
+            events, weights = _rank_raw_probes(batches, parsed, aggregate, limit=per_source_limit * 2)
+            scoped_name = batches[0].scoped_name
             kept = 0
+            pattern = None if refs else passage_pattern(weights)
+            relation = personal_question(parsed.text, topic_terms(parsed)) if not refs else None
             for event in events:
                 if event.payload.get("manual_document_evidence"):
                     continue
@@ -162,7 +252,12 @@ def gather_candidates(
                 if event.id in raw_seen_ids:
                     continue  # already covered by an accepted atom
                 candidate = from_raw(event, rank_index=kept)
-                if candidate.text and admit(candidate):
+                passage = excerpt(candidate.text, weights, refs, scoped_name or required_name, pattern)
+                if scoped_name and not scoped_name.search(normalize_alias(passage)):
+                    continue
+                if relation and not relation.supported(passage):
+                    continue
+                if passage and admit(replace(candidate, text=passage)):
                     kept += 1
             stopwatch.split("raw")
             continue
@@ -189,6 +284,10 @@ def gather_candidates(
                     continue
                 if page.entity_id in {c.entity_id for c in out}:
                     continue  # entity already represented by an atom hit
+                # An unrelated overview would suppress relevant raw evidence.
+                topic = topic_terms(parsed) if parsed.topic is not None and not refs else ()
+                if topic and set(topic).isdisjoint(tokenize_text(page.headline)):
+                    continue
                 admit(from_page_headline(page, rank_index=idx))
             stopwatch.split("page_headline")
             continue
@@ -199,9 +298,35 @@ def gather_candidates(
             # embedding_provider.
             managed = memory.managed_embedding
             vector_budget = min(managed.query_budget_ms if managed else DEFAULT_ATOM_BUDGET_MS, stopwatch.remaining_ms)
+            vector_query = parsed
+            if managed and parsed.topic is not None:
+                required = identifiers(parsed.topic)
+                if required and atom_candidates:
+                    missing = required.copy()
+                    for candidate in atom_candidates.values():
+                        missing.difference_update(identifiers(candidate.text))
+                    if not missing:
+                        # Exact handles are verified against the visible assertion.
+                        # Never send a satisfied ID lookup to an embedding service.
+                        stopwatch.split("vector_exact")
+                        continue
+                if anchors:
+                    # We already constrain owner IDs in SQL. Embedding the name
+                    # again can make every unrelated fact about it look relevant.
+                    if not topic_terms(parsed):
+                        stopwatch.split("vector_overview")
+                        continue
+                    vector_query = replace(parsed, text=parsed.topic.strip())
             try:
                 vector_atoms = vector_with_deadline(
-                    lambda: _gather_vector_atoms(memory, parsed, limit=per_source_limit, anchor_ids=entity_anchor_ids),
+                    partial(
+                        _gather_vector_atoms,
+                        memory,
+                        vector_query,
+                        limit=per_source_limit,
+                        anchor_ids=entity_anchor_ids,
+                        resolved_labels=resolved_labels,
+                    ),
                     budget_ms=vector_budget,
                 )
             except TimeoutExceededError:
@@ -210,7 +335,7 @@ def gather_candidates(
             except DRIVER_ERRORS:
                 _log.warning("recall vector gather failed", exc_info=True)
                 continue
-            add_atoms(vector_atoms, rank_offset=per_source_limit, semantic=managed is not None)
+            add_atoms(vector_atoms, vector=True, semantic=managed is not None)
             stopwatch.split("vector")
             continue
 
@@ -254,30 +379,110 @@ def gather_candidates(
 # ---------------------------------------------------------------------------
 
 
+def _index_phrases(terms: tuple[str, ...]) -> tuple[str, ...]:
+    """A longer phrase adds no rows to an OR that includes its bigram.
+
+    Keep the full terms for reranking. The smaller index expression bounds
+    scoring work on common Han sequences without discarding rare postings.
+    """
+    short = {term for term in terms if len(term) == 2 and re.fullmatch(r"[㐀-鿿]{2}", term)}
+    if not short:
+        return terms
+    return tuple(
+        term for term in terms if len(term) <= 2 or not any(term[i : i + 2] in short for i in range(len(term) - 1))
+    )
+
+
 def _gather_atoms(
     memory: Memory,
     parsed: ParsedQuery,
     *,
     limit: int,
     anchor_ids: Sequence[str] = (),
+    topic_ids: Sequence[str] = (),
+    resolved_labels: Mapping[str, str] | None = None,
+    prompt_scope: PromptScope | None = None,
 ) -> list[AtomCard]:
     """Score topical matches before truncating the entity and global pools."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
-    lookup = field_lookup(topic)
-    terms = topic_terms(parsed)
-    if lookup:
+    lookup = field_lookup(topic, scoped=bool(anchor_ids or topic_ids))
+    refs = references(topic) if prompt_scope is None else ()
+    subject = topic_terms(parsed)
+    # A second owner can itself be the object of a relationship. Retain
+    # names as lexical keys but require support beyond the Atom's own name.
+    relation = len(anchor_ids) > 1 and not lookup and bool(subject)
+    terms = expanded_terms(topic_terms(replace(parsed, topic=None)) if relation else subject)
+    if refs:
+        terms = reference_terms(refs)
+    elif lookup:
         terms = lookup.expand(topic, terms)
     start = parsed.time_window.start if parsed.time_window else None
     end = parsed.time_window.end if parsed.time_window else None
     if not terms:
-        if not anchor_ids and not parsed.time_window:
+        if not anchor_ids and not topic_ids and not parsed.time_window:
             return []
-        return memory.search_atom_terms((), entity_ids=anchor_ids, start=start, end=end, limit=limit)
-    global_hits = memory.search_atom_terms(terms, start=start, end=end, limit=limit)
+        return memory.search_atom_terms(
+            (), entity_ids=anchor_ids, topic_ids=topic_ids, start=start, end=end, limit=limit
+        )
+    compact = _index_phrases(terms) if prompt_scope else terms
+
+    def search(owners: Sequence[str]) -> list[AtomCard]:
+        def fetch(words: Sequence[str]) -> list[AtomCard]:
+            # Apply the same ceiling to field synonyms and exact ID spellings.
+            return memory.search_atom_terms(
+                words[:96], entity_ids=owners, topic_ids=topic_ids, start=start, end=end, limit=limit
+            )
+
+        if prompt_scope and prompt_scope.handles:
+            # A generic keyword (e.g. "ticket") must not crowd out a rare ID.
+            # A PostgreSQL lexeme can include adjacent Han and digits. When
+            # the literal misses, allow the original CJK substring lookup.
+            hits = fetch(identifier_terms(prompt_scope.handles))
+            if not re.search("[㐀-鿿]", topic) or any(prompt_scope.permits(a.assertion) for a in hits):
+                return hits
+        hits = fetch(compact)
+        # If a common field monopolizes the entire window and the requested
+        # project has no entity yet, require both name and topic evidence.
+        if (
+            prompt_scope
+            and prompt_scope.products
+            and len(hits) == limit
+            and not any(prompt_scope.permits(a.assertion) for a in hits)
+        ):
+            residual = tuple(t for t in subject if not any(t in name for name in prompt_scope.products))
+            return [a for a in fetch(prompt_scope.products) if not residual or matches_topic(a, residual)]
+        return hits
+
+    if topic_ids:
+        return [atom for atom in search(anchor_ids) if not lookup or lookup.evidence(atom.assertion)]
     if not anchor_ids:
-        return [atom for atom in global_hits if not lookup or lookup.evidence(atom.assertion)]
-    local_hits = memory.search_atom_terms(terms, entity_ids=anchor_ids, start=start, end=end, limit=limit)
-    allowed = _scoped_atom_ids(memory, [*global_hits, *local_hits], anchor_ids, lookup)
+        return [atom for atom in search(()) if not lookup or lookup.evidence(atom.assertion)]
+    local_hits = search(anchor_ids)
+    # A common Han bigram can fill the local window before a more
+    # specific reference on a different entity (e.g. its maintainer)
+    # is seen. Probe the missing terms, not another full common window.
+    if (
+        compact != terms
+        and len(local_hits) == limit
+        and len(anchor_ids) == 1
+        and not lookup
+        and prompt_scope
+        and all(prompt_scope.permits(a.assertion) for a in local_hits)
+    ):
+        covered = "\n".join(
+            value for a in local_hits for value in (a.assertion, a.verbatim_quote, *a.search_terms)
+        ).lower()
+        missing = tuple(term for term in compact if term not in covered)
+        if not missing:
+            return local_hits
+        global_hits = memory.search_atom_terms(missing, start=start, end=end, limit=limit)
+    else:
+        global_hits = search(())
+    allowed = _scoped_atom_ids(memory, [*global_hits, *local_hits], anchor_ids, lookup, resolved_labels)
+    if relation:
+        allowed.intersection_update(
+            _relation_hits(memory, [*global_hits, *local_hits], parsed.text, subject, anchor_ids)
+        )
     eligible = [atom for atom in global_hits if atom.id in allowed]
     local_hits = [atom for atom in local_hits if atom.id in allowed]
     # Equal source weights. A candidate retrieved through both paths gets
@@ -291,17 +496,45 @@ def _gather_atoms(
     return [atoms[aid] for aid in sorted(scores, key=lambda aid: -scores[aid])[:limit]]
 
 
+def _relation_hits(
+    memory: Memory, hits: Sequence[AtomCard], query: str, terms: tuple[str, ...], anchors: Sequence[str]
+) -> set[str]:
+    """Exclude owner-only noise when both names appear in the question."""
+    from octop_memory.domain.alias import normalize_alias
+    from octop_memory.pipeline.recall.names import mention_owners, mentions
+
+    text = normalize_alias(query)
+    owners = mention_owners(memory, [text])
+    names = {
+        name: owners[name]
+        for _, _, name in mentions(text, owners)
+        if len(owners[name]) == 1 and owners[name][0].id in anchors
+    }
+    ok = set()
+    for atom in {a.id: a for a in hits}.values():
+        if matches_topic(atom, terms):
+            ok.add(atom.id)
+            continue
+        evidence = normalize_alias(atom.assertion + " / " + atom.verbatim_quote)
+        linked = {names[name][0].id for _, _, name in mentions(evidence, names)}
+        if atom.entity_id in anchors:
+            linked.add(atom.entity_id)
+        if len(linked) > 1:
+            ok.add(atom.id)
+    return ok
+
+
 def _scoped_atom_ids(
     memory: Memory,
     hits: Sequence[AtomCard],
     anchor_ids: Sequence[str],
     lookup: FieldLookup | None,
+    resolved_labels: Mapping[str, str] | None,
 ) -> set[str]:
-    from octop_memory.domain.alias import normalize_alias
     from octop_memory.pipeline.recall.names import mention_owners, mentions
 
     allowed: set[str] = set()
-    inspect: dict[str, tuple[bool, list[str]]] = {}
+    inspect: dict[str, tuple[AtomCard, list[str]]] = {}
     for aid, atom in {a.id: a for a in hits}.items():
         local = atom.entity_id in anchor_ids
         if local and not lookup:
@@ -309,50 +542,299 @@ def _scoped_atom_ids(
             continue
         evidence = lookup.evidence(atom.assertion) if lookup else (atom.assertion + " / " + atom.verbatim_quote,)
         if evidence:
-            inspect[aid] = (local, [normalize_alias(clause) for clause in evidence])
+            inspect[aid] = (atom, [normalize_alias(clause) for clause in evidence])
 
     if not inspect:
         return allowed
-    owners = mention_owners(memory, [c for _, clauses in inspect.values() for c in clauses])
-    anchor_types = set()
-    if lookup and any(e.id not in anchor_ids for matches in owners.values() for e in matches):
-        anchor_types = {entity.entity_type for eid in anchor_ids if (entity := memory.get_entity(eid)) is not None}
+    anchor_types: set[str] = set()
+    person_labels: dict[str, str] = {}
+    if lookup:
+        for eid in anchor_ids:
+            entity = memory.get_entity(eid)
+            if entity is None:
+                continue
+            anchor_types.add(entity.entity_type)
+            if entity.entity_type in HUMAN_TYPES:
+                # A different person's contact can sit in a User fact and vice versa.
+                anchor_types.update(HUMAN_TYPES)
+                if resolved_labels is not None:
+                    # A resolved follow-up can carry an ID without repeating the name.
+                    person_labels[eid] = resolved_labels.get(eid, normalize_alias(entity.canonical_name))
 
-    for aid, (local, clauses) in inspect.items():
+    texts = [c for _, clauses in inspect.values() for c in clauses]
+    contacts: dict[str, tuple[str, ...]] = {}
+    if lookup and anchor_types & HUMAN_TYPES:
+        for aid, (atom, _) in inspect.items():
+            if contact_clauses := lookup.contact_clauses(atom.assertion):
+                contacts[aid] = contact_clauses
+                texts.append(normalize_alias(atom.assertion))
+    owners = mention_owners(memory, texts)
+
+    for aid, (atom, clauses) in inspect.items():
+        owner_id = atom.entity_id
         names = [name for clause in clauses for _, _, name in mentions(clause, owners)]
+        # The entire Atom is displayed. Other contact values can disqualify
+        # it but must never establish a connection to the queried person.
+        checked = set(names)
+        for part in contacts.get(aid, ()):
+            people = [name for _, _, name in mentions(normalize_alias(part), owners)]
+            if not any(e.entity_type in HUMAN_TYPES for name in people for e in owners[name]):
+                # "Li, phone: ..." can split the owner from the value.
+                checked.update(name for _, _, name in mentions(normalize_alias(atom.assertion), owners))
+                break
+            checked.update(people)
+        # Exempt the exact name already resolved for this fact's owner. Keep
+        # checking other people in the clause, including other shared aliases.
         if anchor_types and any(
-            e.entity_type in anchor_types and e.id not in anchor_ids for name in names for e in owners[name]
+            e.entity_type in anchor_types
+            and e.id not in anchor_ids
+            and not (e.entity_type in HUMAN_TYPES and name == person_labels.get(owner_id))
+            for name in checked
+            for e in owners[name]
         ):
             continue
-        if local or any(len(owners[name]) == 1 and owners[name][0].id in anchor_ids for name in names):
+        if owner_id in anchor_ids or any(len(owners[name]) == 1 and owners[name][0].id in anchor_ids for name in names):
             allowed.add(aid)
     return allowed
 
 
-def _per_token_raw_search(
+def _inflections(word: str) -> tuple[str, ...]:
+    """Common English spelling variants for sparse natural-language searches."""
+    if len(word) < 4 or not word.isascii() or not word.isalpha():
+        return ()
+    if word.endswith("ies"):
+        return (word[:-3] + "y",)
+    if word.endswith("ing") or word.endswith("ed"):
+        stem = word[:-3] if word.endswith("ing") else word[:-2]
+        return (stem, stem + "e") if len(stem) >= 3 else ()
+    if word.endswith("s"):
+        return (word[:-1],) if not word.endswith(("ss", "us", "is")) else ()
+    if word.endswith("y") and word[-2] not in "aeiou":
+        return (word[:-1] + "ies", word[:-1] + "ied")
+    if word.endswith("e"):
+        return (word + "s", word + "d", word[:-1] + "ing")
+    return (word + "s", word + "ed", word + "ing")
+
+
+def _owner_pattern(memory: Memory, owner: str, deadline: float) -> re.Pattern[str]:
+    """Raw events have no owner FK. Require an explicit name in the projected evidence."""
+    if owner.startswith("topic:"):
+        return _name_pattern(tuple(memory.match_topic_ids([owner]).values()))
+    entity = memory.get_entity(owner)
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    names = {normalize_alias(a.alias) for a in memory.list_aliases(entity_id=owner)}
+    if entity:
+        names.add(normalize_alias(entity.canonical_name))
+        names.update(normalize_alias(name) for name in entity.aliases)
+    return _name_pattern(tuple(names))
+
+
+def _name_pattern(names: Sequence[str]) -> re.Pattern[str]:
+    alternatives = "|".join(re.escape(name) for name in names if name)
+    if not alternatives:
+        return re.compile(r"(?!)")
+    return re.compile(r"(?<![a-z0-9_-])(?:" + alternatives + r")(?![a-z0-9_-])", re.I)
+
+
+def _raw_terms(terms: tuple[str, ...], topic: str) -> tuple[str, ...]:
+    """Probe short phrases across the question before overlapping longer Han phrases."""
+    # Preserve word boundaries lost by stripping scaffolding, e.g. the
+    # single-character noun after a possessive particle.
+    pairs = re.findall(r"(?=([㐀-鿿]{2}))", topic)
+    if not pairs:
+        return terms[:16]
+    words = [term for term in terms if term.isascii() or len(term) == 2]
+    if len(words) > 24:
+        return tuple(words[round(i * (len(words) - 1) / 23)] for i in range(24))
+    return tuple(dict.fromkeys((*words, *pairs, *terms)))[:24]
+
+
+def _literal_schedule(tokens: tuple[str, ...], topic: str, aggregate: AggregateQuery | None) -> tuple[str, ...]:
+    """Front-load different subjects without changing the admitted terms or their ranking."""
+    if aggregate:
+        return tuple(sorted(tokens, key=aggregate.is_quantity_cue))
+    if len(tokens) < 4 or not re.search(r"[㐀-鿿]", topic):
+        return tokens
+    # Long Han questions often put the actual subject after a preamble.
+    # Visit the middle of each clause, starting at the end, before filling
+    # in overlapping pairs. Preserve the first probe and the original cap.
+    anchors = dict.fromkeys(tokens[:1])
+    available = set(tokens)
+    for clause in reversed(re.findall(r"[㐀-鿿]{2,}", topic)):
+        pairs = [clause[i : i + 2] for i in range(len(clause) - 1) if clause[i : i + 2] in available]
+        if pairs:
+            anchors[pairs[len(pairs) // 2]] = None
+    return tuple(dict.fromkeys((*anchors, *tokens)))
+
+
+@dataclass(frozen=True, slots=True)
+class _RawProbe:
+    token: str
+    stem: str
+    weight: float
+    events: list[RawEvent]
+    scoped_name: re.Pattern[str] | None
+    order: int
+
+
+def _raw_probes(
     memory: Memory,
     parsed: ParsedQuery,
     *,
     limit: int,
-) -> list[RawEvent]:
-    """Merge per-token raw-event hits in query order and deduplicate by event ID."""
-    seen: dict[str, tuple[int, int, RawEvent]] = {}
-    tokens = parsed.raw_tokens or (parsed.text,)
-    for token_idx, token in enumerate(tokens):
-        if not token.strip():
-            continue
+    aggregate: AggregateQuery | None,
+    scope: frozenset[str],
+    hidden: frozenset[str],
+    deadline: float,
+    owner: str | None = None,
+    ambiguous_names: tuple[str, ...] = (),
+) -> Iterator[_RawProbe]:
+    """Publish one whole result list per probe, after owner resolution."""
+    topic = parsed.topic if parsed.topic is not None else parsed.text
+    refs = references(topic)
+    # Search the requested subject first. A project name alone must not
+    # displace a more specific term just because it occurs in every turn.
+    terms = reference_terms(refs) if refs else topic_terms(parsed)
+    if not terms:
+        terms = topic_terms(replace(parsed, topic=None)) or (parsed.text,)
+    named = parsed.topic is not None and parsed.topic != normalize_alias(parsed.text)
+    # An unresolved name still constrains the quotation. Returning a
+    # different person's account of the same topic would hide the ambiguity.
+    scoped_name = _name_pattern(ambiguous_names) if ambiguous_names else None
+    if owner and (refs or named or parsed.has_coreference):
+        scoped_name = _owner_pattern(memory, owner, deadline)
+    if aggregate:
+        split = split_subjects(topic)
+        focused = topic_terms(replace(parsed, topic=split))
+        if focused:
+            terms, topic = focused, split
+    # Bounded probes keep a long user turn from spawning hundreds of FTS calls.
+    depth = min(limit, 32)
+    # Exact probes always run first. Use spare slots only for sparse
+    # multiword queries. A derived spelling contributes less than a literal.
+    exact = tuple(dict.fromkeys(terms if refs else _raw_terms(terms, topic)))
+    positions = {term: i for i, term in enumerate(exact)}
+    schedule = exact if refs else _literal_schedule(exact, topic, aggregate)
+
+    def lookup(token: str, stem: str, boost: float) -> _RawProbe | None:
+        # Owner resolution and failed driver calls also consume time.
+        if time.monotonic() >= deadline:
+            raise TimeoutError
         try:
-            events = memory.search_raw(token, limit=limit * 2)
+            events = memory.search_raw(token, limit=depth)
+        except TimeoutError:
+            raise
         except DRIVER_ERRORS as exc:
             _log.warning("recall raw search failed for token %r: %s", token, exc, exc_info=True)
+            return None
+        if aggregate and (scope or hidden):
+            # Ineligible rows must not displace other sessions in the diversity pass.
+            events = [
+                e for e in events if e.id not in hidden and e.session_id not in scope and e.thread_id not in scope
+            ]
+        weight = boost * math.log1p(depth / (1 + len(events)))
+        if aggregate:
+            weight *= term_weight(token)
+        return _RawProbe(token, stem, weight, events, scoped_name, positions.get(token, len(exact)))
+
+    expandable: set[str] = set()
+    for token in schedule:
+        batch = lookup(token, token, 1.0)
+        if batch is None:
             continue
-        for evt_idx, event in enumerate(events):
-            if is_runtime_error(event):
+        # A frequent plural in advice can hide individual reports using the singular.
+        plural = aggregate and token.endswith("s") and term_weight(token) == 1.0
+        if len(batch.events) < 4 or plural:
+            expandable.add(token)
+        yield batch
+
+    # Allocate scarce spelling slots in the original order. Keep single-word lookups exact.
+    if refs or (len(terms) == 1 and len(parsed.raw_tokens) <= 1):
+        return
+    used = set(exact)
+    for token in exact:
+        if token not in expandable:
+            continue
+        alternatives = _inflections(token)
+        if aggregate and "-" in token:
+            alternatives = tuple(part for part in token.split("-") if len(part) > 2)
+        for alt in alternatives:
+            if len(used) >= 16:
+                return
+            if alt in terms or alt in used:
                 continue
-            if event.id not in seen:
-                seen[event.id] = (token_idx, evt_idx, event)
-    ranked = sorted(seen.values(), key=lambda kv: (kv[0], kv[1]))
-    return [item[2] for item in ranked[:limit]]
+            used.add(alt)
+            batch = lookup(alt, token, 0.7)
+            if batch is not None:
+                yield batch
+
+
+def _rank_raw_probes(
+    batches: list[_RawProbe], parsed: ParsedQuery, aggregate: AggregateQuery | None, *, limit: int
+) -> tuple[list[RawEvent], dict[str, float]]:
+    """Use exactly the same fusion and admission path for complete and partial lookups."""
+    matched: dict[str, list[str]] = {}
+    weights: dict[str, float] = {}
+    scores: dict[str, float] = {}
+    seen: dict[str, RawEvent] = {}
+    first_person = re.search(
+        r"\b(?:did|do|does|am|is|was|are|were|have|had|has) (?:i|my|we|our)\b|"
+        r"\b(?:i|we) (?:have|had|said|told|mentioned|prefer|use|own|got|used)\b|"
+        r"我的|我们|我(?:说|提|用|买|上次|之前|喜欢|记得|当时|想起)",
+        parsed.text,
+        re.I,
+    )
+    asks_assistant = bool(
+        re.search(
+            r"\byou (?:suggested|said|mentioned|told|recommended|wrote|gave|created|advised|listed|explained)\b"
+            r"|你(?:上次|之前|当时)?(?:推荐|提到|建议|说|写|列出|生成)",
+            parsed.text,
+            re.I,
+        )
+    )
+    if aggregate and re.search(
+        r"\b(?:did|would|have) you (?:recommend|suggest|estimate|quote|budget)\b", parsed.text, re.I
+    ):
+        asks_assistant = True
+    # Execution order only affects which terms fit before interruption, never tie breaks.
+    for batch in sorted(batches, key=lambda item: item.order):
+        events, weight, scoped_name = batch.events, batch.weight, batch.scoped_name
+        if events:
+            weights[batch.token] = weight
+        for rank, event in enumerate(events):
+            if is_runtime_error(event) or event.payload.get("manual_document_evidence"):
+                continue
+            if scoped_name and not scoped_name.search(normalize_alias(raw_search_text(event.content))):
+                continue
+            seen[event.id] = event
+            if aggregate:
+                stem = batch.stem
+                # A spelling variant is not a new aspect of the question.
+                if stem not in weights:
+                    weights[stem] = weight
+                if stem in matched.setdefault(event.id, []):
+                    continue
+                matched[event.id].append(stem)
+            scores[event.id] = scores.get(event.id, 0) + weight / (10 + rank)
+    # Speaker and length are soft priors. An incidental word in a long
+    # transcript is weaker evidence than a direct statement.
+    preferred = "assistant_message" if asks_assistant else "user_message" if first_person else None
+    for key, row in seen.items():
+        if row.event_type == preferred:
+            scores[key] *= 1.35
+        text = raw_search_text(row.content)
+        if aggregate and not asks_assistant:
+            if row.event_type == "user_message":
+                scores[key] *= 1.6
+            scores[key] *= aggregate.evidence_weight(text)
+        length = len(text)
+        if length > 480:
+            scores[key] /= 1 + 0.25 * math.log(length / 480)
+    events = [seen[key] for key in sorted(seen, key=lambda key: -scores[key])[:limit]]
+    if aggregate:
+        events = spread_evidence(events, scores, matched, weights)
+    return events, weights
 
 
 def _gather_page_headlines(
@@ -408,6 +890,7 @@ def _gather_vector_atoms(
     *,
     limit: int,
     anchor_ids: Sequence[str] = (),
+    resolved_labels: Mapping[str, str] | None = None,
 ) -> list[AtomCard]:
     """Recall AtomCards via vector semantic search.
 
@@ -418,7 +901,7 @@ def _gather_vector_atoms(
     Flow:
     1. embedding_provider.embed(query) -> query vector
     2. vector_index.search(vec, limit=limit) -> [atom_id, ...]
-    3. backend.get_atom(atom_id) x N -> [AtomCard, ...]
+    3. Batch read live atoms, discard stale projections and enforce scope.
     """
     vector_index = getattr(memory, "_vector_index", None)
     embedding_provider = getattr(memory, "_embedding_provider", None)
@@ -427,47 +910,50 @@ def _gather_vector_atoms(
         return []
 
     try:
-        query_vec = embedding_provider.embed(parsed.text)
+        encode = getattr(embedding_provider, "embed_query", None)
+        query_vec = encode(parsed.text) if callable(encode) else embedding_provider.embed(parsed.text)
     except vector_errors():
         _log.warning("recall vector embed failed", exc_info=True)
         return []
 
     try:
         managed = memory.managed_embedding
+        # The index does not know all SQL predicates. Leave bounded headroom
+        # for stale or out-of-scope hits without increasing the admitted pool.
+        fetch = limit + min(2 * limit, 64) if managed or anchor_ids or parsed.time_window else limit
         if managed is not None:
-            hits = managed.index.semantic_hits(query_vec, limit, managed.min_similarity)
+            hits = managed.index.semantic_hits(query_vec, fetch, managed.min_similarity, entity_ids=anchor_ids)
         else:
-            hits = [(key, "") for key in vector_index.search(query_vec, limit=limit)]
+            hits = [(key, "") for key in vector_index.search(query_vec, limit=fetch)]
     except vector_errors():
         _log.warning("recall vector search failed", exc_info=True)
         return []
 
     atoms: list[AtomCard] = []
     window = parsed.time_window
+    hits = hits[:fetch]
+    live = memory.live_atoms_by_id([key for key, _ in hits])
+    seen: set[str] = set()
     for atom_id, digest in hits:
-        try:
-            atom = memory.get_atom(atom_id)
-            if atom is None or atom.deprecated_at is not None:
-                continue
-            if managed and digest != revision(atom.assertion):
-                continue
-            if anchor_ids and atom.entity_id not in anchor_ids:
-                continue
-            if window and (
-                (window.start and atom.occurred_at < window.start) or (window.end and atom.occurred_at >= window.end)
-            ):
-                continue
-            atoms.append(atom)
-        except DRIVER_ERRORS:
-            _log.warning("recall vector atom fetch failed for %r", atom_id, exc_info=True)
+        atom = live.get(atom_id)
+        if atom is None or atom_id in seen or (managed and digest != revision(atom.assertion)):
             continue
-    lookup = field_lookup(parsed.topic if parsed.topic is not None else parsed.text)
+        if anchor_ids and atom.entity_id not in anchor_ids:
+            continue
+        if window:
+            occurred = as_utc(atom.occurred_at)
+            if (window.start and occurred < window.start) or (window.end and occurred >= window.end):
+                continue
+        atoms.append(atom)
+        seen.add(atom_id)
+    lookup = field_lookup(parsed.topic if parsed.topic is not None else parsed.text, scoped=bool(anchor_ids))
     if lookup and atoms:
         if not anchor_ids:
-            return [atom for atom in atoms if lookup.evidence(atom.assertion)]
-        allowed = _scoped_atom_ids(memory, atoms, anchor_ids, lookup)
-        return [atom for atom in atoms if atom.id in allowed]
-    return atoms
+            atoms = [atom for atom in atoms if lookup.evidence(atom.assertion)]
+        else:
+            allowed = _scoped_atom_ids(memory, atoms, anchor_ids, lookup, resolved_labels)
+            atoms = [atom for atom in atoms if atom.id in allowed]
+    return atoms[:limit]
 
 
 def _gather_episodes(

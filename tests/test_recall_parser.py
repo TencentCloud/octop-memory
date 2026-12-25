@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from octop_memory.pipeline.recall.parser import parse_query
+from octop_memory.pipeline.recall.parser import parse_query, references
 
 _NOW = datetime(2026, 6, 3, 12, 0, tzinfo=UTC)
 
@@ -96,3 +96,26 @@ class TestRawTokens:
     def test_latin_word_passthrough(self) -> None:
         p = parse_query("Hermes 项目", now=_NOW)
         assert "hermes" in p.raw_tokens
+
+
+def test_reference_boundaries() -> None:
+    assert references("修复 \uff30\uff32 \uff17\uff13\uff11，见 #731和 Issue 27") == ("731", "27")
+    assert references("切到v2.3.4-rc.1再测 2.3.4.") == ("2.3.4-rc.1", "2.3.4")
+    assert references("port 443 at 10.20.30.40 or 127.0.0.1, run 3 times, build2026.1.0") == ()
+
+
+def test_unspecified_last_time_keeps_recent_window() -> None:
+    window = parse_query("上次聊的那个项目怎么样？", now=_NOW).time_window
+    assert window and window.label == "recent"
+    assert parse_query("上次的联调分支", now=_NOW).time_window is None
+
+
+def test_project_hints_do_not_treat_places_dates_or_recipients_as_projects() -> None:
+    from octop_memory.pipeline.recall.names import project_hint
+
+    assert not project_hint("How many days in June?")
+    assert not project_hint("What did I buy for Zoe?")
+    assert not project_hint("What is the capital of France?")
+    assert not project_hint("那个项目的回滚方案呢？")
+    assert project_hint("What is the build runner for Evergreen?") == "evergreen"
+    assert project_hint("青蓝项目的评审人是谁？") == "青蓝"

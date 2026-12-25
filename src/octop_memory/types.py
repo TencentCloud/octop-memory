@@ -112,6 +112,7 @@ CandidateStatus = Literal[
     "conflict",
     "extractor_failed",
 ]
+# "User" remains an accepted input/wire spelling for an owner Person.
 EntityType = Literal[
     "User",
     "Person",
@@ -120,6 +121,18 @@ EntityType = Literal[
     "Task",
     "Fact",
 ]
+
+
+def _person_role(kind: EntityType, owner: bool) -> tuple[EntityType, bool]:
+    if type(owner) is not bool:
+        raise ValueError("owner flag must be boolean")
+    if kind == "User":
+        return "Person", True
+    if owner and kind != "Person":
+        raise ValueError("only a Person may be the account owner")
+    return kind, owner
+
+
 ConfidenceLevel = Literal["low", "medium", "high"]
 ImportanceLevel = Literal["low", "medium", "high"]
 RecommendedAction = Literal[
@@ -189,6 +202,19 @@ class Candidate:
     decided_by: DecidedBy | None = None
     session_id: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
+    subject_is_owner: bool = False
+
+    def __post_init__(self) -> None:
+        self.subject_entity_type, self.subject_is_owner = _person_role(self.subject_entity_type, self.subject_is_owner)
+
+
+@dataclass(frozen=True)
+class Topic:
+    """An independent, namespace-local label shared by zero or more active atoms."""
+
+    id: str
+    name: str
+    atom_count: int
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +280,10 @@ class Entity:
     atom_count: int
     created_at: datetime
     last_promoted_at: datetime | None = None
+    is_owner: bool = False
+
+    def __post_init__(self) -> None:
+        self.entity_type, self.is_owner = _person_role(self.entity_type, self.is_owner)
 
 
 @dataclass
@@ -272,6 +302,10 @@ class Alias:
     entity_type: EntityType
     created_by: DecidedBy
     created_at: datetime
+    is_owner: bool = False
+
+    def __post_init__(self) -> None:
+        self.entity_type, self.is_owner = _person_role(self.entity_type, self.is_owner)
 
 
 # ---------------------------------------------------------------------------
