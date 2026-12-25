@@ -295,7 +295,7 @@ Absolute event times use aware UTC.
 
 ### Extraction and durable progress
 
-Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.7 and Episode v2 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
+Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.8 and Episode v2.1 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
 
 `CandidateExtractor` in `pipeline/extractor/__init__.py` has no persistence side effects.
 Defaults split at **100 events** and **20,000 estimated characters**: body length plus 200 characters per event,
@@ -393,17 +393,23 @@ applicable source policy. Path rendering rejects inactive Atoms and excluded raw
 producing the excerpt or metadata, using the existing missing-path error. This is an agent read
 boundary. Direct archive methods, unrelated pages, host files and backups do not acquire redaction.
 
-A host can supply a verified `payload.speaker` mapping with `entity_type="Person"` and `name`. Extraction
-can refine an explicit, matching named User subject to Person only when the quoted event is cited, the
-literal quote occurs in it, and the cited speaker evidence agrees. It does not infer speakers from text,
-rename owners, or repair historical Atoms.
+Candidate v2.8 and `domain/identity.py` separate the speaker, fact subject and namespace account.
+A host can provide `payload.speaker` with a verified name, Person type and owner or participant role.
+Capture applies privacy filters before prompt projection. `Candidate.subject_is_owner`, `Entity.is_owner`
+and `Alias.is_owner` decode legacy User. The SQL and v1 boundary encodes owner Person as User for older
+readers. Person queries include owners. Promotion, fallback, manual review, Codex preference reconciliation,
+duplicate detection and merges check the role. Episode v2.1 omits known participants from the personal
+diary. Page v1.2 describes the role. Historical event attribution is unchanged.
 
-`domain/identity.py` defines human roles, the account lookup and the two speaker fields accepted by
-Candidate v2.7. `user_message` describes an input channel. A trusted speaker identifies the author.
-`Candidate.subject_entity_type` describes the proposed owner. These can differ. A second User, a new
-unverified alias for a named account or a conflicting Person quote stops automatic account assignment.
-The promotion worker, stale fallback and Codex preference reconciliation recheck identity before mutation.
-Exact duplicate matching stays within the chosen owner. A manual ID selects the owner of this fact only.
+`domain/topics.py` normalizes names. `storage/backends/topics.py` and the SQL backends project
+`atom_topics` with one initial backfill per namespace. Candidate tags seed links at Atom creation.
+Topic edits keep the tree's first label synchronized. Runtime promotes only rows returned by
+`Memory.add_candidates`. Rescanning already promoted evidence cannot restore cleared tags or retired facts. Only active facts count. The reserved unassigned
+Fact anchor provides the required FK for subjectless saves. Automatic page, merge and naming flows
+exclude it. Pure old manual topic anchors remain readable. `resolve_topics` scopes non-personal
+queries after entity resolution. A thread can store a topic key separately from a person ID.
+Lexical selection filters membership before limiting. Vector candidates recheck current links.
+Version 1 backups include explicit Atom tags so an empty list survives a round trip. See ADR-064.
 
 On automatic recall a singular personal pronoun requires a unique, explicit human focus in the same
 thread. Topical hits cannot set that focus. Contact checks treat both roles as people, retaining

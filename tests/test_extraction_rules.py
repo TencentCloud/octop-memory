@@ -46,8 +46,8 @@ class _RecordingLLM(LLMClient):
 def test_service_advertises_versioned_extraction_rules() -> None:
     assert MemoryService.supports_extraction_rules
     llm = _RecordingLLM()
-    assert CandidateExtractor(llm=llm, keep_rules="keep").extractor_version == "v2.7"
-    assert EpisodeExtractor(llm=llm, skip_rules="skip").extractor_version == "episode/v2"
+    assert CandidateExtractor(llm=llm, keep_rules="keep").extractor_version == "v2.8"
+    assert EpisodeExtractor(llm=llm, skip_rules="skip").extractor_version == "episode/v2.1"
 
 
 def test_default_extraction_cfg_has_unset_rules() -> None:

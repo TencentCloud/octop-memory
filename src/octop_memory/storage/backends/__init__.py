@@ -27,6 +27,7 @@ from octop_memory.types import (
     MemoryNode,
     RawEvent,
     RawEventType,
+    Topic,
 )
 
 
@@ -229,7 +230,9 @@ class MemoryBackend(Protocol):
 
     # Candidates --------------------------------------------------------
 
-    def find_duplicate_candidate(self, assertion: str, raw_event_ids: list[str], subject_name: str) -> bool:
+    def find_duplicate_candidate(
+        self, assertion: str, raw_event_ids: list[str], subject_name: str, *, subject_type: EntityType | None = None
+    ) -> bool:
         """Whether this assertion was already promoted for the same events.
 
         Whether a ``promoted`` candidate already has this assertion + subject
@@ -289,6 +292,20 @@ class MemoryBackend(Protocol):
         ...
 
     # Atoms -------------------------------------------------------------
+
+    def legacy_topic_anchors(self, entity_ids: Sequence[str]) -> set[str]: ...
+
+    def match_topic_ids(self, ids: Sequence[str]) -> dict[str, str]: ...
+
+    def atom_topic_names(self, *, atom_ids: Sequence[str] | None = None) -> dict[str, list[str]]: ...
+
+    def list_topics(self, *, limit: int = 100) -> list[Topic]: ...
+
+    def topics_for_atom(self, atom_id: str) -> list[Topic]: ...
+
+    def atoms_for_topic(self, name: str, *, limit: int = 100) -> list[AtomCard]: ...
+
+    def set_atom_topics(self, atom_id: str, names: Sequence[str]) -> None: ...
 
     def save_atom(self, atom: AtomCard) -> None:
         """Insert a new atom. Re-inserting same id raises an error."""
@@ -361,6 +378,7 @@ class MemoryBackend(Protocol):
         terms: Sequence[str],
         *,
         entity_ids: Sequence[str] = (),
+        topic_ids: Sequence[str] = (),
         start: datetime | None = None,
         end: datetime | None = None,
         limit: int = 20,

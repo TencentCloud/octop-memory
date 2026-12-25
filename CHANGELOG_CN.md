@@ -8,6 +8,7 @@
 
 ### 新增
 
+- 人物统一为 Person，单独标记账号本人。主题可跨主体关联多条事实。升级保留旧 User 输入、原有 ID、原文和 v1 备份。已标记的其他参与者不进入本人日记，账户归属冲突进入待审。
 - Python、bridge 和独立 MCP 支持显式 `corpus="evidence"` 对话查证，返回带说话人和来源的历史引用。
 - Chroma 可选用本地 ONNX 模型做均值池化向量检索。原有向量服务保留，向量功能仍默认关闭。
 - `MemoryService.recall` 增加可选的 `now`、`context_entity_ids` 和 `per_entity_cap`，支持本地日历、按已核验参与者消歧和单实体条数控制。

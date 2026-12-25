@@ -106,6 +106,14 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Retrieval quality and validation
 
+- Upgrade with a backup and a single writer version. Schema v4 projects explicit leaf topics once.
+  Later writes by older libraries lack the links. A legacy package can only recover topic evidence
+  it contains. Historical text, aliases and misattributed owners are preserved. The old dashboard
+  groups unassigned facts under General until it adopts the separate topic API. Backups need temporary space.
+- Python consumers that once used Person to build a participant-only roster must exclude `is_owner`.
+  In a frozen LoCoMo replay the old roster gave 692 complete evidence sets and the updated filter gave 739.
+  A host without verified speaker metadata cannot reliably distinguish authors in imported transcripts.
+  Page and Episode keywords are descriptive. A missing or stale topic can narrow recall incorrectly.
 - A shared display name cannot prove identity. `merge_entity` moves facts but leaves the source
   entity addressable. The historical store can contain multiple User rows. The application guard
   detects them on lookup and does not guarantee uniqueness across racing first writes.

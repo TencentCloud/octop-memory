@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from octop_memory.domain import codex_review
 from octop_memory.domain.capture import receipt_key, stored_event_key, verify_capture_revision
+from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID, legacy_type
 from octop_memory.domain.retention import eligible_origins, withdrawal_target
+from octop_memory.domain.topics import normalize_topics
 from octop_memory.storage.backends import (
     _UNSET,
     CodexReviewBackend,
@@ -52,6 +54,7 @@ from octop_memory.types import (
     RawEventType,
     ThreadState,
     ThreadSummary,
+    Topic,
 )
 
 if TYPE_CHECKING:
@@ -341,12 +344,16 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             return False
         if node.level == "leaf" and content is not None:
             raise ValueError("leaf content is owned by AtomCard; create a replacement atom instead")
-        return self._backend.update_node(
-            node_id,
-            content=content,
-            topic=topic,
-            metadata=metadata,
-        )
+        with self._backend.transaction():
+            if node.atom_id and not isinstance(topic, _Unset):
+                # Legacy callers can edit the primary label without losing other labels.
+                labels = [label.name for label in self.topics_for_atom(node.atom_id)][1:]
+                if topic:
+                    labels.insert(0, topic)
+                labels = normalize_topics(labels)
+                self._backend.set_atom_topics(node.atom_id, labels)
+                topic = labels[0] if labels else None
+            return self._backend.update_node(node_id, content=content, topic=topic, metadata=metadata)
 
     def delete(self, node_id: str, *, cascade: bool = False) -> bool:
         """Delete a memory node.
@@ -548,17 +555,24 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         """Persist a candidate. Strict insert; duplicate id raises."""
         self._backend.save_candidate(candidate)
 
-    def add_candidates(self, candidates: list[Candidate]) -> None:
-        """Persist many candidates (one transaction per row in current backends).
+    def add_candidates(self, candidates: list[Candidate]) -> list[Candidate]:
+        """Return newly persisted candidates eligible for downstream promotion.
 
-        Skips duplicate candidates whose ``assertion`` and ``raw_event_ids``
-        are identical, preventing duplicate atoms from being generated when
-        old raw events get rescanned after a process restart.
+        Replayed evidence that already produced the same assertion for this
+        subject and role must not undo a manual edit or a retirement.
         """
+        saved = []
         for c in candidates:
-            if self._backend.find_duplicate_candidate(c.assertion, c.raw_event_ids, c.subject_name):
+            if self._backend.find_duplicate_candidate(
+                c.assertion,
+                c.raw_event_ids,
+                c.subject_name,
+                subject_type=legacy_type(c.subject_entity_type, c.subject_is_owner),
+            ):
                 continue
             self._backend.save_candidate(c)
+            saved.append(c)
+        return saved
 
     def get_candidate(self, candidate_id: str) -> Candidate | None:
         return self._backend.get_candidate(candidate_id)
@@ -689,7 +703,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         # Reconciliation can append evidence or replace an Atom before the
         # normal promotion worker runs. Check ownership before either write.
         account_id = None
-        if candidate.subject_entity_type == "User":
+        if candidate.subject_is_owner:
             owner = check_entity(candidate, resolver=self)
             if owner.kind == "needs_review":
                 candidate.promotion_reason = owner.reason
@@ -718,8 +732,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             original = self.get_candidate(target["candidate_id"])
             atom = self.get_atom(target["atom_id"]) if target["atom_id"] else None
             assert original is not None
-            if "User" in (candidate.subject_entity_type, original.subject_entity_type) and (
-                candidate.subject_entity_type != original.subject_entity_type
+            if (candidate.subject_is_owner or original.subject_is_owner) and (
+                candidate.subject_is_owner != original.subject_is_owner
                 or (atom is not None and atom.entity_id != account_id)
                 or (atom is None and check_entity(original, resolver=self).kind == "needs_review")
             ):
@@ -786,7 +800,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             verbatim_quote=fact.quote,
             quote_event_id=event.id,
             subject_name="User" if fact.kind == "Preference" else assertion[:80],
-            subject_entity_type="User" if fact.kind == "Preference" else fact.kind,
+            subject_entity_type="Person" if fact.kind == "Preference" else fact.kind,
+            subject_is_owner=fact.kind == "Preference",
             target_entity_id=None,
             confidence="medium",
             importance="medium",
@@ -882,6 +897,34 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             limit=limit,
         )
 
+    def match_topic_ids(self, ids: Sequence[str]) -> dict[str, str]:
+        """Resolve only active topic IDs in this namespace."""
+        return self._backend.match_topic_ids(ids)
+
+    def list_topics(self, *, limit: int = 100) -> list[Topic]:
+        """List labels with live evidence, independent of entity names and pages."""
+        return self._backend.list_topics(limit=limit)
+
+    def atom_topic_names(self, atom_ids: Sequence[str]) -> dict[str, list[str]]:
+        """Batch topic labels for a bounded set of evidence IDs."""
+        return self._backend.atom_topic_names(atom_ids=atom_ids)
+
+    def topics_for_atom(self, atom_id: str) -> list[Topic]:
+        """Include historical links when inspecting a deprecated fact by ID."""
+        return self._backend.topics_for_atom(atom_id)
+
+    def atoms_for_topic(self, name: str, *, limit: int = 100) -> list[AtomCard]:
+        """Look up active evidence across subjects by exact normalized topic."""
+        return self._backend.atoms_for_topic(name, limit=limit)
+
+    def set_atom_topics(self, atom_id: str, names: Sequence[str]) -> None:
+        """Replace labels atomically. The old single-topic tree view shows the first."""
+        topics = normalize_topics(names)
+        with self._backend.transaction():
+            self._backend.set_atom_topics(atom_id, topics)
+            if leaf := self._backend.get_node_by_atom_id(atom_id):
+                self._backend.update_node(leaf.id, topic=topics[0] if topics else None)
+
     def find_atom_by_signature(self, sig: str) -> AtomCard | None:
         """Find the first non-deprecated atom globally whose assertion signature matches ``sig``.
 
@@ -897,13 +940,16 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         deprecated_at: datetime | None = None,
     ) -> bool:
         when = deprecated_at or datetime.now(UTC)
-        updated = self._backend.supersede_atom(old_atom_id, new_atom_id=new_atom_id, deprecated_at=when)
-        if updated:
-            for node in self._backend.get_tree():
-                if node.atom_id == old_atom_id:
-                    self._backend.delete_node(node.id)
+        with self._backend.transaction():
+            if not self._backend.supersede_atom(old_atom_id, new_atom_id=new_atom_id, deprecated_at=when):
+                return False
+            if previous := self.topics_for_atom(old_atom_id):
+                current = self.topics_for_atom(new_atom_id)
+                self.set_atom_topics(new_atom_id, [topic.name for topic in current + previous])
+            if node := self._backend.get_node_by_atom_id(old_atom_id):
+                self._backend.delete_node(node.id)
             self._drop_atom_vector(old_atom_id)
-        return updated
+        return True
 
     def deprecate_atom(
         self,
@@ -970,6 +1016,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         entity_id: str | None = None,
         entity_name: str | None = None,
         entity_type: EntityType = "Fact",
+        is_owner: bool = False,
+        topics: Sequence[str] = (),
         kind: CandidateType = "Fact",
         importance: ImportanceLevel = "medium",
         confidence: ConfidenceLevel = "high",
@@ -983,7 +1031,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         ``RawEvent → Candidate → AtomCard → entity-branch leaf`` chain as
         promotion so recall, FTS, and the memory tree stay consistent.
 
-        Pass ``entity_id`` to attach to an existing topic, or ``entity_name``
+        Pass ``entity_id`` to attach to an existing subject, or ``entity_name``
         (+ ``entity_type``) to resolve-or-create one. Pass an explicit ID
         if the stored account is ambiguous or its name conflicts.
 
@@ -996,6 +1044,12 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             raise ValueError("assertion must be a non-empty string")
         if entity_type not in _ENTITY_TYPES:
             raise ValueError(f"entity_type must be one of {sorted(_ENTITY_TYPES)}")
+        if type(is_owner) is not bool or (is_owner and entity_type not in ("User", "Person")):
+            raise ValueError("is_owner must be boolean and only applies to a Person")
+        is_owner = is_owner or entity_type == "User"
+        if entity_type == "User":
+            entity_type = "Person"
+        labels = normalize_topics(topics)
         if kind not in _ATOM_KINDS:
             raise ValueError(f"kind must be one of {sorted(_ATOM_KINDS)}")
         if importance not in _LEVELS:
@@ -1013,6 +1067,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 entity_id=entity_id,
                 entity_name=entity_name,
                 entity_type=entity_type,
+                is_owner=is_owner,
             )
             if self._find_live_duplicate(entity.id, text) is not None:
                 raise ValueError("duplicate assertion under this entity")
@@ -1033,6 +1088,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 quote_event_id=raw.id,
                 subject_name=entity.canonical_name,
                 subject_entity_type=entity.entity_type,
+                subject_is_owner=entity.is_owner,
                 target_entity_id=entity.id,
                 confidence=confidence,
                 importance=importance,
@@ -1042,6 +1098,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 created_at=now,
                 decided_at=now,
                 decided_by=actor,
+                payload={"topics": labels} if labels else {},
             )
             self.add_candidate(candidate)
             atom = AtomCard(
@@ -1071,6 +1128,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                             alias=normalized,
                             entity_id=entity.id,
                             entity_type=entity.entity_type,
+                            is_owner=entity.is_owner,
                             created_by=actor,
                             created_at=now,
                         )
@@ -1166,6 +1224,9 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 created_at=now,
             )
             self._backend.save_atom(new_atom)
+            # A corrected fact reuses its provenance, including possibly stale
+            # extracted labels. Only the current links should survive an edit.
+            self._backend.set_atom_topics(new_atom.id, [])
             if not self.supersede_atom(old.id, new_atom_id=new_atom.id, deprecated_at=now):
                 raise ValueError(f"atom {old.id!r} was replaced concurrently")
             branch = self.get_or_create_entity_branch(old.entity_id)
@@ -1207,11 +1268,14 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         terms: Sequence[str],
         *,
         entity_ids: Sequence[str] = (),
+        topic_ids: Sequence[str] = (),
         start: datetime | None = None,
         end: datetime | None = None,
         limit: int = 20,
     ) -> list[AtomCard]:
-        return self._backend.search_atom_terms(terms, entity_ids=entity_ids, start=start, end=end, limit=limit)
+        return self._backend.search_atom_terms(
+            terms, entity_ids=entity_ids, topic_ids=topic_ids, start=start, end=end, limit=limit
+        )
 
     def search_atoms_by_time_range(
         self,
@@ -1273,6 +1337,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         real name after the entity was initially created with a generic
         placeholder (e.g. 'User').
         """
+        if entity_id == UNASSIGNED_ENTITY_ID:
+            raise ValueError("cannot rename unassigned facts")
         return self._backend.update_entity_canonical_name(entity_id, canonical_name)
 
     def merge_entity(self, source_id: str, target_id: str) -> int:
@@ -1283,15 +1349,20 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         """
         if source_id == target_id:
             return 0
+        if UNASSIGNED_ENTITY_ID in (source_id, target_id):
+            raise ValueError("cannot merge unassigned facts")
         now = datetime.now(UTC)
         with self._backend.transaction():
-            if self._backend.get_entity(target_id) is None:
+            target = self._backend.get_entity(target_id)
+            if target is None:
                 raise ValueError("The merge target entity does not exist")
+            source = self._backend.get_entity(source_id)
+            if source is not None and source.is_owner != target.is_owner:
+                raise ValueError("cannot merge the account owner with another subject")
             migrated = self._backend.migrate_atoms_to_entity(source_id, target_id)
             if migrated:
                 self._backend.bump_entity_atom_count(target_id, delta=migrated, last_promoted_at=now)
             # All live source facts have either moved or become duplicates.
-            source = self._backend.get_entity(source_id)
             if source is not None and source.atom_count > 0:
                 self._backend.bump_entity_atom_count(source_id, delta=-source.atom_count)
             self._backend.append_journal(
@@ -1436,11 +1507,19 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     # ------------------------------------------------------------------
 
     def add_alias(self, alias: Alias) -> None:
+        if alias.entity_id == UNASSIGNED_ENTITY_ID:
+            raise ValueError("cannot add an alias to unassigned facts")
         self._backend.save_alias(alias)
 
     def match_entity_names(self, names: Sequence[str]) -> dict[str, list[Entity]]:
         """Return every owner of each normalized name or alias within this namespace."""
-        return self._backend.match_entity_names(names)
+        matches = self._backend.match_entity_names(names)
+        # v3 used Fact aliases to implement store(topic=...). Preserve the
+        # original records and hide only provable, topic-only anchors from routing.
+        facts = [e.id for rows in matches.values() for e in rows if e.entity_type == "Fact"]
+        excluded = self._backend.legacy_topic_anchors(facts) if facts else set()
+        excluded.add(UNASSIGNED_ENTITY_ID)
+        return {k: found for k, rows in matches.items() if (found := [e for e in rows if e.id not in excluded])}
 
     def find_entity_by_alias(self, alias: str) -> Entity | None:
         """Look up the entity that the given (already-normalized) alias resolves to."""
@@ -2172,11 +2251,9 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         All writes are wrapped in a single backend transaction so that a
         mid-flight exception leaves no partial rows (RISK-013).
         """
-        from octop_memory.domain.alias import normalize_alias
-
         now = datetime.now(UTC)
-
-        entity_name = topic.strip() if topic and topic.strip() else "General"
+        labels = normalize_topics([topic] if topic else [])
+        topic = labels[0] if labels else None
 
         with self._backend.transaction():
             raw = self.add_raw(
@@ -2187,32 +2264,21 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 payload={"metadata": dict(metadata) if metadata else {}},
             )
 
-            key = normalize_alias(entity_name)
-            owners = [e for e in self.match_entity_names([key]).get(key, []) if e.entity_type == "Fact"]
-            if len(owners) > 1:
-                raise ValueError("ambiguous topic; supply entity_id through create_atom")
-            entity = owners[0] if owners else None
+            # A label says what this concerns, not who it belongs to. Keep
+            # the required Atom FK on one neutral anchor without topic aliases.
+            entity = self.get_entity(UNASSIGNED_ENTITY_ID)
             if entity is None:
                 entity = Entity(
-                    id=str(uuid.uuid4()),
+                    id=UNASSIGNED_ENTITY_ID,
                     entity_type="Fact",
-                    canonical_name=entity_name,
-                    aliases=[entity_name],
+                    canonical_name="General",
+                    aliases=[],
                     atom_count=0,
                     created_at=now,
                 )
                 self.add_entity(entity)
-                normalized = normalize_alias(entity_name)
-                if normalized:
-                    self.add_alias(
-                        Alias(
-                            alias=normalized,
-                            entity_id=entity.id,
-                            entity_type=entity.entity_type,
-                            created_by="user",
-                            created_at=now,
-                        )
-                    )
+            elif entity.entity_type != "Fact" or entity.canonical_name != "General":
+                raise ValueError("reserved unassigned entity ID already in use")
 
             candidate = Candidate(
                 id=str(uuid.uuid4()),
@@ -2225,6 +2291,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 quote_event_id=raw.id,
                 subject_name=entity.canonical_name,
                 subject_entity_type=entity.entity_type,
+                subject_is_owner=entity.is_owner,
                 target_entity_id=entity.id,
                 confidence="high",
                 importance="medium",
@@ -2235,7 +2302,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 decided_at=now,
                 decided_by="user",
                 session_id=conversation_id,
-                payload={"metadata": dict(metadata) if metadata else {}},
+                payload={"metadata": dict(metadata) if metadata else {}, "topics": labels},
             )
             self.add_candidate(candidate)
 
@@ -2247,7 +2314,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 assertion=content,
                 verbatim_quote=content[:200],
                 quote_event_id=raw.id,
-                search_terms=[entity.canonical_name, topic] if topic else [entity.canonical_name],
+                search_terms=[],
                 occurred_at=raw.timestamp,
                 confidence="high",
                 importance="medium",
@@ -2392,10 +2459,11 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         entity_id: str | None,
         entity_name: str | None,
         entity_type: EntityType,
+        is_owner: bool,
     ) -> tuple[Entity, bool]:
         """Return ``(entity, created)`` for a manual atom write.
 
-        ``entity_id`` wins when provided. Otherwise resolve by User singleton,
+        ``entity_id`` wins when provided. Otherwise resolve by account role,
         alias, then canonical name; create a new entity when nothing matches.
         """
         from octop_memory.domain.alias import normalize_alias
@@ -2405,17 +2473,23 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             entity = self.get_entity(entity_id)
             if entity is None:
                 raise ValueError(f"entity {entity_id!r} not found")
+            if is_owner and not entity.is_owner:
+                raise ValueError("entity_id is not the account owner")
             return entity, False
 
         name = (entity_name or "").strip()
         if not name:
             raise ValueError("entity_id or entity_name is required")
 
-        if entity_type == "User" and (account := account_owner(self, name, inferred=False)) is not None:
+        if is_owner and (account := account_owner(self, name, inferred=False)) is not None:
             return account, False
 
         normalized = normalize_alias(name)
-        owners = [e for e in self.match_entity_names([normalized]).get(normalized, []) if e.entity_type == entity_type]
+        owners = [
+            e
+            for e in self.match_entity_names([normalized]).get(normalized, [])
+            if e.entity_type == entity_type and e.is_owner == is_owner and e.id != UNASSIGNED_ENTITY_ID
+        ]
         if len(owners) > 1:
             raise ValueError("ambiguous entity name; supply entity_id")
         if owners:
@@ -2425,6 +2499,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         entity = Entity(
             id=str(uuid.uuid4()),
             entity_type=entity_type,
+            is_owner=is_owner,
             canonical_name=name,
             aliases=[name],
             atom_count=0,
@@ -2505,6 +2580,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                     f"cannot attach 'leaf' under leaf parent {parent_id!r}; leaf nodes cannot have children"
                 )
 
+        if topic is None and (labels := self._backend.atom_topic_names(atom_ids=[atom.id]).get(atom.id)):
+            topic = labels[0]
         now = datetime.now(UTC)
         node = MemoryNode(
             id=str(uuid.uuid4()),

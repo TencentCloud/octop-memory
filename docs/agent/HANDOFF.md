@@ -6,15 +6,17 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**Person ownership follow-up to [#139](https://github.com/TencentCloud/octop-memory/pull/139) (local).**
-⚠️ Recall/write path change. A named transcript speaker could become the account's alias and
-a second User could receive the first User's facts. Keep the stored roles, require unambiguous
-ownership on promotion, manual writes and expiry, and isolate personal fields and follow-ups.
-The dedicated SQLite and PostgreSQL run passed 207 focused checks and the full gate passed
-2,340 with 39 skips. The separate vector and Harness suites covered 36 skipped cases. Hermes
-and Linux FD accounting remain unverified. See ADR-063. No historical profiles were merged.
-Replay of frozen extraction responses does not validate live model behavior or answer quality.
-Persistent sender bindings, role correction during review and reversible identity migration remain open.
+**Person roles and independent Topic links in [#139](https://github.com/TencentCloud/octop-memory/pull/139) (review, unreleased).**
+⚠️ Recall/write path change. See ADR-064 and `TestPersonAndTopic`. Use `is_owner` to distinguish
+namesakes and filter participant-only rosters. Schema v4 adds per-Atom links and keeps v3 IDs.
+A disposable v3 database built by the previous PR head passed v4 read, edit, unlink, reopen and old
+owner-reader checks. Keep mixed-version writers offline. No production store was modified.
+The full SQLite and PostgreSQL gate passed 2,406 tests with 39 skips before the forced-rescan regression was added. Optional vector tests (36)
+and local Harness tests (8) also ran separately. Hermes and Linux FD accounting remain unverified locally.
+Across 6,081 frozen prompts the ordered evidence IDs and rendered text matched the previous PR head
+with a role-aware participant filter. Keeping the old type-only script reduced LoCoMo full coverage
+from 739 to 692. Replaying 2,661 archived proposals does not validate fresh extraction or answer QA.
+Follow up on same-role namesakes, evidence warnings, host roster forwarding and dashboard topic browsing.
 
 **Combined search candidate (local, unreleased).** ⚠️ Recall/write path change.
 The project recall draft and the Atom ranking changes now share one route. A turn such as

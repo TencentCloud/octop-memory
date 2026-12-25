@@ -807,18 +807,17 @@ class MemoryRuntime:
         # plain retry could not recover them (#25 review, P1).
         next_seen = seen | {e.id for e in new_events}
         with self._memory.backend.transaction():
-            if result.candidates:
-                self._memory.add_candidates(result.candidates)
+            saved = self._memory.add_candidates(result.candidates) if result.candidates else []
             self._persist_seen_ids(session_id, next_seen, strict=True)
         seen.update(next_seen)
         response["candidates"] = len(result.candidates)
 
-        if promote and result.candidates:
+        if promote and saved:
             worker = PromotionWorker(
                 self._memory,
                 llm_hook=ModelEscalationHook(self._llm) if self._llm_configured else None,
             )
-            promo = worker.promote(result.candidates)
+            promo = worker.promote(saved)
             response["promotion"] = {
                 "promoted": promo.promoted,
                 "merged": promo.merged,
@@ -1292,6 +1291,14 @@ def _prepare_payload(
         for key in list(next_payload):
             if _looks_secret_key(key):
                 next_payload.pop(key, None)
+    # The extractor sees speaker metadata separately from message content.
+    # Keep an invalid marker when redacted: absence could imply an owner turn.
+    speaker = next_payload.get("speaker")
+    if isinstance(speaker, dict):
+        safe = {key: speaker[key] for key in ("name", "role", "entity_type") if isinstance(speaker.get(key), str)}
+        if privacy_cfg.get("store_raw_content") is False or _redact_payload_strings(safe, privacy_cfg) != safe:
+            safe = {}
+        next_payload["speaker"] = safe
     return _redact_payload_strings(next_payload, privacy_cfg)
 
 

@@ -4808,3 +4808,227 @@ class TestHistoryEvidence:
         hits = service.search("仓库搬迁有什么备用方案？", corpus="evidence")["hits"]
         assert [h["source_id"] for h in hits] == ["meeting"]
         assert hits[0]["role_hint"] == "user"
+
+
+@pytest.mark.usefixtures("deterministic_recall")
+class TestPersonAndTopic:
+    def test_owner_compatibility_filters_and_candidate_dedup(self, backend: Any) -> None:
+        from dataclasses import replace
+
+        from octop_memory.application import dashboard_data
+
+        memory = Memory(backend._ns, backend=backend)
+        first, me, _ = memory.create_atom("I like tea.", entity_type="Person", is_owner=True, entity_name="Alex")
+        _, peer, _ = memory.create_atom("I like tea.", entity_type="Person", entity_name="Alex")
+        _, same, created = memory.create_atom("I like pears.", entity_type="User", entity_name="Alex")
+        assert not created and same.id == me.id != peer.id
+        assert memory.find_entity_by_name("Alex", entity_type="Person") is None
+        assert memory.find_entity_by_name("Alex", entity_type="User").id == me.id
+        assert {(p.id, p.entity_type, p.is_owner) for p in memory.list_entities(entity_type="Person")} == {
+            (me.id, "Person", True),
+            (peer.id, "Person", False),
+        }
+        legacy = dashboard_data.list_entities(memory, {"entity_type": "User"})
+        assert legacy["total"] == 1 and legacy["items"][0]["entity_type"] == "User"
+        assert all(e["entity_type"] == "Person" for e in dashboard_data.list_entities(memory, {})["items"])
+        with pytest.raises(ValueError, match="account owner"):
+            memory.merge_entity(peer.id, me.id)
+        with pytest.raises(ValueError, match="account owner"):
+            memory.create_atom("Not me", entity_id=peer.id, entity_type="User")
+
+        original = memory.get_candidate(first.candidate_id)
+        assert original and original.subject_is_owner
+        other = replace(original, id="peer-copy", target_entity_id=peer.id, subject_is_owner=False, status="pending")
+        memory.add_candidates([other, replace(original, id="duplicate")])
+        assert memory.get_candidate("peer-copy") == other
+        assert memory.get_candidate("duplicate") is None
+
+    def test_retag_edit_clear_and_retire(self, backend: Any) -> None:
+        from octop_memory.application import dashboard_data
+
+        memory = Memory(backend._ns, backend=backend)
+        result = dashboard_data.create_atom(
+            memory,
+            {
+                "assertion": "Use dark ink.",
+                "entity_name": "Alex",
+                "entity_type": "Person",
+                "is_owner": True,
+                "topics": ["Pens", " PENS ", "Work"],
+            },
+        )
+        assert result["entity"]["is_owner"] and result["atom"]["topics"] == ["Pens", "Work"]
+        old = result["atom"]["id"]
+        leaf = backend.get_node_by_atom_id(old)
+        assert leaf.topic == "Pens"
+        assert memory.update(leaf.id, topic="Stationery")
+        assert not memory.atoms_for_topic("pens")
+        assert [t.name for t in memory.topics_for_atom(old)] == ["Stationery", "Work"]
+        with pytest.raises(ValueError):
+            memory.set_atom_topics(old, "Only one string")
+        current = memory.replace_atom(old, assertion="Use blue ink.")
+        assert current and memory.atoms_for_topic("work") == [current]
+        assert [t.name for t in memory.topics_for_atom(current.id)] == ["Stationery", "Work"]
+        assert memory.get(backend.get_node_by_atom_id(current.id).id).topic == "Stationery"
+        memory.set_atom_topics(current.id, [])
+        successor = memory.replace_atom(current.id, assertion="Use red ink.")
+        assert successor and not memory.topics_for_atom(successor.id)
+        assert not memory.list_topics()
+        assert [t.name for t in memory.topics_for_atom(old)] == ["Stationery", "Work"]
+        assert dashboard_data.list_atoms(memory, {})["items"][0]["topics"] == []
+
+    def test_subjects_take_precedence_and_topic_followups_require_live_links(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(backend._ns, backend=backend)
+        service = MemoryService(memory)
+        mine, me, _ = memory.create_atom(
+            "Port 7022.", entity_name="Riley", entity_type="Person", is_owner=True, topics=["Falcon"]
+        )
+        named = service.save("Port 7033.", topic="Riley")
+        assert [e.id for e in memory.match_entity_names(["riley"])["riley"]] == [me.id]
+        assert [s.source_id for s in service.recall("Riley port").snippets] == [mine.id]
+        assert [a.id for a in memory.atoms_for_topic("Riley")] == [named.atom_id]
+        assert [s.source_id for s in service.recall("Falcon", thread_id="t").snippets] == [mine.id]
+        assert not service.recall("What is his phone number?", thread_id="t").snippets
+        assert [s.source_id for s in service.recall("What is its port?", thread_id="t").snippets] == [mine.id]
+        memory.set_atom_topics(mine.id, [])
+        assert not service.recall("What is its port?", thread_id="t").snippets
+        assert memory.get_atom(mine.id) == mine
+
+    def test_topic_is_independent_of_an_unrelated_person(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(backend._ns, backend=backend)
+        service = MemoryService(memory)
+        first, person, _ = memory.create_atom(
+            "Port 7000.", entity_name="Casey", entity_type="Person", topics=["Maple", "Infra"]
+        )
+        second = service.save("Port 9000.", topic="Maple")
+        assert [e.id for e in memory.match_entity_names(["casey"])["casey"]] == [person.id]
+        assert not memory.match_entity_names(["maple", "infra", "general"])
+        assert {a.id for a in memory.atoms_for_topic("maple")} == {first.id, second.atom_id}
+        assert [s.source_id for s in service.recall("Casey Maple port").snippets] == [first.id]
+        assert {s.source_id for s in service.recall("Maple port").snippets} == {first.id, second.atom_id}
+
+    def test_label_cannot_override_pronoun_or_steal_other_untagged_facts(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(backend._ns, backend=backend)
+        service = MemoryService(memory)
+        a, alice, _ = memory.create_atom("Alice likes green tea.", entity_type="Person", entity_name="Alice")
+        memory.create_atom("Bob likes black tea.", entity_type="Person", entity_name="Bob", topics=["tea"])
+        question = "What kind of tea does she like?"
+        assert not service.recall(question).snippets
+        assert [s.source_id for s in service.recall("Alice tea").snippets] == [a.id]
+        service.recall("Alice", thread_id="t")
+        assert [s.source_id for s in service.recall(question, thread_id="t").snippets] == [a.id]
+        leaf = memory.store("Old keys are here.", topic="Keys")
+        neutral = memory.get_atom(leaf.atom_id).entity_id
+        with pytest.raises(ValueError, match="unassigned"):
+            memory.merge_entity(neutral, alice.id)
+        with pytest.raises(ValueError, match="unassigned"):
+            memory.merge_entity(alice.id, neutral)
+        with pytest.raises(ValueError, match="unassigned"):
+            memory.update_entity_canonical_name(neutral, "Alice")
+        assert memory.list_atoms(entity_id=alice.id) == [a]
+
+    def test_unscoped_hits_cannot_establish_a_shared_project(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        service = MemoryService(Memory(backend._ns, backend=backend))
+        service.save("Production runs on Kubernetes.", topic="Atlas")
+        first = service.save("The deployment port is 7101.", topic="Atlas")
+        service.save("The deployment port is 8202.", topic="Beacon")
+        assert service.recall("Atlas", thread_id="t").snippets
+        assert service.recall("Kubernetes", thread_id="t").snippets
+        assert [s.source_id for s in service.recall("它的端口是多少？", thread_id="t").snippets] == [first.atom_id]
+
+    def test_legacy_manual_anchor_does_not_hide_new_facts(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        m = Memory(backend._ns, backend=backend)
+        m.add_entity(_make_entity(id="old", canonical_name="Atlas", entity_type="Fact", aliases=["Atlas"]))
+        m.add_alias(Alias("atlas", "old", "Fact", "user", _now()))
+        original = "The release will use Docker."
+        m.add_raw_batch([_make_raw(content=original, event_type="manual")])
+        m.add_candidate(
+            _make_candidate(
+                subject_name="Atlas",
+                subject_entity_type="Fact",
+                title="Atlas",
+                target_entity_id="old",
+                extractor_version="manual/v1",
+                promotion_reason="Manual Memory.store() write",
+                status="promoted",
+                assertion=original,
+                verbatim_quote=original,
+            )
+        )
+        m.add_atom(
+            _make_atom(entity_id="old", assertion=original, verbatim_quote=original, search_terms=["Atlas", "Atlas"])
+        )
+        new = m.store("Production runs on Kubernetes.", topic="Atlas")
+        assert m.get_entity("old") and m.list_aliases(entity_id="old")
+        service = MemoryService(m)
+        assert {s.source_id for s in service.recall("Atlas").snippets} == {"atom-1", new.atom_id}
+        assert [s.source_id for s in service.recall("Atlas Kubernetes").snippets] == [new.atom_id]
+        m.create_atom("Ordinary fact.", entity_id="old")
+        assert m.match_entity_names(["atlas"])["atlas"][0].id == "old"
+
+    def test_assistant_text_cannot_rename_an_owner(self, backend: Any) -> None:
+        from octop_memory.pipeline.promotion import PromotionWorker
+
+        m = Memory(backend._ns, backend=backend)
+        m.add_entity(_make_entity(id="profile", entity_type="User", canonical_name="User", aliases=[]))
+        text = "Maybe Avery wants English replies."
+        m.add_raw_batch([_make_raw(content=text, event_type="assistant_message")])
+        candidate = _make_candidate(
+            subject_name="Avery",
+            subject_entity_type="Person",
+            subject_is_owner=True,
+            assertion=text,
+            verbatim_quote=text,
+        )
+        m.add_candidate(candidate)
+        assert PromotionWorker(m).promote([candidate]).needs_review == 1
+        assert m.get_entity("profile").canonical_name == "User" and not m.list_aliases(entity_id="profile")
+
+    def test_speaker_metadata_respects_capture_redaction(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.domain.identity import transcript_speaker
+
+        m = Memory(backend._ns, backend=backend)
+        service = MemoryService(m, config={"privacy": {"redact_patterns": ["private-marker"]}})
+        service._runtime.capture(
+            {
+                "events": [
+                    {
+                        "event_type": "user_message",
+                        "content": "private-marker has a preferred language.",
+                        "payload": {
+                            "speaker": {
+                                "entity_type": "Person",
+                                "name": "private-marker",
+                                "account_id": "private-marker",
+                            }
+                        },
+                    }
+                ]
+            }
+        )
+        [row] = m.list_raw()
+        assert "private-marker" not in str(row.payload) and "private-marker" not in row.content
+        assert "speaker" in row.payload and transcript_speaker(row) is None
+
+    def test_owner_document_does_not_suppress_a_participants_own_words(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        m = Memory(backend._ns, backend=backend)
+        text = "I prefer green tea."
+        a, _, _ = m.create_atom(text, entity_type="Person", entity_name="Casey")
+        m.create_atom(text, entity_type="Person", is_owner=True, entity_name="Robin")
+        service = MemoryService(m)
+        doc = {"USER.md": text}
+        assert [s.source_id for s in service.recall("Casey tea", manual_context=doc).snippets] == [a.id]
+        assert not service.recall("Robin tea", manual_context=doc).snippets

@@ -37,10 +37,16 @@ def test_render_prompt_includes_few_shot_examples() -> None:
     assert "记住" in prompt or "remember" in prompt.lower()
 
 
-def test_render_prompt_lists_six_entity_types() -> None:
+def test_render_prompt_lists_person_roles_and_independent_topics() -> None:
     prompt = render_prompt("[]", max_candidates=20)
-    for et in ("User", "Person", "Project", "Decision", "Task", "Fact"):
-        assert et in prompt
+    for et in ("Person", "Project", "Decision", "Task", "Fact"):
+        assert f'  - "{et}"' in prompt
+    assert '"entity_type": "User"' not in prompt and '  - "User"' not in prompt
+    assert '"role": "owner"' in prompt and '"role": "participant"' in prompt
+    assert '"topics": ["Python", "代码风格"]' in prompt
+    # Unconfirmed advice from the assistant cannot become an owner preference.
+    example = prompt.split("Example 4 —", 1)[1].split("Example 5 —", 1)[0]
+    assert '{"candidates": []}' in example
 
 
 def test_render_prompt_contains_output_schema_keys() -> None:

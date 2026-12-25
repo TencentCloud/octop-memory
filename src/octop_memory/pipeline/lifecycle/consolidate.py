@@ -51,6 +51,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
 from octop_memory.pipeline.recall.suppress import DEFAULT_JACCARD_THRESHOLD, jaccard
 from octop_memory.types import AtomCard, ConfidenceLevel, ImportanceLevel, JournalEntry
 
@@ -159,7 +160,9 @@ def run_consolidation(
 
     entities = memory.list_entities(entity_type=entity_type, limit=max_entities)  # type: ignore[arg-type]
     for entity in entities:
-        if entity.atom_count < min_atoms:
+        # The neutral anchor satisfies an FK. It cannot establish that two
+        # similar statements describe the same person or even the same topic.
+        if entity.id == UNASSIGNED_ENTITY_ID or entity.atom_count < min_atoms:
             continue
         stats.entities_scanned += 1
         clusters = _consolidate_entity(

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.topics import topic_id
 
 if TYPE_CHECKING:
     from octop_memory.core import Memory
@@ -35,7 +36,7 @@ def mention_owners(memory: Memory, texts: list[str]) -> dict[str, list[Entity]]:
     return memory.match_entity_names(tuple(keys))
 
 
-def mentions(text: str, owners: dict[str, list[Entity]]) -> list[tuple[int, int, str]]:
+def mentions(text: str, owners: Container[str]) -> list[tuple[int, int, str]]:
     if text in owners:
         return [(0, len(text), text)]
     hits = sorted((span for span in name_spans(text) if span[2] in owners), key=lambda span: (span[0], -span[1]))
@@ -91,6 +92,24 @@ def project_hint(query: str) -> str | None:
     }:
         return None
     return key
+
+
+def resolve_topics(memory: Memory, residual: str) -> tuple[dict[str, str], str]:
+    """Match active labels only in text left after real subjects were resolved."""
+    text = residual.strip()
+    if not text:
+        return {}, residual
+    keys = {name: topic_id(name) for _, _, name in name_spans(text)}
+    keys[text] = topic_id(text)
+    live = memory.match_topic_ids(tuple(keys.values()))
+    if not live:
+        return {}, residual
+    selected: dict[str, str] = {}
+    remaining = list(text)
+    for start, end, name in mentions(text, {key for key, tid in keys.items() if tid in live}):
+        selected[keys[name]] = name
+        remaining[start:end] = " " * (end - start)
+    return selected, "".join(remaining)
 
 
 def resolve_mentions(

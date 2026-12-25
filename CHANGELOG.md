@@ -13,6 +13,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Added
 
+- Store independent topics across facts. People share one Person model with an account role. Upgrades retain legacy User inputs, IDs, evidence and v1 backups. Explicit participants stay out of owner diaries and ambiguous account writes enter review.
 - Explicit `corpus="evidence"` search on Python, bridge and standalone MCP returns dialogue quotations with speaker roles and source paths.
 - Optional local ONNX mean-pooled embeddings for the managed Chroma projection. Existing embedding providers and the disabled default are preserved.
 - Optional `now`, `context_entity_ids` and `per_entity_cap` keywords on `MemoryService.recall` for local calendar boundaries, verified name disambiguation and per-owner allocation.

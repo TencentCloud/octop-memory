@@ -522,7 +522,7 @@ No new browser capture, embedding calls, automatic sources, storage tables or wr
 A role on a snapshot describes its recorder. It conveys no approval or evidence of a completed
 action. Compare site mixing, requested-label visibility and readback cost separately from QA.
 
-## ADR-063: Separate the account role, speaker and fact owner (local implementation)
+## ADR-063: Separate the account role, speaker and fact owner (domain types superseded by ADR-064)
 
 The storage contract uses User for a namespace's account and Person for another human. A transcript
 can contain several speakers, each recorded as a user message. Collapsing both types by display name
@@ -536,3 +536,16 @@ An optional roster still disambiguates only a single matching name.
 This favors missed recall and extra review over attaching a claim to the wrong owner. Existing
 collisions remain visible. Revisit a single person identity plus namespace roles after stable host
 identity bindings, reversible migration and legacy readers can be verified together.
+
+## ADR-064: Person roles and independent Atom topics (PR #139)
+
+Keep ADR-063's ownership checks. Replace two human domain types with Person and a namespace owner flag.
+Keep the old SQL and backup discriminator at the boundary so old IDs, quotes, vector keys and owner-only
+dashboard reads survive. Never infer identity from a shared name. This choice does not provide durable
+external sender bindings.
+
+A subject can share many topics with other subjects. Store ordered links by Atom, with a normalized
+topic key inside each namespace. Treat the first link as the legacy tree label. Only explicit leaf
+labels or verifiable legacy manual-write evidence justify a backfill. Preserve mixed Fact entities.
+Use a neutral FK for facts with no subject. Exclude it from identity matching, automatic merging,
+personal summaries and thread focus. Prompt changes and SQL constraints need no graph service.

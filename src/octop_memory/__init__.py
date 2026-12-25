@@ -9,6 +9,7 @@ from octop_memory.types import (
     MemoryNode,
     ThreadState,
     ThreadSummary,
+    Topic,
 )
 
 try:
@@ -50,5 +51,6 @@ __all__ = [
     "MemoryService",
     "ThreadState",
     "ThreadSummary",
+    "Topic",
     "__version__",
 ]

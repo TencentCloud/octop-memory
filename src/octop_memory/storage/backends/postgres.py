@@ -16,9 +16,12 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from octop_memory.domain.datetime import as_utc
+from octop_memory.domain.identity import legacy_type
 from octop_memory.domain.raw_search import IMAGE_BLOCK_TYPES, IMAGE_PAYLOAD_FIELDS, IMAGE_PLACEHOLDERS
 from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
+from octop_memory.domain.topics import topic_id
 from octop_memory.storage.backends import _UNSET, CodexReviewEvidence, SearchIndexUpgradeRequired, _Unset
+from octop_memory.storage.backends import topics as topic_store
 from octop_memory.storage.backends.namespace import normalize_namespace
 from octop_memory.storage.backends.postgres_pool import acquire_pool
 from octop_memory.types import (
@@ -39,6 +42,7 @@ from octop_memory.types import (
     MemoryNode,
     RawEvent,
     RawEventType,
+    Topic,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,7 +57,7 @@ _RAW_SEARCH_INDEX = "raw_events_text_v1_fts"
 
 # Version of the shared-table layout, stamped into ``meta``. Bump when the
 # DDL below changes shape and add a corresponding migration.
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 # Arbitrary constant identifying "octop-memory DDL" for pg_advisory_xact_lock,
 # so concurrent Memory instances (multiple agents / processes booting at once)
@@ -69,14 +73,13 @@ _FTS_INDEXES: tuple[tuple[str, str, str], ...] = (
     ("episodes", "fts_tsv", "episodes_fts"),
 )
 
-# Tables owned by this backend, in parent-before-child order (memory_nodes has
-# a self-reference only, so ordering is irrelevant today, but keep the list as
-# the single source of truth for purge/migration loops).
+# Parent-before-child for legacy copies. Purge explicitly deletes edges first.
 _TABLES = (
-    "memory_nodes",
     "raw_events",
     "candidates",
     "atoms",
+    "atom_topics",
+    "memory_nodes",
     "entities",
     "aliases",
     "entity_pages",
@@ -149,6 +152,7 @@ class PostgresMemoryBackend:
             with self._connection():
                 self._init_schema()
                 self._migrate_legacy_schema()
+                self._migrate_atom_topics()
                 self._migrate_pre_rename_schema()
         except BaseException:
             self.close()
@@ -412,6 +416,22 @@ class PostgresMemoryBackend:
                 cur, indexes, "CREATE INDEX IF NOT EXISTS atoms_superseded ON atoms(namespace, superseded_by)"
             )
             _ensure_index(cur, indexes, "CREATE INDEX IF NOT EXISTS atoms_fts ON atoms USING GIN(fts_tsv)")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS atom_topics (
+                    namespace TEXT NOT NULL,
+                    atom_id TEXT NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    PRIMARY KEY (namespace, atom_id, topic_id),
+                    FOREIGN KEY (namespace, atom_id) REFERENCES atoms(namespace, id) ON DELETE CASCADE
+                )
+            """)
+            _ensure_index(
+                cur,
+                indexes,
+                "CREATE INDEX IF NOT EXISTS atom_topics_topic ON atom_topics(namespace, topic_id, atom_id)",
+            )
 
             # ----------------------------------------------------------
             # M2: L3 Entities (minimal — no summary; D28)
@@ -946,6 +966,30 @@ class PostgresMemoryBackend:
         except psycopg.Error:
             logger.exception("could not migrate namespace %r from the pre-1.0 schema", self._ns)
 
+    def _migrate_atom_topics(self) -> None:
+        """Claim just this namespace, streaming explicit leaf links in the same transaction."""
+        with self._conn.transaction(), self._conn.cursor() as cur:
+            cur.execute(f"SET LOCAL lock_timeout = '{_DDL_LOCK_TIMEOUT}'")
+            cur.execute(
+                "INSERT INTO meta(key, value) VALUES (%s, '1') ON CONFLICT DO NOTHING RETURNING key",
+                (self._meta_key(topic_store.TOPIC_MIGRATION),),
+            )
+            if cur.fetchone() is None:
+                return
+            with self._conn.cursor(name="topic_backfill") as leaves:
+                leaves.execute(
+                    """SELECT n.atom_id, n.topic FROM memory_nodes n
+                       JOIN atoms a ON a.namespace = n.namespace AND a.id = n.atom_id
+                       WHERE n.namespace = %s AND n.level = 'leaf' AND n.topic IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM atom_topics t
+                                         WHERE t.namespace = n.namespace AND t.atom_id = n.atom_id)""",
+                    (self._ns,),
+                )
+                while batch := leaves.fetchmany(500):
+                    self._insert_atom_topics(
+                        cur, [edge for row in batch for edge in topic_store.topic_rows(row["atom_id"], [row["topic"]])]
+                    )
+
     def legacy_schema_status(self) -> dict[str, Any]:
         """Rows of this namespace in the pre-1.0 schema. See :mod:`postgres_legacy`."""
         from octop_memory.storage.backends import postgres_legacy
@@ -998,9 +1042,9 @@ class PostgresMemoryBackend:
             # see that schema, since access may be granted later.
             postgres_legacy.lock_namespace(cur, self._ns)
             postgres_legacy.mark_purged(cur, self._ns)
-            # Children before parents: memory_nodes self-FK is the only one.
+            # Delete children first so the return value also counts cascaded links.
             cur.execute("SET CONSTRAINTS ALL DEFERRED")
-            for table in ("raw_capture_keys", *_TABLES):
+            for table in ("raw_capture_keys", *reversed(_TABLES)):
                 cur.execute(f"DELETE FROM {table} WHERE namespace = %s", (self._ns,))
                 total += _rowcount(cur.rowcount)
         return total
@@ -1416,6 +1460,8 @@ class PostgresMemoryBackend:
         assertion: str,
         raw_event_ids: list[str],
         subject_name: str | None = None,
+        *,
+        subject_type: EntityType | None = None,
     ) -> bool:
         """True when a ``promoted`` candidate with identical assertion + subject_name + raw_event_ids already exists.
 
@@ -1428,13 +1474,15 @@ class PostgresMemoryBackend:
         target_ids = frozenset(raw_event_ids)
         with self._cursor() as cur:
             cur.execute(
-                """SELECT raw_event_ids FROM candidates
+                """SELECT raw_event_ids, subject_entity_type FROM candidates
                     WHERE namespace = %s AND assertion = %s AND subject_name = %s
                       AND status = 'promoted'""",
                 (self._ns, assertion, subject_name),
             )
             rows = cur.fetchall()
         for row in rows:
+            if subject_type is not None and row["subject_entity_type"] != subject_type:
+                continue
             existing = self._coerce_jsonb(row["raw_event_ids"])
             if existing and frozenset(existing) == target_ids:
                 return True
@@ -1515,7 +1563,7 @@ class PostgresMemoryBackend:
                     candidate.verbatim_quote,
                     candidate.quote_event_id,
                     candidate.subject_name,
-                    candidate.subject_entity_type,
+                    legacy_type(candidate.subject_entity_type, candidate.subject_is_owner),
                     candidate.target_entity_id,
                     candidate.confidence,
                     candidate.importance,
@@ -1643,7 +1691,16 @@ class PostgresMemoryBackend:
                      assertion, verbatim_quote, quote_event_id, search_terms,
                      occurred_at, confidence, importance,
                      superseded_by, deprecated_at, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING (
+                        SELECT jsonb_build_object(
+                            'title', c.title, 'extractor_version', c.extractor_version,
+                            'promotion_reason', c.promotion_reason,
+                            'topics', CASE WHEN c.payload->'topics' IS NULL THEN NULL
+                                           WHEN jsonb_typeof(c.payload->'topics') = 'array' THEN c.payload->'topics'
+                                           ELSE '[]'::jsonb END
+                        ) FROM candidates c WHERE c.namespace = atoms.namespace AND c.id = atoms.candidate_id
+                    ) AS candidate""",
                 (
                     self._ns,
                     atom.id,
@@ -1662,6 +1719,102 @@ class PostgresMemoryBackend:
                     atom.created_at,
                 ),
             )
+            names = topic_store.candidate_topics(atom, cur.fetchone()["candidate"])
+            self._insert_atom_topics(cur, topic_store.topic_rows(atom.id, names))
+
+    def _insert_atom_topics(self, cur: Any, rows: Sequence[tuple[str, str, str, int]]) -> None:
+        if rows:
+            cur.executemany(
+                """INSERT INTO atom_topics(namespace, atom_id, topic_id, name, position)
+                   VALUES (%s, %s, %s, %s, %s)""",
+                [(self._ns, *row) for row in rows],
+            )
+
+    def set_atom_topics(self, atom_id: str, names: Sequence[str]) -> None:
+        rows = topic_store.topic_rows(atom_id, names)
+        with self._cursor() as cur:
+            cur.execute("SELECT 1 FROM atoms WHERE namespace = %s AND id = %s FOR UPDATE", (self._ns, atom_id))
+            if not cur.fetchone():
+                raise ValueError(f"unknown atom_id {atom_id!r}")
+            cur.execute("DELETE FROM atom_topics WHERE namespace = %s AND atom_id = %s", (self._ns, atom_id))
+            self._insert_atom_topics(cur, rows)
+
+    def list_topics(self, *, limit: int = 100) -> list[Topic]:
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT t.topic_id, MIN(t.name COLLATE "C") AS name, COUNT(*) AS atom_count
+                   FROM atom_topics t JOIN atoms a ON a.namespace = t.namespace AND a.id = t.atom_id
+                   WHERE t.namespace = %s AND a.deprecated_at IS NULL GROUP BY t.topic_id
+                   ORDER BY atom_count DESC, name, t.topic_id LIMIT %s""",
+                (self._ns, max(0, limit)),
+            )
+            return topic_store.read_topics(cur)
+
+    def legacy_topic_anchors(self, entity_ids: Sequence[str]) -> set[str]:
+        if not entity_ids:
+            return set()
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT DISTINCT e.id AS entity_id, e.canonical_name,
+                   CASE WHEN c.extractor_version = 'manual/v1' AND c.promotion_reason = 'Manual Memory.store() write'
+                             AND c.subject_entity_type = 'Fact' AND c.target_entity_id = e.id
+                             AND c.subject_name = e.canonical_name
+                             AND a.search_terms = jsonb_build_array(e.canonical_name, c.title)
+                        THEN c.title END AS label
+                   FROM entities e JOIN atoms a ON a.namespace = e.namespace AND a.entity_id = e.id
+                   LEFT JOIN candidates c ON c.namespace = a.namespace AND c.id = a.candidate_id
+                   WHERE e.namespace = %s AND e.entity_type = 'Fact' AND e.id = ANY(%s)""",
+                (self._ns, list(entity_ids)),
+            )
+            return topic_store.legacy_anchors(cur)
+
+    def match_topic_ids(self, ids: Sequence[str]) -> dict[str, str]:
+        if not ids:
+            return {}
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT k.topic_id, (
+                        SELECT t.name FROM atom_topics t JOIN atoms a ON a.namespace = t.namespace AND a.id = t.atom_id
+                        WHERE t.namespace = %s AND t.topic_id = k.topic_id AND a.deprecated_at IS NULL
+                        ORDER BY t.atom_id LIMIT 1
+                    ) AS name FROM unnest(%s::text[]) AS k(topic_id)""",
+                (self._ns, list(dict.fromkeys(ids))),
+            )
+            return {row["topic_id"]: row["name"] for row in cur if row["name"] is not None}
+
+    def topics_for_atom(self, atom_id: str) -> list[Topic]:
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT t.topic_id, t.name, COUNT(a.id) AS atom_count
+                   FROM atom_topics t
+                   JOIN atom_topics s ON s.namespace = t.namespace AND s.topic_id = t.topic_id
+                   LEFT JOIN atoms a ON a.namespace = s.namespace AND a.id = s.atom_id AND a.deprecated_at IS NULL
+                   WHERE t.namespace = %s AND t.atom_id = %s GROUP BY t.topic_id, t.name, t.position
+                   ORDER BY t.position""",
+                (self._ns, atom_id),
+            )
+            return topic_store.read_topics(cur)
+
+    def atom_topic_names(self, *, atom_ids: Sequence[str] | None = None) -> dict[str, list[str]]:
+        if atom_ids is not None and not atom_ids:
+            return {}
+        with self._cursor() as cur:
+            where = "AND atom_id = ANY(%s)" if atom_ids is not None else ""
+            cur.execute(
+                f"SELECT atom_id, name FROM atom_topics WHERE namespace = %s {where} ORDER BY atom_id, position",
+                (self._ns, list(atom_ids)) if atom_ids is not None else (self._ns,),
+            )
+            return topic_store.group_topic_names(cur)
+
+    def atoms_for_topic(self, name: str, *, limit: int = 100) -> list[AtomCard]:
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT a.* FROM atom_topics t JOIN atoms a ON a.namespace = t.namespace AND a.id = t.atom_id
+                   WHERE t.namespace = %s AND t.topic_id = %s AND a.deprecated_at IS NULL
+                   ORDER BY a.created_at DESC, a.id DESC LIMIT %s""",
+                (self._ns, topic_id(name), max(0, limit)),
+            )
+            return [self._row_to_atom(row) for row in cur]
 
     def get_atom(self, atom_id: str) -> AtomCard | None:
         with self._cursor() as cur:
@@ -1813,6 +1966,7 @@ class PostgresMemoryBackend:
         terms: Sequence[str],
         *,
         entity_ids: Sequence[str] = (),
+        topic_ids: Sequence[str] = (),
         start: datetime | None = None,
         end: datetime | None = None,
         limit: int = 20,
@@ -1859,6 +2013,9 @@ class PostgresMemoryBackend:
         if entity_ids:
             clauses.append("a.entity_id = ANY(%s)")
             args.append(list(entity_ids))
+        if topic_ids:
+            clauses.append("a.id IN (SELECT atom_id FROM atom_topics WHERE namespace = %s AND topic_id = ANY(%s))")
+            args.extend((self._ns, list(topic_ids)))
         if start is not None:
             clauses.append("a.occurred_at >= %s")
             args.append(start)
@@ -1998,6 +2155,7 @@ class PostgresMemoryBackend:
                 sig = normalize_alias(atom.assertion)
                 if sig and sig in target_sig_map:
                     keeper_id = target_sig_map[sig]
+                    topic_store.merge_topics(self, keeper_id, atom.id)
                     cur.execute(
                         """UPDATE atoms SET superseded_by = %s, deprecated_at = %s
                             WHERE namespace = %s AND id = %s""",
@@ -2027,7 +2185,7 @@ class PostgresMemoryBackend:
                 (
                     self._ns,
                     entity.id,
-                    entity.entity_type,
+                    legacy_type(entity.entity_type, entity.is_owner),
                     entity.canonical_name,
                     Jsonb(entity.aliases),
                     entity.atom_count,
@@ -2056,9 +2214,9 @@ class PostgresMemoryBackend:
                 cur.execute(
                     """SELECT * FROM entities
                         WHERE namespace = %s
-                          AND LOWER(canonical_name) = LOWER(%s) AND entity_type = %s
+                          AND LOWER(canonical_name) = LOWER(%s) AND entity_type IN (%s, %s)
                         LIMIT 2""",
-                    (self._ns, canonical_name, entity_type),
+                    (self._ns, canonical_name, entity_type, legacy_type(entity_type, True)),
                 )
             else:
                 cur.execute(
@@ -2081,10 +2239,10 @@ class PostgresMemoryBackend:
             if entity_type is not None:
                 cur.execute(
                     """SELECT * FROM entities
-                        WHERE namespace = %s AND entity_type = %s
+                        WHERE namespace = %s AND entity_type IN (%s, %s)
                         ORDER BY canonical_name
                         LIMIT %s""",
-                    (self._ns, entity_type, limit),
+                    (self._ns, entity_type, legacy_type(entity_type, True), limit),
                 )
             else:
                 cur.execute(
@@ -2147,7 +2305,7 @@ class PostgresMemoryBackend:
                     self._ns,
                     alias.alias,
                     alias.entity_id,
-                    alias.entity_type,
+                    legacy_type(alias.entity_type, alias.is_owner),
                     alias.created_by,
                     alias.created_at,
                 ),
@@ -2169,7 +2327,7 @@ class PostgresMemoryBackend:
                 """SELECT * FROM entities WHERE namespace = %s AND entity_type = %s AND id <> %s
                     AND starts_with(lower(canonical_name), %s)
                         ORDER BY lower(canonical_name), id LIMIT %s""",
-                (self._ns, entity.entity_type, entity.id, prefix, limit),
+                (self._ns, legacy_type(entity.entity_type, entity.is_owner), entity.id, prefix, limit),
             )
             rows = cur.fetchall()
         return [self._row_to_entity(row) for row in rows]

@@ -26,6 +26,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from octop_memory.domain.identity import document_identifies_subject
 from octop_memory.domain.retention import MANUAL_DOCUMENTS_RECALL_KEY, manual_documents_revision, normalize_manual_fact
 from octop_memory.pipeline.recall.rerank import RankedSnippet
 
@@ -39,7 +40,9 @@ def manual_recall_policy(memory: Memory) -> dict[str, Any]:
     return dict(json.loads(memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY) or "{}"))
 
 
-def duplicates_manual_context(atom: AtomCard, policy: dict[str, Any], context: dict[str, str] | None) -> bool:
+def duplicates_manual_context(
+    memory: Memory, atom: AtomCard, policy: dict[str, Any], context: dict[str, str] | None
+) -> bool:
     """Suppress duplicates only against the actual session's document snapshot."""
     if context is None:
         return False
@@ -49,9 +52,12 @@ def duplicates_manual_context(atom: AtomCard, policy: dict[str, Any], context: d
     ):
         return True
     normalized = normalize_manual_fact(atom.assertion)
-    return bool(normalized) and any(
+    if not normalized or not any(
         normalized == normalize_manual_fact(line) for body in context.values() for line in body.splitlines()
-    )
+    ):
+        return False
+    # Equal first-person statements can belong to two different people.
+    return document_identifies_subject(memory, memory.get_entity(atom.entity_id), atom.assertion)
 
 
 DEFAULT_JACCARD_THRESHOLD = 0.85

@@ -25,6 +25,7 @@ from typing import Literal, Protocol
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.identity import (
     GENERIC_USER_NAMES,
+    UNASSIGNED_ENTITY_ID,
     AccountDirectory,
     AmbiguousAccount,
     account_owner,
@@ -272,7 +273,7 @@ def check_entity(
 ) -> PromotionOutcome:
     """Resolve which entity this candidate's atom should hang off.
 
-    Reuse the User singleton or one exact owner of the declared type.
+    Reuse the account owner or one exact match for the declared type and role.
     Ambiguous exact names and model-suggested aliases enter review with
     their evidence intact. Unmatched names start separate entities.
     """
@@ -288,16 +289,17 @@ def check_entity(
     normalized = normalize_alias(subject)
 
     # A message's speaker and a fact's subject can differ. An unconfirmed
-    # User label must never rename a namespace account from a Person quote.
-    if candidate.subject_entity_type == "User":
+    # owner label must never rename an account from a participant quote.
+    if candidate.subject_is_owner:
         if candidate.quote_event_id not in candidate.raw_event_ids:
             return PromotionOutcome(kind="needs_review", reason="ambiguous account: quote outside cited events")
         quote = resolver.get_raw(candidate.quote_event_id)
+        speaker = transcript_speaker(quote) if quote is not None else None
         if quote is not None:
-            raw_speaker = quote.payload.get("speaker")
-            if isinstance(raw_speaker, dict) and raw_speaker.get("entity_type") == "Person":
-                return PromotionOutcome(kind="needs_review", reason="ambiguous account: quoted speaker is a Person")
-            speaker = transcript_speaker(quote)
+            if quote.event_type not in ("user_message", "manual"):
+                return PromotionOutcome(kind="needs_review", reason="ambiguous account: no user-authored evidence")
+            if quote.payload.get("speaker") is not None and (not speaker or speaker["role"] != "owner"):
+                return PromotionOutcome(kind="needs_review", reason="ambiguous account: unverified account speaker")
             if speaker and (
                 not candidate.verbatim_quote.strip()
                 or candidate.verbatim_quote not in quote.content
@@ -305,7 +307,9 @@ def check_entity(
             ):
                 return PromotionOutcome(kind="needs_review", reason="ambiguous account: speaker or quote mismatch")
         try:
-            account = account_owner(resolver, subject, inferred=True)
+            # A single host-attributed quote can identify an owner even
+            # when a participant has the same name. Mixed evidence cannot.
+            account = account_owner(resolver, subject, inferred=speaker is None or len(candidate.raw_event_ids) != 1)
         except AmbiguousAccount as exc:
             return PromotionOutcome(kind="needs_review", reason=str(exc))
         if account is not None:
@@ -314,13 +318,13 @@ def check_entity(
             kind="promote",
             reason="first account in this namespace",
             new_entity_canonical_name=subject,
-            new_entity_type="User",
+            new_entity_type="Person",
         )
 
     owners = [
         e
         for e in resolver.match_entity_names([normalized]).get(normalized, [])
-        if e.entity_type == candidate.subject_entity_type
+        if e.id != UNASSIGNED_ENTITY_ID and e.entity_type == candidate.subject_entity_type and not e.is_owner
     ]
     if len(owners) > 1:
         return PromotionOutcome(kind="needs_review", reason=f"ambiguous entity name: {subject!r}")
@@ -338,12 +342,9 @@ def check_entity(
         )
         if existing:
             pairs: list[tuple[str, str]] = [
-                (
-                    str(getattr(e, "id", "")),
-                    str(getattr(e, "canonical_name", "")),
-                )
+                (e.id, e.canonical_name)
                 for e in existing
-                if getattr(e, "id", None) and getattr(e, "canonical_name", None)
+                if e.id != UNASSIGNED_ENTITY_ID and not e.is_owner and e.id and e.canonical_name
             ]
             if pairs:
                 allowed_ids = {pid for pid, _ in pairs}

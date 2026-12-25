@@ -21,6 +21,7 @@ def _entity_to_dict(e: Entity) -> dict[str, Any]:
     return {
         "id": e.id,
         "entity_type": e.entity_type,
+        "is_owner": e.is_owner,
         "canonical_name": e.canonical_name,
         "aliases": e.aliases,
         "atom_count": e.atom_count,
@@ -64,7 +65,8 @@ def list_cmd(
         click.echo("No entities found.")
         return
     for e in entities:
-        click.echo(f"{e.id[:8]}  {e.entity_type:10s}  atoms={e.atom_count:3d}  {e.canonical_name}")
+        role = " [owner]" if e.is_owner else ""
+        click.echo(f"{e.id[:8]}  {e.entity_type:10s}{role}  atoms={e.atom_count:3d}  {e.canonical_name}")
 
 
 @entity_group.command(name="show")
@@ -106,6 +108,8 @@ def show_cmd(ctx: click.Context, entity_id: str) -> None:
 
     click.echo(f"id             : {e.id}")
     click.echo(f"type           : {e.entity_type}")
+    if e.entity_type == "Person":
+        click.echo(f"is_owner       : {e.is_owner}")
     click.echo(f"canonical_name : {e.canonical_name}")
     click.echo(f"atom_count     : {e.atom_count}")
     click.echo(f"created_at     : {e.created_at.isoformat()}")

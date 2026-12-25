@@ -13,7 +13,7 @@ can attribute outputs to the prompt version that produced them.
 
 from __future__ import annotations
 
-PAGE_REGEN_VERSION = "page_v1.1"
+PAGE_REGEN_VERSION = "page_v1.2"
 """Version tag stored on every page_regen journal entry.
 
 Bump when:
@@ -56,7 +56,7 @@ Rules:
    markdown, no period, no quotes around it. Keep it under 30 chars.
 
 4. topics is a flat list of 1-5 short keywords (no spaces) extracted
-   from the atoms. Used by the M4 query router.
+   from the atoms. These page keywords do not assign topics to atoms.
 
 5. Preserve negations and qualifiers verbatim from atom assertions
    (do NOT paraphrase ``decided NOT to use X`` into ``decided to use X``).
@@ -73,9 +73,14 @@ Rules:
    Simplified Chinese (简体中文). ``topics`` keywords should reuse the
    atoms' own wording. ``atom-id`` citations stay verbatim regardless.
 
+9. For a Person, respect the account role below. Keep a participant's
+   preferences and first-person quotes separate from the account owner's,
+   even if their names match. Never infer identity from a topic or name.
+
 ENTITY:
 - canonical_name: {canonical_name}
 - entity_type: {entity_type}
+- account_role: {account_role}
 
 ATOMS (newest first; cite by id):
 {atoms_json}
@@ -89,6 +94,7 @@ def render_page_regen_prompt(
     canonical_name: str,
     entity_type: str,
     atoms_json: str,
+    is_owner: bool = False,
 ) -> str:
     """Render the regen prompt for one entity.
 
@@ -96,13 +102,18 @@ def render_page_regen_prompt(
         canonical_name: Entity canonical name (D34/D36 — informs the LLM
             who/what the page is about).
         entity_type: One of ``EntityType`` literal values.
+        is_owner: Whether this Person owns the account.
         atoms_json: JSON-serialised list of ``{id, importance, confidence,
             assertion, verbatim_quote, occurred_at}`` objects, newest
             first. Caller is responsible for trimming to budget.
     """
+    if entity_type == "User":
+        entity_type, is_owner = "Person", True
+    role = "owner" if is_owner else "participant"
     return _PROMPT_BODY.format(
         canonical_name=canonical_name,
         entity_type=entity_type,
+        account_role=role if entity_type == "Person" else "n/a",
         atoms_json=atoms_json,
     )
 

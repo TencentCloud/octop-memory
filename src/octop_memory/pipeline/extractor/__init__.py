@@ -89,13 +89,13 @@ class ExtractionResult:
 
 
 def _speaker_type(candidate: Candidate, evidence: dict[str, RawEvent]) -> Candidate:
-    """Respect typed transcript speakers before the singleton User rule.
+    """Correct a named participant mislabeled as the account owner.
 
     A colon in message text or a model-suggested ID cannot establish a role.
     Limit correction to a literal quote from the named Person. Never rename
     the account, merge existing profiles or change generic "User".
     """
-    if candidate.subject_entity_type != "User" or candidate.quote_event_id not in candidate.raw_event_ids:
+    if not candidate.subject_is_owner or candidate.quote_event_id not in candidate.raw_event_ids:
         return candidate
     quote = evidence.get(candidate.quote_event_id)
     if not quote or not candidate.verbatim_quote.strip() or candidate.verbatim_quote not in quote.content:
@@ -104,19 +104,21 @@ def _speaker_type(candidate: Candidate, evidence: dict[str, RawEvent]) -> Candid
     if not name or name in GENERIC_USER_NAMES:
         return candidate
     speaker = transcript_speaker(quote)
-    if not speaker or speaker["entity_type"] != "Person" or normalize_alias(speaker["name"]) != name:
+    if not speaker or speaker["role"] != "participant" or normalize_alias(speaker["name"]) != name:
         return candidate
     for ref in candidate.raw_event_ids:
         event = evidence.get(ref)
-        other = event.payload.get("speaker") if event else None
+        if not event:
+            continue
+        other = event.payload.get("speaker")
         if (
             isinstance(other, dict)
             and isinstance(other.get("name"), str)
             and normalize_alias(other["name"]) == name
-            and other.get("entity_type") != "Person"
+            and (not (other_speaker := transcript_speaker(event)) or other_speaker["role"] != "participant")
         ):
             return candidate
-    return replace(candidate, subject_entity_type="Person")
+    return replace(candidate, subject_is_owner=False)
 
 
 def _serialize_events_for_prompt(events: list[RawEvent]) -> str:

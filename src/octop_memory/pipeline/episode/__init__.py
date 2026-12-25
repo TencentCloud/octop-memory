@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from octop_memory.domain.datetime import as_utc
+from octop_memory.domain.identity import transcript_speaker
 from octop_memory.domain.retention import extraction_evidence
 from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
 from octop_memory.pipeline.episode.prompts import (
@@ -65,6 +66,16 @@ class EpisodeExtractionResult:
     warnings: list[str] = field(default_factory=list)
     failure_reason: str | None = None
     llm_calls: int = 0
+
+
+def _diary_evidence(event: RawEvent) -> bool:
+    """A user_message may come from another participant in a transcript."""
+    if event.event_type != "user_message":
+        return False
+    if event.payload.get("speaker") is None:
+        return True  # ordinary single-account messages, including old captures
+    speaker = transcript_speaker(event)
+    return speaker is not None and speaker["role"] == "owner"
 
 
 def _serialize_events_for_prompt(events: list[RawEvent]) -> str:
@@ -134,7 +145,7 @@ class EpisodeExtractor:
             if len(sids) == 1:
                 session_id = sids.pop()
 
-        events = [event for event in events if event.event_type in ("user_message", "assistant_message")]
+        events = [event for event in events if _diary_evidence(event) or event.event_type == "assistant_message"]
         if not events:
             return EpisodeExtractionResult(episodes=[])
 
@@ -155,6 +166,11 @@ class EpisodeExtractor:
     def _attempt(
         self, events: list[RawEvent], session_id: str | None, depth: int
     ) -> EpisodeExtractionResult | Truncated[EpisodeExtractionResult]:
+        # Assistant messages can give context, but cannot be cited as the
+        # owner's words. This also guards assistant-only retries after a split.
+        raw_event_index = {e.id: e for e in events if _diary_evidence(e)}
+        if not raw_event_index:
+            return EpisodeExtractionResult(episodes=[])
         events_json = _serialize_events_for_prompt(events)
         prompt = render_episode_prompt(
             events_json,
@@ -162,7 +178,6 @@ class EpisodeExtractor:
             keep_rules=self._keep_rules,
             skip_rules=self._skip_rules,
         )
-        raw_event_index: dict[str, RawEvent] = {e.id: e for e in events}
 
         budget = ExtractionBudget(
             self._llm, "episode", sum(len(event.content) for event in events), self._max_tokens, retry=depth == 0
@@ -295,6 +310,8 @@ def _coerce_episode(
     if not isinstance(quote_event_id, str) or quote_event_id not in raw_event_index:
         raise _EpisodeParseError(f"quote_event_id {quote_event_id!r} not in batch")
     quote_event = raw_event_index[quote_event_id]
+    if quote_event.payload.get("speaker") is not None and verbatim not in quote_event.content:
+        raise _EpisodeParseError("owner quote does not match the cited message")
 
     source_refs = item.get("source_refs") or [quote_event_id]
     if not isinstance(source_refs, list):
@@ -303,8 +320,8 @@ def _coerce_episode(
     for ref in source_refs:
         if isinstance(ref, str) and ref in raw_event_index:
             valid_refs.append(ref)
-    if not valid_refs:
-        valid_refs = [quote_event_id]
+    if quote_event_id not in valid_refs:
+        valid_refs.append(quote_event_id)
 
     emotion_raw = item.get("emotion", "neutral")
     emotion: EpisodeEmotion = "neutral"

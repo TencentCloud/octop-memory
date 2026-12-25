@@ -31,6 +31,7 @@ from datetime import datetime
 from typing import Literal
 
 from octop_memory.core import Memory
+from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
 from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import (
     MANUAL_DOCUMENTS_RECALL_KEY,
@@ -523,14 +524,20 @@ def _recall_for_prompt_impl(
 
     if decision.unresolved_subject and thread_id:
         memory._clear_active_entities(thread_id)
-    elif atom_only and not thread_id and not decision.resolved_entity_ids and needs_subject(parsed.text):
+    elif (
+        atom_only
+        and not thread_id
+        and not decision.resolved_entity_ids
+        and not decision.topic_ids
+        and needs_subject(parsed.text)
+    ):
         return RecallResult(snippets=[], rendered="")
     # An explicit switch still changes focus on a cache hit.
     if thread_id is not None and decision.labels:
         push_query_mentions(
             memory,
             thread_id,
-            entity_ids=decision.resolved_entity_ids,
+            entity_ids=decision.resolved_entity_ids or decision.topic_ids,
             when=pin,
         )
 
@@ -539,7 +546,10 @@ def _recall_for_prompt_impl(
     # change the correct label without changing either the route or fact.
     typed_cache = (
         cache
-        if isinstance(cache, RecallCache) and memory.vector_index is None and len(decision.resolved_entity_ids) <= 1
+        if isinstance(cache, RecallCache)
+        and memory.vector_index is None
+        and not decision.topic_ids
+        and len(decision.resolved_entity_ids) <= 1
         else None
     )
     manual_policy = memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY)
@@ -632,6 +642,7 @@ def _recall_for_prompt_impl(
         per_source_limit=max(limit * 4, 10),
         sw=sw,
         entity_anchor_ids=decision.resolved_entity_ids,
+        topic_ids=decision.topic_ids,
         resolved_labels=decision.labels if decision.contextual else None,
         ambiguous_names=decision.ambiguous_names,
         prompt_scope=scope,
@@ -712,9 +723,14 @@ def _recall_for_prompt_impl(
                 layer=layer,
             )
         )
-        if layer == "atom" and c.entity_id in labels:
-            topics[c.source_id] = labels[c.entity_id]
-        if c.entity_id and not decision.resolved_entity_ids:
+        if layer == "atom" and (key := c.scope_key) in labels:
+            topics[c.source_id] = labels[key]
+        if (
+            c.entity_id
+            and c.entity_id != UNASSIGNED_ENTITY_ID
+            and not decision.resolved_entity_ids
+            and not decision.topic_ids
+        ):
             hit_entity_ids.append(c.entity_id)
 
     # 10. Push recall hits --------------------------------------------

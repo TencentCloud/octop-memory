@@ -115,7 +115,13 @@ octop-memory --config config.json --namespace example --db ./example.db db sync-
 
 新增写入在主库提交后同步。导入、恢复备份、端点故障或补建中断后可重跑命令，已写入且仍有效的指纹会被跳过。检查 pending、failed、stale 计数。本地 Chroma 目录按单进程写入部署，运行独立修复 CLI 前先停止使用该目录的 MCP 服务。更换模型时，用新配置补建并核对新索引，再用新配置重启服务。模型名不变但权重更新时递增 `revision`。设置 `enabled` 为 false 并重新打开实例即可关闭。主动搜索默认给向量阶段 1500 毫秒，可通过 `query_budget_ms` 调整。自动预取沿用 200 毫秒总预算，模型响应过慢时可能只得到关键词结果。余弦阈值 `min_similarity` 需结合所用模型的正例和无答案样本校准。
 
-`User` 表示当前空间的账号角色。消息类型 `user_message` 也可能来自具名参与者 `Person`。宿主可以在 `payload.speaker` 传入已核实的说话人，例如 `{"entity_type":"Person","name":"Riley"}`。只会将该字段的角色和姓名带给提炼模型。说话人与事实描述的人可能不同。账号有歧义时，手工写入需明确传已有主体的 `entity_id`。归属冲突的自动提议即使超期也会留在待审队列。
+**PR #139 的人物与主题。** 所有人都是 Person。实体 ID 区分个人，`is_owner` 标明当前空间的账号本人。示例为 `memory.create_atom("喜欢喝茶。", entity_name="小林", entity_type="Person", is_owner=True, topics=["饮品", "旅行"])`。同名的其他人可以拥有独立 ID。明确选择已有主体时传 `entity_id`。消息类型 `user_message` 只表明输入渠道。宿主确认发言人后可以在 `payload.speaker` 传入 `{"entity_type":"Person","role":"participant","name":"小林"}`，账号本人使用 `role="owner"`。说话人和事实描述的人可能不同，归属冲突进入待审。
+
+`list_entities(entity_type="Person")` 会包含本人。只选其他参与者时增加 `not e.is_owner` 判断，向召回传入已确认的 ID。旧 Python 参数 `User` 仍能写入和筛选本人，返回 Person。旧面板明确筛选 User 时保留原有 JSON 值。SQL 类型列和 v1 导出沿用旧编码，升级不按姓名合并档案。
+
+`store(topic=...)` 和 `service.save(topic=...)` 将记忆关联到主题。通过 Memory 的 `list_topics()`、`topics_for_atom(id)`、`atoms_for_topic(name)` 和 `set_atom_topics(id, names)` 查询或替换关联。空列表清空关联，树节点显示第一个主题。人物页和日记关键词独立保留。问题中明确点名实体时优先按实体查，同名主题可通过主题接口单独查。
+
+升级前请做一致性备份并停用旧版写入。SQLite 和 PostgreSQL 首次打开时创建按空间隔离的关联表，扫描旧叶节点回填明确主题。旧包缺少叶节点时只根据完整的手工保存特征恢复。打包和预演导入会使用私有 SQLite 副本，预留一份数据库大小的临时空间。历史 ID 和原文引用不变，曾经归错人的事实仍需单独复核。
 
 明确点名后，使用同一个线程提出“她的电话呢？”这类追问。单靠关键词命中无法确定代词指向。再次点名同名者仍需消歧。渠道发送者 ID 和会话 ID 不能直接作为记忆实体 ID。
 

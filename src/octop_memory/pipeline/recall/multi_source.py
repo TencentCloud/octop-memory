@@ -27,6 +27,7 @@ from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.identity import HUMAN_TYPES
 from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.topics import topic_id
 from octop_memory.pipeline.recall.aggregate import (
     AggregateQuery,
     aggregate_query,
@@ -76,6 +77,7 @@ def gather_candidates(
     per_source_limit: int = 10,
     sw: Stopwatch | None = None,
     entity_anchor_ids: Sequence[str] = (),
+    topic_ids: Sequence[str] = (),
     resolved_labels: Mapping[str, str] | None = None,
     prompt_scope: PromptScope | None = None,
     manual_context: dict[str, str] | None = None,
@@ -113,11 +115,12 @@ def gather_candidates(
     # For one resolved owner, the router already matched its name or alias.
     # Its facts still need to match the rest of the question. Raw and
     # cross-owner candidates must match against the full query.
-    owner = entity_anchor_ids[0] if len(entity_anchor_ids) == 1 else None
+    anchors = entity_anchor_ids or topic_ids
+    owner = anchors[0] if len(anchors) == 1 else None
     # An explicit switch to an unknown project must not broaden a tool
     # query into all known projects with a similar field. Automatic
     # recall checks the visible text in PromptScope instead.
-    hint = project_hint(parsed.text) if not entity_anchor_ids and prompt_scope is None else None
+    hint = project_hint(parsed.text) if not anchors and prompt_scope is None else None
     required_name = re.compile(r"(?<![a-z0-9_-])" + re.escape(hint) + r"(?![a-z0-9_-])", re.I) if hint else None
     owner_terms = (
         frozenset(tokenize_text(parsed.topic))
@@ -135,7 +138,7 @@ def gather_candidates(
         if refs and refs.isdisjoint(references(candidate.text)):
             return False
         if min_token_coverage > 0 and not semantic:
-            terms = owner_terms if owner is not None and candidate.entity_id == owner else query_terms
+            terms = owner_terms if owner is not None and candidate.scope_key == owner else query_terms
             if not candidate.text.strip():
                 return False
             if terms and len(terms.intersection(tokenize_text(candidate.text))) / len(terms) < min_token_coverage:
@@ -144,15 +147,29 @@ def gather_candidates(
         return True
 
     def add_atoms(atoms: Sequence[AtomCard], *, vector: bool = False, semantic: bool = False) -> None:
+        # SQL filters lexical results before LIMIT. Vector indexes only know
+        # entity IDs, so verify their topic membership against the live links.
+        scoped = memory.atom_topic_names([a.id for a in atoms]) if topic_ids and (vector or len(topic_ids) > 1) else {}
         for idx, atom in enumerate(atoms):
+            group = None
+            if topic_ids:
+                if vector or len(topic_ids) > 1:
+                    linked = {topic_id(name) for name in scoped.get(atom.id, ())}
+                    group = next((tid for tid in topic_ids if tid in linked), None)
+                    if group is None:
+                        continue
+                else:
+                    group = topic_ids[0]
             candidate = atom_candidates.get(atom.id)
             if candidate is None:
-                if duplicates_manual_context(atom, manual_policy, manual_context):
+                if duplicates_manual_context(memory, atom, manual_policy, manual_context):
                     raw_seen_ids.add(atom.quote_event_id)
                     raw_seen_ids.update(atom.raw_event_ids)
                     continue
                 # Keep the legacy flat rank for explicit multi-layer search.
                 candidate = from_atom(atom, rank_index=idx + (per_source_limit if vector else 0))
+                if not entity_anchor_ids:
+                    candidate.topic_scope = group
                 if not admit(candidate, semantic=semantic):
                     continue
                 atom_candidates[atom.id] = candidate
@@ -178,6 +195,7 @@ def gather_candidates(
                         parsed,
                         limit=per_source_limit,
                         anchor_ids=entity_anchor_ids,
+                        topic_ids=topic_ids,
                         resolved_labels=resolved_labels,
                         prompt_scope=prompt_scope,
                     ),
@@ -292,7 +310,7 @@ def gather_candidates(
                         # Never send a satisfied ID lookup to an embedding service.
                         stopwatch.split("vector_exact")
                         continue
-                if entity_anchor_ids:
+                if anchors:
                     # We already constrain owner IDs in SQL. Embedding the name
                     # again can make every unrelated fact about it look relevant.
                     if not topic_terms(parsed):
@@ -381,12 +399,13 @@ def _gather_atoms(
     *,
     limit: int,
     anchor_ids: Sequence[str] = (),
+    topic_ids: Sequence[str] = (),
     resolved_labels: Mapping[str, str] | None = None,
     prompt_scope: PromptScope | None = None,
 ) -> list[AtomCard]:
     """Score topical matches before truncating the entity and global pools."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
-    lookup = field_lookup(topic, scoped=bool(anchor_ids))
+    lookup = field_lookup(topic, scoped=bool(anchor_ids or topic_ids))
     refs = references(topic) if prompt_scope is None else ()
     subject = topic_terms(parsed)
     # A second owner can itself be the object of a relationship. Retain
@@ -400,15 +419,19 @@ def _gather_atoms(
     start = parsed.time_window.start if parsed.time_window else None
     end = parsed.time_window.end if parsed.time_window else None
     if not terms:
-        if not anchor_ids and not parsed.time_window:
+        if not anchor_ids and not topic_ids and not parsed.time_window:
             return []
-        return memory.search_atom_terms((), entity_ids=anchor_ids, start=start, end=end, limit=limit)
+        return memory.search_atom_terms(
+            (), entity_ids=anchor_ids, topic_ids=topic_ids, start=start, end=end, limit=limit
+        )
     compact = _index_phrases(terms) if prompt_scope else terms
 
     def search(owners: Sequence[str]) -> list[AtomCard]:
         def fetch(words: Sequence[str]) -> list[AtomCard]:
             # Apply the same ceiling to field synonyms and exact ID spellings.
-            return memory.search_atom_terms(words[:96], entity_ids=owners, start=start, end=end, limit=limit)
+            return memory.search_atom_terms(
+                words[:96], entity_ids=owners, topic_ids=topic_ids, start=start, end=end, limit=limit
+            )
 
         if prompt_scope and prompt_scope.handles:
             # A generic keyword (e.g. "ticket") must not crowd out a rare ID.
@@ -430,6 +453,8 @@ def _gather_atoms(
             return [a for a in fetch(prompt_scope.products) if not residual or matches_topic(a, residual)]
         return hits
 
+    if topic_ids:
+        return [atom for atom in search(anchor_ids) if not lookup or lookup.evidence(atom.assertion)]
     if not anchor_ids:
         return [atom for atom in search(()) if not lookup or lookup.evidence(atom.assertion)]
     local_hits = search(anchor_ids)
@@ -593,6 +618,8 @@ def _inflections(word: str) -> tuple[str, ...]:
 
 def _owner_pattern(memory: Memory, owner: str, deadline: float) -> re.Pattern[str]:
     """Raw events have no owner FK. Require an explicit name in the projected evidence."""
+    if owner.startswith("topic:"):
+        return _name_pattern(tuple(memory.match_topic_ids([owner]).values()))
     entity = memory.get_entity(owner)
     if time.monotonic() >= deadline:
         raise TimeoutError

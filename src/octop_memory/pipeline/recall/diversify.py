@@ -102,23 +102,23 @@ def select_for_prompt(
         else:
             hit = remaining.pop()
         c = hit.candidate
-        if c.entity_id is not None and counts[c.entity_id] >= cap:
+        if c.scope_key is not None and counts[c.scope_key] >= cap:
             continue
         text = c.text.strip()
         # Identical values for two requested owners are separate evidence.
-        prefix = labels.get(c.entity_id or "", "")
+        prefix = labels.get(c.scope_key or "", "")
         if not text or any(
             near_duplicate(text, p.candidate.text, threshold)
             for p in kept
-            if not (prefix and p.candidate.entity_id in labels and p.candidate.entity_id != c.entity_id)
+            if not (prefix and p.candidate.scope_key in labels and p.candidate.scope_key != c.scope_key)
         ):
             continue
         bucket: BudgetBucket = c.layer if c.layer in ("atom", "page_headline") else "raw"
         if not budget.try_charge(bucket, estimate_tokens(prefix + text)):
             continue
         kept.append(hit)
-        if c.entity_id is not None:
-            counts[c.entity_id] += 1
+        if c.scope_key is not None:
+            counts[c.scope_key] += 1
         if origin := origins.get(c.source_id):
             used.add(origin)
     return kept

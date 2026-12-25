@@ -14,8 +14,11 @@ from pathlib import Path
 from typing import Any, Concatenate
 
 from octop_memory.domain.datetime import as_utc, parse_datetime_utc
+from octop_memory.domain.identity import legacy_type
 from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
+from octop_memory.domain.topics import topic_id
 from octop_memory.storage.backends import _UNSET, CodexReviewEvidence, SearchIndexUpgradeRequired, _Unset
+from octop_memory.storage.backends import topics as topic_store
 from octop_memory.storage.backends.fts_text import (
     FTS_TEXT_VERSION,
     RAW_FTS_TEXT_VERSION,
@@ -42,6 +45,7 @@ from octop_memory.types import (
     MemoryNode,
     RawEvent,
     RawEventType,
+    Topic,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,7 +55,7 @@ _FTS_VERSIONS = {"fts_text_version": FTS_TEXT_VERSION, "raw_fts_text_version": R
 # Stamped into {ns}_meta on every open. External tools (portable doctor,
 # portable list-sources) read it to distinguish a healthy octop-memory
 # store from a foreign/corrupt SQLite file. Bump when the DDL changes shape.
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 """Wait this long on a locked connection before raising ``database is locked``.
 
@@ -82,6 +86,23 @@ def locked_sqlite_operation[**P, R](
                 raise
 
     return guarded
+
+
+def create_atom_topics(conn: sqlite3.Connection, ns: str) -> None:
+    """Install the projection both on normal open and during namespace copy."""
+    ns = normalize_namespace(ns)
+    # Historical namespace copies used CREATE TABLE AS, dropping the PK.
+    # SQLite requires a unique parent key even on DELETE with no matching rows.
+    if not any(row[1] == "id" and row[5] for row in conn.execute(f"PRAGMA table_info({ns}_atoms)")):
+        conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {ns}_atoms_id ON {ns}_atoms(id)")
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS {ns}_atom_topics (
+        atom_id TEXT NOT NULL REFERENCES {ns}_atoms(id) ON DELETE CASCADE,
+        topic_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        PRIMARY KEY (atom_id, topic_id)
+    )""")
+    conn.execute(f"CREATE INDEX IF NOT EXISTS {ns}_atom_topics_topic ON {ns}_atom_topics(topic_id, atom_id)")
 
 
 class SqliteMemoryBackend:
@@ -678,6 +699,24 @@ class SqliteMemoryBackend:
         # The connection context commits/rolls back this short migration.
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
+            create_atom_topics(self._conn, ns)
+            claimed = self._conn.execute(
+                f"INSERT OR IGNORE INTO {ns}_meta(key, value) VALUES (?, '1')", (topic_store.TOPIC_MIGRATION,)
+            )
+            if claimed.rowcount:
+                # One pass per namespace. A branch label, Fact name or alias
+                # does not prove that any particular atom belongs to a topic.
+                leaves = self._conn.execute(f"""
+                    SELECT n.atom_id, n.topic FROM {ns}_memory_nodes n
+                    JOIN {ns}_atoms a ON a.id = n.atom_id
+                    WHERE n.level = 'leaf' AND n.topic IS NOT NULL
+                """)
+                while batch := leaves.fetchmany(500):
+                    self._conn.executemany(
+                        f"INSERT OR IGNORE INTO {ns}_atom_topics(atom_id, topic_id, name, position) "
+                        "VALUES (?, ?, ?, ?)",
+                        [edge for row in batch for edge in topic_store.topic_rows(row["atom_id"], [row["topic"]])],
+                    )
             page_cols = {row[1] for row in self._conn.execute(f"PRAGMA table_info({page_table})").fetchall()}
             if "mutation_version" not in page_cols:
                 self._conn.execute(f"ALTER TABLE {page_table} ADD COLUMN mutation_version INTEGER NOT NULL DEFAULT 0")
@@ -1161,7 +1200,9 @@ class SqliteMemoryBackend:
     # ------------------------------------------------------------------
 
     @locked_sqlite_operation
-    def find_duplicate_candidate(self, assertion: str, raw_event_ids: list[str], subject_name: str) -> bool:
+    def find_duplicate_candidate(
+        self, assertion: str, raw_event_ids: list[str], subject_name: str, *, subject_type: EntityType | None = None
+    ) -> bool:
         """Whether an identical promoted candidate already exists.
 
         Check whether a candidate with the exact same assertion, raw_event_ids,
@@ -1179,12 +1220,14 @@ class SqliteMemoryBackend:
         # Only look up candidates matching assertion + subject_name + status='promoted'
         rows = self._conn.execute(
             (
-                f"SELECT raw_event_ids FROM {ns}_candidates "
+                f"SELECT raw_event_ids, subject_entity_type FROM {ns}_candidates "
                 "WHERE assertion = ? AND subject_name = ? AND status = 'promoted'"
             ),
             (assertion, subject_name),
         ).fetchall()
         for row in rows:
+            if subject_type is not None and row[1] != subject_type:
+                continue
             try:
                 existing_ids = frozenset(json.loads(row[0]))
             except (json.JSONDecodeError, TypeError, ValueError):
@@ -1280,7 +1323,7 @@ class SqliteMemoryBackend:
                 candidate.verbatim_quote,
                 candidate.quote_event_id,
                 candidate.subject_name,
-                candidate.subject_entity_type,
+                legacy_type(candidate.subject_entity_type, candidate.subject_is_owner),
                 candidate.target_entity_id,
                 candidate.confidence,
                 candidate.importance,
@@ -1435,7 +1478,122 @@ class SqliteMemoryBackend:
                 atom.created_at.isoformat(),
             ),
         )
+        row = self._conn.execute(
+            f"""SELECT title, extractor_version, promotion_reason,
+                CASE WHEN NOT json_valid(payload) THEN '[]'
+                     WHEN json_type(payload, '$.topics') IS NULL THEN NULL
+                     WHEN json_type(payload, '$.topics') = 'array' THEN json_extract(payload, '$.topics')
+                     ELSE '[]' END AS topics FROM {ns}_candidates WHERE id = ?""",
+            (atom.candidate_id,),
+        ).fetchone()
+        candidate = dict(row) if row else None
+        if candidate and candidate["topics"] is not None:
+            candidate["topics"] = json.loads(candidate["topics"])
+        labels = topic_store.candidate_topics(atom, candidate)
+        if labels:
+            self._insert_atom_topics(topic_store.topic_rows(atom.id, labels))
         self._commit()
+
+    def _insert_atom_topics(self, rows: Sequence[tuple[str, str, str, int]]) -> None:
+        self._conn.executemany(
+            f"INSERT INTO {self._ns}_atom_topics(atom_id, topic_id, name, position) VALUES (?, ?, ?, ?)", rows
+        )
+
+    @locked_sqlite_operation
+    def set_atom_topics(self, atom_id: str, names: Sequence[str]) -> None:
+        rows = topic_store.topic_rows(atom_id, names)
+        ns = self._ns
+        # Acquire the write reservation before the existence check.
+        self._conn.execute(f"DELETE FROM {ns}_atom_topics WHERE atom_id = ?", (atom_id,))
+        if not self._conn.execute(f"SELECT 1 FROM {ns}_atoms WHERE id = ?", (atom_id,)).fetchone():
+            raise ValueError(f"unknown atom_id {atom_id!r}")
+        self._insert_atom_topics(rows)
+        self._commit()
+
+    @locked_sqlite_operation
+    def list_topics(self, *, limit: int = 100) -> list[Topic]:
+        ns = self._ns
+        rows = self._conn.execute(
+            f"""SELECT t.topic_id, MIN(t.name) AS name, COUNT(*) AS atom_count
+                FROM {ns}_atom_topics t JOIN {ns}_atoms a ON a.id = t.atom_id
+                WHERE a.deprecated_at IS NULL GROUP BY t.topic_id
+                ORDER BY atom_count DESC, name, t.topic_id LIMIT ?""",
+            (max(0, limit),),
+        )
+        return topic_store.read_topics(rows)
+
+    @locked_sqlite_operation
+    def legacy_topic_anchors(self, entity_ids: Sequence[str]) -> set[str]:
+        if not entity_ids:
+            return set()
+        ns = self._ns
+        rows = self._conn.execute(
+            f"""SELECT DISTINCT e.id AS entity_id, e.canonical_name,
+                CASE WHEN c.extractor_version = 'manual/v1' AND c.promotion_reason = 'Manual Memory.store() write'
+                          AND c.subject_entity_type = 'Fact' AND c.target_entity_id = e.id
+                          AND c.subject_name = e.canonical_name AND json_valid(a.search_terms)
+                     THEN CASE WHEN json_array_length(a.search_terms) = 2
+                                AND json_extract(a.search_terms, '$[0]') = e.canonical_name
+                                AND json_extract(a.search_terms, '$[1]') = c.title THEN c.title END
+                END AS label
+                FROM {ns}_entities e JOIN {ns}_atoms a ON a.entity_id = e.id
+                LEFT JOIN {ns}_candidates c ON c.id = a.candidate_id
+                WHERE e.entity_type = 'Fact' AND e.id IN (SELECT value FROM json_each(?))""",
+            (json.dumps(list(entity_ids)),),
+        )
+        return topic_store.legacy_anchors(rows)
+
+    @locked_sqlite_operation
+    def match_topic_ids(self, ids: Sequence[str]) -> dict[str, str]:
+        if not ids:
+            return {}
+        ns = self._ns
+        # One indexed probe per distinct key. Do not count or enumerate all
+        # atoms of a common topic during recall.
+        rows = self._conn.execute(
+            f"""SELECT k.value AS topic_id, (
+                    SELECT t.name FROM {ns}_atom_topics t JOIN {ns}_atoms a ON a.id = t.atom_id
+                    WHERE t.topic_id = k.value AND a.deprecated_at IS NULL ORDER BY t.atom_id LIMIT 1
+                ) AS name FROM json_each(?) k""",
+            (json.dumps(list(dict.fromkeys(ids))),),
+        )
+        return {row["topic_id"]: row["name"] for row in rows if row["name"] is not None}
+
+    @locked_sqlite_operation
+    def topics_for_atom(self, atom_id: str) -> list[Topic]:
+        ns = self._ns
+        rows = self._conn.execute(
+            f"""SELECT t.topic_id, t.name, COUNT(a.id) AS atom_count
+                FROM {ns}_atom_topics t
+                JOIN {ns}_atom_topics s ON s.topic_id = t.topic_id
+                LEFT JOIN {ns}_atoms a ON a.id = s.atom_id AND a.deprecated_at IS NULL
+                WHERE t.atom_id = ? GROUP BY t.topic_id, t.name, t.position
+                ORDER BY t.position""",
+            (atom_id,),
+        )
+        return topic_store.read_topics(rows)
+
+    @locked_sqlite_operation
+    def atom_topic_names(self, *, atom_ids: Sequence[str] | None = None) -> dict[str, list[str]]:
+        if atom_ids is not None and not atom_ids:
+            return {}
+        where = "WHERE atom_id IN (SELECT value FROM json_each(?))" if atom_ids is not None else ""
+        rows = self._conn.execute(
+            f"SELECT atom_id, name FROM {self._ns}_atom_topics {where} ORDER BY atom_id, position",
+            (json.dumps(list(atom_ids)),) if atom_ids is not None else (),
+        )
+        return topic_store.group_topic_names(rows)
+
+    @locked_sqlite_operation
+    def atoms_for_topic(self, name: str, *, limit: int = 100) -> list[AtomCard]:
+        ns = self._ns
+        rows = self._conn.execute(
+            f"""SELECT a.* FROM {ns}_atom_topics t JOIN {ns}_atoms a ON a.id = t.atom_id
+                WHERE t.topic_id = ? AND a.deprecated_at IS NULL
+                ORDER BY a.created_at DESC, a.id DESC LIMIT ?""",
+            (topic_id(name), max(0, limit)),
+        )
+        return [self._row_to_atom(row) for row in rows]
 
     @locked_sqlite_operation
     def get_atom(self, atom_id: str) -> AtomCard | None:
@@ -1665,6 +1823,7 @@ class SqliteMemoryBackend:
                 if sig and sig in target_sig_map:
                     # Duplicate: mark the migrated atom deprecated, superseded_by -> keeper
                     keeper_id = target_sig_map[sig]
+                    topic_store.merge_topics(self, keeper_id, atom.id)
                     self._conn.execute(
                         f"""UPDATE {ns}_atoms
                             SET superseded_by = ?, deprecated_at = ?
@@ -1716,6 +1875,7 @@ class SqliteMemoryBackend:
         terms: Sequence[str],
         *,
         entity_ids: Sequence[str] = (),
+        topic_ids: Sequence[str] = (),
         start: datetime | None = None,
         end: datetime | None = None,
         limit: int = 20,
@@ -1746,6 +1906,11 @@ class SqliteMemoryBackend:
         if entity_ids:
             clauses.append("a.entity_id IN (SELECT value FROM json_each(?))")
             params.append(json.dumps(list(entity_ids)))
+        if topic_ids:
+            clauses.append(f"""a.id IN (
+                SELECT atom_id FROM {ns}_atom_topics WHERE topic_id IN (SELECT value FROM json_each(?))
+            )""")
+            params.append(json.dumps(list(topic_ids)))
         if start is not None or end is not None:
             time_key = "CASE WHEN substr(a.occurred_at,-6)='+00:00' THEN a.occurred_at ELSE atom_utc(a.occurred_at) END"
             if not terms:
@@ -1812,7 +1977,7 @@ class SqliteMemoryBackend:
                 VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 entity.id,
-                entity.entity_type,
+                legacy_type(entity.entity_type, entity.is_owner),
                 entity.canonical_name,
                 json.dumps(entity.aliases, ensure_ascii=False),
                 entity.atom_count,
@@ -1842,9 +2007,9 @@ class SqliteMemoryBackend:
         if entity_type is not None:
             rows = self._conn.execute(
                 f"""SELECT * FROM {ns}_entities
-                    WHERE canonical_name = ? COLLATE NOCASE AND entity_type = ?
+                    WHERE canonical_name = ? COLLATE NOCASE AND entity_type IN (?, ?)
                     LIMIT 2""",
-                (canonical_name, entity_type),
+                (canonical_name, entity_type, legacy_type(entity_type, True)),
             ).fetchall()
         else:
             rows = self._conn.execute(
@@ -1866,10 +2031,10 @@ class SqliteMemoryBackend:
         if entity_type is not None:
             rows = self._conn.execute(
                 f"""SELECT * FROM {ns}_entities
-                    WHERE entity_type = ?
+                    WHERE entity_type IN (?, ?)
                     ORDER BY canonical_name
                     LIMIT ?""",
-                (entity_type, limit),
+                (entity_type, legacy_type(entity_type, True), limit),
             ).fetchall()
         else:
             rows = self._conn.execute(
@@ -1932,7 +2097,7 @@ class SqliteMemoryBackend:
             (
                 alias.alias,
                 alias.entity_id,
-                alias.entity_type,
+                legacy_type(alias.entity_type, alias.is_owner),
                 alias.created_by,
                 alias.created_at.isoformat(),
             ),
@@ -1954,7 +2119,7 @@ class SqliteMemoryBackend:
             f"""SELECT * FROM {self._ns}_entities WHERE entity_type = ? AND id <> ?
                     AND instr(lower(canonical_name), ?) = 1
                         ORDER BY lower(canonical_name), id LIMIT ?""",
-            (entity.entity_type, entity.id, prefix, limit),
+            (legacy_type(entity.entity_type, entity.is_owner), entity.id, prefix, limit),
         ).fetchall()
         return [self._row_to_entity(row) for row in rows]
 

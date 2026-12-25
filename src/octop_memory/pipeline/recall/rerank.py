@@ -94,6 +94,13 @@ class RerankCandidate:
     """Optional handle back to the original ``AtomCard`` / ``RawEvent`` /
     ``EntityPage``. Used by renderers; never inspected here."""
 
+    topic_scope: str | None = None
+
+    @property
+    def scope_key(self) -> str | None:
+        """Use comparison groups for presentation without changing subject identity."""
+        return self.topic_scope or self.entity_id
+
     lexical_rank: int | None = None
     vector_rank: int | None = None
     """Independent zero-based positions for a single admitted Atom."""
