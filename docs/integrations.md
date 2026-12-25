@@ -270,6 +270,39 @@ The Memory overview shows when Codex delivered a user message, when the review t
 
 Host directories, the `config.json` shape, and the page that can be handed to an assistant are in [plugins/harness/README.md](../plugins/harness/README.md) and [AI-SETUP.md](../plugins/harness/AI-SETUP.md).
 
+## Windsurf and Cline
+
+`octop-memory serve` answers Streamable HTTP at `POST /mcp/`, so a client that speaks that transport connects with a space token and needs no adapter. Both examples assume `octop-memory serve --host 127.0.0.1 --port 8790`.
+
+Windsurf reads remote servers from the `mcp_config.json` that Cascade's **Open MCP config file** action opens: `~/.config/devin/mcp_config.json` on macOS and Linux, or `~/.codeium/windsurf/mcp_config.json` in an editor build that discovers that file. A remote entry uses `serverUrl` and takes no `command`:
+
+```json
+{
+  "mcpServers": {
+    "octop-memory": {
+      "serverUrl": "http://127.0.0.1:8790/mcp/",
+      "headers": {"Authorization": "Bearer omcp_…"}
+    }
+  }
+}
+```
+
+Cline edits the same `mcpServers` map behind **MCP Servers → Configure → Configure MCP Servers**, and the CLI keeps it at `~/.cline/data/settings/cline_mcp_settings.json`. Set `type` explicitly, because a remote entry without it falls back to the legacy `sse` transport:
+
+```json
+{
+  "mcpServers": {
+    "octop-memory": {
+      "type": "streamableHttp",
+      "url": "http://127.0.0.1:8790/mcp/",
+      "headers": {"Authorization": "Bearer omcp_…"}
+    }
+  }
+}
+```
+
+Issue one token per installation (`octop-memory token create --space project-alpha --name windsurf-laptop --scope read,write`) so the client list separates them. A request without the bearer header, or with a revoked token, returns HTTP 401.
+
 ## OpenClaw
 
 ### Installation and activation

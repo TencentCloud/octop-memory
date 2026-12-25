@@ -251,6 +251,39 @@ Codex 自提取会先调用 `memory_codex_related`；Octop 代提取从同一服
 
 各终端目录、`config.json` 形状，以及可以整页交给助手的说明，见 [plugins/harness/README.md](../plugins/harness/README.md) 和 [AI-SETUP.md](../plugins/harness/AI-SETUP.md)。
 
+## Windsurf 与 Cline
+
+`octop-memory serve` 在 `POST /mcp/` 上提供 Streamable HTTP，会说这个传输的客户端只用一个空间 Token 就能接上，不需要适配器。下面两段都以 `octop-memory serve --host 127.0.0.1 --port 8790` 为准。
+
+Windsurf 的远程服务写在 Cascade **Open MCP config file** 打开的那份 `mcp_config.json` 里：macOS 和 Linux 是 `~/.config/devin/mcp_config.json`，编辑器从该文件发现服务时是 `~/.codeium/windsurf/mcp_config.json`。远程条目用 `serverUrl`，不写 `command`：
+
+```json
+{
+  "mcpServers": {
+    "octop-memory": {
+      "serverUrl": "http://127.0.0.1:8790/mcp/",
+      "headers": {"Authorization": "Bearer omcp_…"}
+    }
+  }
+}
+```
+
+Cline 在 **MCP Servers → Configure → Configure MCP Servers** 后面改的是同一张 `mcpServers` 表，CLI 则存在 `~/.cline/data/settings/cline_mcp_settings.json`。远程条目必须写 `type`，缺省会退回旧版 `sse` 传输：
+
+```json
+{
+  "mcpServers": {
+    "octop-memory": {
+      "type": "streamableHttp",
+      "url": "http://127.0.0.1:8790/mcp/",
+      "headers": {"Authorization": "Bearer omcp_…"}
+    }
+  }
+}
+```
+
+每个安装单独签发 Token（`octop-memory token create --space project-alpha --name windsurf-laptop --scope read,write`），客户端列表里才分得开。不带 Bearer 头或 Token 已吊销的请求返回 HTTP 401。
+
 ## OpenClaw
 
 ### 安装与激活
