@@ -71,7 +71,7 @@ example of temporary-database writes, trees, and prompt recall. The [decision wa
 traces an explicit `replace_atom()` correction through recall, the original RawEvent, and the edit Journal. `scripts/` contains builds, deployments,
 real-host E2E, and maintenance launchers; deployments are not substitutes for unit tests.
 
-Codex delegated review (`OCTOP_CODEX_EXTRACTION=octop`) captures user evidence through the existing MCP and queues event IDs for the configured Octop review endpoint. The host uses `memory_codex_review_evidence` to verify the credential, space, turn and eligible source before calling its selected model. `memory_propose` validates each assertion's exact quote and uses the same transactional reconciliation as native review. Native review obtains policy and matching target IDs with `memory_codex_related`. Targets come from the same credential in the same space. Matching uses scoped attributes, values and target versions. Repetition appends evidence to the existing candidate and active atom. Explicit changes supersede a confirmed atom or retire an older draft. A conflicting suggestion leaves the old value active until a reviewer decides. Each turn receipt records the resulting IDs, including merges.
+Codex delegated review (`OCTOP_CODEX_EXTRACTION=octop`) captures user evidence through the existing MCP and queues event IDs for the configured Octop review endpoint. The host uses `memory_codex_review_evidence` to verify the credential, space, turn and eligible source before calling its selected model. `memory_propose` validates each assertion's exact quote and uses the same transactional reconciliation as native review. Native review obtains policy and matching target IDs with `memory_codex_related`. Targets come from the same credential in the same space. Matching uses scoped attributes, values and target versions. `Memory._apply_codex_fact` checks `host-facts/v2` before choosing a target. Repetition also checks the receiving assertion if different, then appends evidence to the existing candidate and active atom. Both SQL backends exclude drafts held for evidence review from reconciliation targets. Explicit changes supersede a confirmed atom or retire an older draft. A conflicting suggestion leaves the old value active until a reviewer decides. Each turn receipt records the resulting IDs, including merges.
 
 ### Public API responsibilities
 
@@ -295,7 +295,7 @@ Absolute event times use aware UTC.
 
 ### Extraction and durable progress
 
-Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.8 and Episode v2.1 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
+Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.9 and Episode v2.1 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
 
 `CandidateExtractor` in `pipeline/extractor/__init__.py` has no persistence side effects.
 Defaults split at **100 events** and **20,000 estimated characters**: body length plus 200 characters per event,
@@ -344,6 +344,15 @@ counts actual extraction attempts and skips promotion of a failed session, leavi
 This helper has no incremental cursor. Backfill throttles session starts, not individual model calls.
 
 Promotion, page regeneration, and Episode extraction follow the candidate/cursor commit, outside that transaction.
+`pipeline/promotion/checks.py` loads cited events and checks the primary `quote_event_id` against
+`raw_event_ids`. Candidate v2.9 requests a single continuous passage. The parser records quote
+truncation in the payload. `domain/evidence.py` and `domain/evidence_values.py` compare that
+passage with the assertion before automatic writes. High-importance extractions require literal
+agreement after formatting normalization. A flagged draft stays in `needs_review` with an
+`evidence review:` reason, even when promotion is retried. Fallback skips those drafts and
+rechecks older eligible rows across subject types before lowering confidence. Explicit approval
+and direct saves keep their own paths.
+
 Promotion `llm_calls` counts attempted entity lookups, including abstentions, invalid answers and
 handled client errors. Rule-only resolutions count zero. The extract total includes those attempts.
 A hook invocation can wrap provider retries, so use provider records for billing.
@@ -393,7 +402,7 @@ applicable source policy. Path rendering rejects inactive Atoms and excluded raw
 producing the excerpt or metadata, using the existing missing-path error. This is an agent read
 boundary. Direct archive methods, unrelated pages, host files and backups do not acquire redaction.
 
-Candidate v2.8 and `domain/identity.py` separate the speaker, fact subject and namespace account.
+Candidate v2.9 and `domain/identity.py` separate the speaker, fact subject and namespace account.
 A host can provide `payload.speaker` with a verified name, Person type and owner or participant role.
 Capture applies privacy filters before prompt projection. `Candidate.subject_is_owner`, `Entity.is_owner`
 and `Alias.is_owner` decode legacy User. The SQL and v1 boundary encodes owner Person as User for older

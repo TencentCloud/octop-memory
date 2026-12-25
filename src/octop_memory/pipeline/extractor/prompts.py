@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from octop_memory.application.config import normalize_extraction_rule
 
-EXTRACTOR_VERSION = "v2.8"
+EXTRACTOR_VERSION = "v2.9"
 """Version tag persisted on every Candidate (`extractor_version` field).
 
 Bump when:
@@ -22,6 +22,7 @@ Bump when:
 
 Do NOT bump for whitespace-only or comment changes.
 
+v2.9 requires a self-contained, contiguous quote supporting the assertion.
 v2.8 represents all people as Person with a separate role, accepts optional
 topics, and skips unconfirmed suggestions in Example 4.
 
@@ -402,7 +403,12 @@ Extraction rules:
 - Each candidate MUST cite raw event_id(s) in source_refs (at least one).
 - Each candidate MUST include verbatim_quote: a <=200-char direct quote from
   the user's raw text (the sentence that justifies this candidate).
-  quote_event_id is the raw event id where this quote came from.
+  Copy one continuous passage from quote_event_id, which MUST be in source_refs.
+  Include the words that make the fact true: negation, limits ("only this time",
+  "暂时"), uncertainty, conditions, dates, amounts and units. Preserve these in
+  the assertion. For a correction, quote the new value and do not restate a
+  former preference as current. Never join fragments or paraphrase a quote.
+  If no such passage fits, split the facts or omit the unsupported candidate.
 - promotion_reason MUST be a non-empty string. It MUST briefly explain:
   (1) WHY this confidence level was chosen (e.g. "user used '记住'" / "assistant
       suggestion, user did not explicitly accept" / "hedging language '大概'");

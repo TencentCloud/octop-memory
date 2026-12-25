@@ -16,6 +16,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from octop_memory.domain.datetime import as_utc
+from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX
 from octop_memory.domain.identity import legacy_type
 from octop_memory.domain.raw_search import IMAGE_BLOCK_TYPES, IMAGE_PAYLOAD_FIELDS, IMAGE_PLACEHOLDERS
 from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
@@ -1499,10 +1500,10 @@ class PostgresMemoryBackend:
             LEFT JOIN atoms a ON a.candidate_id=c.id AND a.namespace=c.namespace
             WHERE c.namespace = %s AND ((r."user"=%s AND r.host='codex') OR (r.host='manual'
                  AND r."user" IS NULL AND r.event_type='manual' AND r.payload->'metadata'->>'caller'=%s))
-              AND ((a.id IS NULL AND c.status IN ('pending','needs_review'))
+              AND ((a.id IS NULL AND c.status IN ('pending','needs_review') AND c.promotion_reason NOT LIKE %s)
                 OR (a.id IS NOT NULL AND a.deprecated_at IS NULL))
             ORDER BY c.created_at DESC""",
-                (self._ns, caller, caller),
+                (self._ns, caller, caller, EVIDENCE_REVIEW_PREFIX + "%"),
             )
             return [dict(row) for row in cur.fetchall()]
 

@@ -28,7 +28,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
-from octop_memory.domain.identity import HUMAN_TYPES, UNASSIGNED_ENTITY_ID
+from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
 from octop_memory.pipeline.promotion.checks import build_atom_from_candidate, check_entity, check_evidence
 from octop_memory.types import (
     Alias,
@@ -122,9 +122,12 @@ def _promote_stale_needs_review(
         # Force-promote: build atom with confidence=low; reuse subject_name
         # to resolve / create the entity, mirroring the worker happy path
         # but with actor="rule" + reason flagging the fallback.
-        downgraded = _downgrade_for_fallback(cand)
         if cand.promotion_reason.startswith(("ambiguous entity name:", "possible entity alias ", "ambiguous account:")):
             continue
+        # Older rows may predate evidence checks or carry a different reason.
+        if check_evidence(cand, evidence_store=memory) is not None:
+            continue
+        downgraded = _downgrade_for_fallback(cand)
         entity_id = _resolve_or_create_entity(memory, downgraded, when=when)
         if entity_id is None:
             continue
@@ -169,8 +172,6 @@ def _resolve_or_create_entity(memory: Memory, c: Candidate, *, when: datetime) -
     """Recheck current ownership even for old rows with no review reason."""
     if c.target_entity_id == UNASSIGNED_ENTITY_ID:
         return None  # Expiry cannot prove a shared subject or restore retired manual evidence.
-    if c.subject_entity_type in HUMAN_TYPES and check_evidence(c, evidence_store=memory) is not None:
-        return None
     decision = check_entity(c, resolver=memory)
     if decision.kind != "promote":
         return None

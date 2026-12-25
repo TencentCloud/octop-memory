@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Concatenate
 
 from octop_memory.domain.datetime import as_utc, parse_datetime_utc
+from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX
 from octop_memory.domain.identity import legacy_type
 from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
 from octop_memory.domain.topics import topic_id
@@ -1250,10 +1251,10 @@ class SqliteMemoryBackend:
         LEFT JOIN {self._ns}_atoms a ON a.candidate_id=c.id
         WHERE ((r.user=? AND r.host='codex') OR (r.host='manual' AND r.user IS NULL
              AND r.event_type='manual' AND json_extract(r.payload,'$.metadata.caller')=?))
-          AND ((a.id IS NULL AND c.status IN ('pending','needs_review'))
+          AND ((a.id IS NULL AND c.status IN ('pending','needs_review') AND c.promotion_reason NOT LIKE ?)
             OR (a.id IS NOT NULL AND a.deprecated_at IS NULL))
         ORDER BY c.created_at DESC""",
-            (caller, caller),
+            (caller, caller, EVIDENCE_REVIEW_PREFIX + "%"),
         )
         return [dict(row) for row in rows.fetchall()]
 

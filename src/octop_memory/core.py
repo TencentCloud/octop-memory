@@ -11,11 +11,13 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from octop_memory.domain import codex_review
 from octop_memory.domain.capture import receipt_key, stored_event_key, verify_capture_revision
+from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX, evidence_risk
 from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID, legacy_type
 from octop_memory.domain.retention import eligible_origins, withdrawal_target
 from octop_memory.domain.topics import normalize_topics
@@ -700,8 +702,17 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             raise ValueError("fact labels must be at most 160 characters")
         candidate = self._quote_candidate(fact, event, slot, "host-facts/v2", review_model)
         candidate.payload.update(labels)
-        # Reconciliation can append evidence or replace an Atom before the
-        # normal promotion worker runs. Check ownership before either write.
+
+        def hold_for_review(reason: str) -> Candidate:
+            candidate.promotion_reason = EVIDENCE_REVIEW_PREFIX + reason
+            self.add_candidate(candidate)
+            return candidate
+
+        # Reconciliation may append evidence, retire a draft or replace an Atom
+        # before normal promotion. Check the proposal before resolving any target.
+        risk = evidence_risk(candidate, event)
+        if risk is not None:
+            return hold_for_review(risk)
         account_id = None
         if candidate.subject_is_owner:
             owner = check_entity(candidate, resolver=self)
@@ -754,6 +765,12 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                     or (relation == "repeat" and not (old_value and new_value and old_value != new_value))
                 )
             ):
+                # A shared label or a model's 'repeat' is not proof that the
+                # new quote also supports the assertion that will receive it.
+                if target["assertion"] != candidate.assertion:
+                    risk = evidence_risk(replace(candidate, assertion=target["assertion"]), event)
+                    if risk is not None:
+                        return hold_for_review(risk)
                 self._backend.append_codex_evidence(original, atom, event.id, fact.quote)
                 return original
             if not matches_scope and relation == "new":

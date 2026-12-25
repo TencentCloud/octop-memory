@@ -293,6 +293,8 @@ def _map_candidate_dict(
 
     phrases = search_phrases(item.get("search_phrases"), subject=subject_name)
     payload: dict[str, Any] = {}
+    if quote_truncated:
+        payload["quote_truncated"] = True
     if phrases:
         payload["search_phrases"] = phrases
     labels = item.get("topics")

@@ -5,8 +5,9 @@ only step away from the happy path in these cases:
 
 1. ``importance=low AND confidence=low`` → drop (chit-chat noise)
 2. Synthetic runtime failure as evidence → drop (unless explicitly user-retained)
-3. Existing atom is identical → merge (no new row)
-4. Existing atom directly contradicts → needs_review / conflict
+3. Unverified quote or risky rewrite → needs_review
+4. Existing atom is identical → merge (no new row)
+5. Existing atom directly contradicts → needs_review / conflict
 
 The five checks run in fixed order. The first one that produces a
 terminal outcome wins; later checks are skipped. This module is **pure
@@ -23,6 +24,7 @@ from datetime import UTC, datetime
 from typing import Literal, Protocol
 
 from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX, evidence_risk
 from octop_memory.domain.identity import (
     GENERIC_USER_NAMES,
     UNASSIGNED_ENTITY_ID,
@@ -39,10 +41,8 @@ from octop_memory.types import AtomCard, Candidate, RawEvent
 # Negation-token dictionary used by check 5
 # ---------------------------------------------------------------------------
 
-# Re-uses the same vocabulary the extractor uses for anti-dilution warnings.
-# Keeping the list in sync matters: an extractor that warns "lost negation"
-# must agree with a promotion worker that detects "atom A says X but
-# candidate B says NOT-X".
+# Legacy conflict heuristic compares two distinct assertions. The evidence
+# guard compares one assertion with its source, independently of this check.
 _NEGATION_TOKENS = (
     # Chinese (most common forms)
     "不",
@@ -219,7 +219,7 @@ def check_evidence(
     evidence_store: EvidenceLookup,
     now: datetime | None = None,
 ) -> PromotionOutcome | None:
-    """Verify every cited raw_event_id exists and has a sane timestamp.
+    """Verify every cited raw event and the primary quote before automatic writes.
 
     Failure modes:
     - ``raw_event_ids`` is empty                     → drop
@@ -234,7 +234,12 @@ def check_evidence(
     check lightweight saves one DB hit per cited event.
     """
     del now  # reserved for future "future-dated event" check
-    if is_runtime_error_candidate(candidate, evidence_store.get_raw):
+    events = {
+        key: evidence_store.get_raw(key)
+        for key in dict.fromkeys([*candidate.raw_event_ids, candidate.quote_event_id])
+        if key
+    }
+    if is_runtime_error_candidate(candidate, events.get):
         return PromotionOutcome(kind="drop", reason="synthetic runtime failure has no durable memory value")
     if not candidate.raw_event_ids:
         return PromotionOutcome(
@@ -242,11 +247,20 @@ def check_evidence(
             reason="evidence missing: candidate cites zero raw events",
         )
     for ev_id in candidate.raw_event_ids:
-        if evidence_store.get_raw(ev_id) is None:
+        if events.get(ev_id) is None:
             return PromotionOutcome(
                 kind="needs_review",
                 reason=f"evidence missing: raw_event_id {ev_id!r} not found in L0",
             )
+    # A host can park an otherwise valid proposal because it did not
+    # support the *target* of an append. Retrying just the proposal would
+    # lose that context. Only explicit approval can release the hold.
+    if candidate.status == "needs_review" and candidate.promotion_reason.startswith(EVIDENCE_REVIEW_PREFIX):
+        return PromotionOutcome(kind="needs_review", reason=candidate.promotion_reason)
+    event = events.get(candidate.quote_event_id)
+    risk = evidence_risk(candidate, event) if event else "quote_event_mismatch"
+    if risk:
+        return PromotionOutcome(kind="needs_review", reason=EVIDENCE_REVIEW_PREFIX + risk)
     return None
 
 

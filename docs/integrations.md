@@ -60,6 +60,12 @@ Raw search snippets use up to 480 characters of projected text and try to show m
 
 For raw hits, the multi-source recall path sets `role_hint` to `user`, `assistant` or `tool` from a recognized event type. Other or older records can still report `raw`. Keep `layer="raw"` and the returned path for routing. Display the speaker separately from `snippet`. `occurred_at` dates the record and may use a different UTC offset across backends. It need not be the time of the event described. Never infer the speaker from free text. For totals check that each requested item is evidenced, distinguish estimates from actual values and avoid counting repeated mentions twice.
 
+### Candidate evidence
+
+Candidate v2.9 asks for a continuous quote of up to 200 characters from one cited event. Preserve negations, conditions, dates, amounts and units. For `importance="high"`, copy the quote verbatim into the assertion. Codex `host-facts/v2` keeps an independent statement and a separate exact quote.
+
+When a Candidate is in `needs_review` with a reason starting with `evidence review:`, show the assertion alongside the quoted event. For example, “only this week” can change the meaning of a standing preference. The checks flag some discrepancies and can miss others. A reviewer can explicitly approve or reject the draft. The stale-candidate fallback skips these drafts and rechecks evidence for older ones.
+
 ### Extraction budgets
 
 On compatible adapters, candidate, episode, promotion, page and digest requests prefer reasoning off.
@@ -264,7 +270,7 @@ With a writable token, set `OCTOP_CODEX_EXTRACTION=codex` at install time to use
 
 For a Codex terminal using an Octop-hosted model, choose a model on its read/write token in Shared Memory and run the generated setup prompt. The installer sets `OCTOP_CODEX_EXTRACTION=octop` and `OCTOP_CODEX_REVIEW_URL` to the Octop review endpoint (HTTPS or loopback). The Stop hook queues evidence IDs, the selected model reviews only this token’s captured user messages, and sends each assertion with a separate exact evidence quote. The provider credential stays in Octop.
 
-Both review modes classify each clause by intent and duration. A standing request phrased as a question can qualify. Temporary instructions and information requests are skipped. Codex looks up matching records with `memory_codex_related`; delegated review includes them with the verified evidence. A new fact enters review. A repetition appends evidence to the existing record. An explicit change to the same property and scope supersedes the confirmed value and retains its history. An uncertain change goes to review.
+Both review modes classify each clause by intent and duration. A standing request phrased as a question can qualify. Temporary instructions and information requests are skipped. Codex looks up matching records with `memory_codex_related`; delegated review includes them with the verified evidence. A new fact enters review. Before appending evidence or replacing a record, the service checks the proposed fact against its quote. For a repetition, it also checks the receiving statement if it differs. A flagged proposal stays separate and cannot serve as a reconciliation target while held. An explicit change to the same property and scope supersedes the confirmed value and retains its history. An uncertain change goes to review.
 
 The Memory overview shows when Codex delivered a user message, when the review turn finished without a recorded proposal, or how many candidates it submitted. Older hooks can show delivery and submitted candidates. A confirmed zero-proposal result requires a completion receipt from the updated hook. Server extraction has its own timestamp and result.
 

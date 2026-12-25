@@ -20,6 +20,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
+- Candidate v2.9 asks for one continuous supporting quote. Suspect quotes and changes to negation, conditions or explicit values can send a fact to review before automatic promotion or Codex reconciliation. Age alone cannot release it. Existing Atoms and sender attribution are unchanged.
 - Look up separate subjects early in explicit history searches for totals and long Chinese questions. Preserve complete rankings and flag interrupted results.
 - Include inconclusive alias lookups and handled client errors in promotion and extraction `llm_calls`. This corrects reporting without adding requests or changing promotion decisions.
 - Match regular English `-es` variants such as `switch` and `switches` in both directions.

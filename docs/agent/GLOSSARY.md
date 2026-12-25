@@ -13,6 +13,7 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | octop-memory-harness | Client installer in `plugins/harness`. Registers recall and capture hooks for Claude Code, Codex, Cursor, Kiro, and DSH against an Octop memory MCP. Separate from this library wheel and from `octop-harness` |
 | RawEvent / L0 | Immutable source evidence, subject to capture-policy filtering |
 | Candidate / L1 | Extraction result awaiting review/promotion, with evidence references |
+| Evidence review | A `needs_review` Candidate with an `evidence review:` reason. The cited text or assertion needs inspection before approval. Age alone cannot promote it. |
 | AtomCard / L2 | Canonical fact; corrections append a successor and invalidate the old fact |
 | Episode / L2.5 | Event memory; absolute times use aware UTC |
 | Entity / EntityPage / L3 | Entity anchor / versioned, regenerable consolidated page |

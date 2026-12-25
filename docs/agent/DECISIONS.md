@@ -549,3 +549,14 @@ topic key inside each namespace. Treat the first link as the legacy tree label. 
 labels or verifiable legacy manual-write evidence justify a backfill. Preserve mixed Fact entities.
 Use a neutral FK for facts with no subject. Exclude it from identity matching, automatic merging,
 personal summaries and thread focus. Prompt changes and SQL constraints need no graph service.
+
+## ADR-065: Check the cited passage before automatic writes (local implementation)
+
+A valid event ID can accompany a misquoted decision. Compare each assertion with a continuous
+passage from its primary event. Require literal wording for high-importance extractions. Keep
+the separate statement required by Codex and check the receiving fact before appending evidence.
+Run the same checks before automatic promotion and when reconsidering old drafts.
+
+Hold suspected discrepancies for explicit review without another model call. This can increase
+the review queue and cannot establish semantic correctness. Preserve direct saves and manual
+approval. Leave existing Atoms and sender attribution unchanged.

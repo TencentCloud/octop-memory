@@ -262,6 +262,10 @@ class PromotionWorker:
     def replace_from_evidence(
         self, candidate: Candidate, target: AtomCard, *, actor: Literal["auto", "user"]
     ) -> CandidateDecision:
+        if actor == "auto" and (evidence := check_evidence(candidate, evidence_store=self._memory)):
+            if evidence.kind == "drop":
+                return self._apply_drop(candidate, evidence)
+            return self._apply_needs_review(candidate, evidence)
         entity = self._memory.get_entity(target.entity_id)
         if entity is None or entity.is_owner != candidate.subject_is_owner:
             raise ValueError("the referenced memory has a different account role")

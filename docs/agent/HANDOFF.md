@@ -6,17 +6,19 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**Person roles and independent Topic links in [#139](https://github.com/TencentCloud/octop-memory/pull/139) (review, unreleased).**
-⚠️ Recall/write path change. See ADR-064 and `TestPersonAndTopic`. Use `is_owner` to distinguish
-namesakes and filter participant-only rosters. Schema v4 adds per-Atom links and keeps v3 IDs.
-A disposable v3 database built by the previous PR head passed v4 read, edit, unlink, reopen and old
-owner-reader checks. Keep mixed-version writers offline. No production store was modified.
-The full SQLite and PostgreSQL gate passed 2,406 tests with 39 skips before the forced-rescan regression was added. Optional vector tests (36)
-and local Harness tests (8) also ran separately. Hermes and Linux FD accounting remain unverified locally.
-Across 6,081 frozen prompts the ordered evidence IDs and rendered text matched the previous PR head
-with a role-aware participant filter. Keeping the old type-only script reduced LoCoMo full coverage
-from 739 to 692. Replaying 2,661 archived proposals does not validate fresh extraction or answer QA.
-Follow up on same-role namesakes, evidence warnings, host roster forwarding and dashboard topic browsing.
+**Single-user extraction evidence (review, unreleased).** ⚠️ Recall/write path change.
+A quote like “do not send” could become “send” despite a parser warning. ADR-065 covers the
+automatic write checks and explicit review path. See `domain/evidence.py`, promotion,
+Codex reconciliation and `tests/test_evidence_guard.py`. Keep sender attribution separate.
+The local SQLite and PostgreSQL gate passed 2,550 tests with 39 skips. Supplemental runs
+passed 36 vector checks and 8 Harness checks. Hermes and Linux FD accounting remain unverified.
+In a paired replay of 2,661 archived proposals, 19 additional drafts went to review.
+Lexical top-five full evidence coverage moved from 741 to 737 of 1,527 questions.
+Review false holds on multi-clause paraphrases and validate fresh extraction before release.
+Frozen outputs do not measure the new prompt's effect or answer quality.
+
+**Person roles and Topic links** merged into `develop` in [#139](https://github.com/TencentCloud/octop-memory/pull/139).
+See ADR-064 for the v4 rollout, owner-aware roster filters and the mixed-writer restriction.
 
 **Combined search candidate (local, unreleased).** ⚠️ Recall/write path change.
 The project recall draft and the Atom ranking changes now share one route. A turn such as

@@ -33,7 +33,7 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _raw(eid: str = "raw-1", content: str = "hi", session_id: str | None = "s1") -> RawEvent:
+def _raw(eid: str, content: str, session_id: str | None = "s1") -> RawEvent:
     return RawEvent(
         id=eid,
         host="dogfood",
@@ -120,7 +120,7 @@ class TestCheckEvidence:
         assert "raw-missing" in out.reason
 
     def test_all_events_present_passes(self, memory: Memory) -> None:
-        memory.add_raw_batch([_raw("raw-1"), _raw("raw-2")])
+        memory.add_raw_batch([_raw("raw-1", "我叫陈立"), _raw("raw-2", "陈立是我的全名")])
         c = _make_candidate(raw_event_ids=["raw-1", "raw-2"])
         assert check_evidence(c, evidence_store=memory) is None
 
@@ -419,12 +419,31 @@ class TestBuildAtomFromCandidate:
 # ---------------------------------------------------------------------------
 
 
+def _conflicting_candidates(memory: Memory) -> tuple[Candidate, Candidate]:
+    """Model a user correcting their earlier statement in a follow-up message."""
+    original = memory.add_raw(content="项目用 PostgreSQL", event_type="user_message", host="t", session_id="s1")
+    correction = memory.add_raw(content="项目不用 PostgreSQL", event_type="user_message", host="t", session_id="s1")
+    first = _make_candidate(
+        cid="c-1",
+        assertion=original.content,
+        raw_event_ids=[original.id],
+        quote_event_id=original.id,
+    )
+    flip = _make_candidate(
+        cid="c-2",
+        assertion=correction.content,
+        raw_event_ids=[correction.id],
+        quote_event_id=correction.id,
+    )
+    memory.add_candidate(first)
+    memory.add_candidate(flip)
+    return first, flip
+
+
 class TestPromotionWorker:
     def test_happy_path_creates_entity_atom_alias_journal(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        # Override the auto-generated raw id to match candidate
-        evs = memory.list_raw(limit=1)
-        c = _make_candidate(raw_event_ids=[evs[0].id], quote_event_id=evs[0].id)
+        ev = memory.add_raw(content="我叫陈立", event_type="user_message", host="t", session_id="s1")
+        c = _make_candidate(raw_event_ids=[ev.id], quote_event_id=ev.id)
         memory.add_candidate(c)
 
         result = memory.promote_candidates([c])
@@ -457,14 +476,14 @@ class TestPromotionWorker:
         assert loaded.target_entity_id == ent.id
 
     def test_low_low_drops_with_reject_journal(self, memory: Memory) -> None:
-        memory.add_raw(content="weather is nice", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
+        ev = memory.add_raw(content="weather is nice", event_type="user_message", host="t", session_id="s1")
         c = _make_candidate(
             cid="c-low",
+            assertion="weather is nice",
             importance="low",
             confidence="low",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         memory.add_candidate(c)
 
@@ -494,19 +513,18 @@ class TestPromotionWorker:
         assert memory.list_journal(target_candidate_id=c.id) == []
 
     def test_second_candidate_reuses_entity_via_alias(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
+        ev = memory.add_raw(content="我叫陈立，我是后端工程师。", event_type="user_message", host="t", session_id="s1")
         first = _make_candidate(
             cid="c-1",
             assertion="我叫陈立",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         second = _make_candidate(
             cid="c-2",
             assertion="我是后端工程师",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         memory.add_candidate(first)
         memory.add_candidate(second)
@@ -521,19 +539,18 @@ class TestPromotionWorker:
         assert ent.atom_count == 2
 
     def test_exact_duplicate_merges(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
+        ev = memory.add_raw(content="项目用 PostgreSQL 16", event_type="user_message", host="t", session_id="s1")
         first = _make_candidate(
             cid="c-1",
             assertion="项目用 PostgreSQL 16",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         dup = _make_candidate(
             cid="c-2",
             assertion="项目用 PostgreSQL 16",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         memory.add_candidate(first)
         memory.add_candidate(dup)
@@ -551,22 +568,7 @@ class TestPromotionWorker:
         assert merge_entries[0].action == "merge"
 
     def test_polarity_flip_yields_conflict(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        first = _make_candidate(
-            cid="c-1",
-            assertion="项目用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        flip = _make_candidate(
-            cid="c-2",
-            assertion="项目不用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        memory.add_candidate(first)
-        memory.add_candidate(flip)
+        first, flip = _conflicting_candidates(memory)
 
         result = memory.promote_candidates([first, flip])
 
@@ -581,22 +583,7 @@ class TestPromotionWorker:
 
     def test_repromote_conflict_stays_conflict(self, memory: Memory) -> None:
         """Automatic worker must not silently accept a conflict on retry."""
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        first = _make_candidate(
-            cid="c-1",
-            assertion="项目用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        flip = _make_candidate(
-            cid="c-2",
-            assertion="项目不用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        memory.add_candidate(first)
-        memory.add_candidate(flip)
+        first, flip = _conflicting_candidates(memory)
         memory.promote_candidates([first, flip])
         loaded = memory.get_candidate(flip.id)
         assert loaded is not None and loaded.status == "conflict"
@@ -607,22 +594,7 @@ class TestPromotionWorker:
         assert memory.get_candidate(flip.id).status == "conflict"  # type: ignore[union-attr]
 
     def test_approve_conflict_supersedes_old_atom(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        first = _make_candidate(
-            cid="c-1",
-            assertion="项目用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        flip = _make_candidate(
-            cid="c-2",
-            assertion="项目不用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        memory.add_candidate(first)
-        memory.add_candidate(flip)
+        first, flip = _conflicting_candidates(memory)
         memory.promote_candidates([first, flip])
         old = memory.list_atoms(include_deprecated=False)
         assert len(old) == 1
@@ -653,13 +625,12 @@ class TestPromotionWorker:
         assert cand.decided_by == "user"
 
     def test_approve_needs_review_writes_atom(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
+        ev = memory.add_raw(content="用户喜欢早起", event_type="user_message", host="t", session_id="s1")
         c = _make_candidate(
             cid="c-nr",
             assertion="用户喜欢早起",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         memory.add_candidate(c)
         memory.update_candidate_status(c.id, status="needs_review", decided_by=None)
@@ -673,9 +644,8 @@ class TestPromotionWorker:
         assert len(memory.list_atoms()) == 1
 
     def test_already_promoted_candidates_are_skipped(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        c = _make_candidate(raw_event_ids=[evs[0].id], quote_event_id=evs[0].id)
+        ev = memory.add_raw(content="我叫陈立", event_type="user_message", host="t", session_id="s1")
+        c = _make_candidate(raw_event_ids=[ev.id], quote_event_id=ev.id)
         memory.add_candidate(c)
         memory.update_candidate_status(c.id, status="promoted", decided_by="auto")
         loaded = memory.get_candidate(c.id)
@@ -689,17 +659,16 @@ class TestPromotionWorker:
         assert memory.list_atoms() == []
 
     def test_promote_pending_picks_up_pending_only(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
         for i in range(3):
+            ev = memory.add_raw(content=f"S{i} 负责模块 {i}", event_type="user_message", host="t", session_id="s1")
             memory.add_candidate(
                 _make_candidate(
                     cid=f"c-{i}",
                     subject_name=f"S{i}",
                     subject_entity_type="Person",  # independent people, not contradictory account identities
-                    assertion=f"我叫S{i}",  # distinct assertions to avoid duplicate merge
-                    raw_event_ids=[evs[0].id],
-                    quote_event_id=evs[0].id,
+                    assertion=ev.content,
+                    raw_event_ids=[ev.id],
+                    quote_event_id=ev.id,
                 )
             )
         # Mark one as already rejected
@@ -712,9 +681,8 @@ class TestPromotionWorker:
         assert result.promoted == 2
 
     def test_top_level_function_works(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        c = _make_candidate(raw_event_ids=[evs[0].id], quote_event_id=evs[0].id)
+        ev = memory.add_raw(content="我叫陈立", event_type="user_message", host="t", session_id="s1")
+        c = _make_candidate(raw_event_ids=[ev.id], quote_event_id=ev.id)
         memory.add_candidate(c)
         result = promote_candidates(memory, [c])
         assert isinstance(result, PromotionResult)
@@ -723,9 +691,8 @@ class TestPromotionWorker:
 
 class TestCandidateDecisionShape:
     def test_decision_carries_atom_on_promote(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        c = _make_candidate(raw_event_ids=[evs[0].id], quote_event_id=evs[0].id)
+        ev = memory.add_raw(content="我叫陈立", event_type="user_message", host="t", session_id="s1")
+        c = _make_candidate(raw_event_ids=[ev.id], quote_event_id=ev.id)
         memory.add_candidate(c)
         result = memory.promote_candidates([c])
         d: CandidateDecision = result.decisions[0]
@@ -764,22 +731,7 @@ def memory_both(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Memo
 class TestApproveConflictBothBackends:
     def test_approve_conflict_supersedes_on_both_backends(self, memory_both: Memory) -> None:
         memory = memory_both
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        first = _make_candidate(
-            cid="c-1",
-            assertion="项目用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        flip = _make_candidate(
-            cid="c-2",
-            assertion="项目不用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        memory.add_candidate(first)
-        memory.add_candidate(flip)
+        first, flip = _conflicting_candidates(memory)
         auto = memory.promote_candidates([first, flip])
         assert auto.promoted == 1
         assert auto.conflicts == 1
