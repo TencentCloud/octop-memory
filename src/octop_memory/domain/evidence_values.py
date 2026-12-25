@@ -1,8 +1,7 @@
 """Compare explicit values in one quoted passage and one proposed assertion.
 
-Only compare like fields that occur on both sides. A fact can omit unrelated
-values from a longer quote. No inference from bare numbers, conversion between
-currencies, clock access or model calls.
+Only compare a single explicit value per dimension on each side. Leave relative
+dates, selecting among multiple values and untyped numbers to the model.
 """
 
 from __future__ import annotations
@@ -57,15 +56,6 @@ _CLOCK = re.compile(
     r"(?<!\d)(上午|凌晨|中午|下午|晚上)?\s*(\d{1,2})"
     r"(?::([0-5]\d)|\s*[点时]\s*(半|\d{1,2})?分?)?\s*([ap]\.?m\.?(?![a-z]))?(?!\d)"
 )
-_RELATIVE = {
-    "day": ("前天 昨天 今天 明天 后天", "day before yesterday|yesterday|today|tomorrow|day after tomorrow"),
-    "week": ("上周 本周 下周", "last week|this week|next week"),
-    "month": ("上个月 本月 下个月", "last month|this month|next month"),
-    "relative_year": ("去年 今年 明年", "last year|this year|next year"),
-    "weekday": ("周一 周二 周三 周四 周五 周六 周日", "monday|tuesday|wednesday|thursday|friday|saturday|sunday"),
-}
-
-
 # Only simple Chinese numerals followed by a value marker, never identifiers.
 _CN_NUMBER = re.compile(
     r"(?<![一二三四五六七八九十两百千万])(?:[一二三四五六七八九两]?十[一二三四五六七八九]?|[一二三四五六七八九两])"
@@ -129,14 +119,6 @@ def _values(text: str) -> dict[str, set[object]]:
             h = 0
         values["clock"].add((h, 30 if chinese == "半" else int(minute or chinese or 0)))
 
-    text = re.sub(r"周([一二三四五六])(?=次|回|场|趟|遍)", r"周 \1", text)
-    text = text.replace("星期", "周").replace("周天", "周日").replace("这周", "本周")
-    text = text.replace("day after tomorrow", "后天").replace("day before yesterday", "前天")
-    text = re.sub(rf"\b(next|last|this) (?=(?:{_RELATIVE['weekday'][1]})\b)", r"\1 week ", text)
-    for kind, (zh, en) in _RELATIVE.items():
-        for key, name in zip(zh.split(), en.split("|"), strict=True):
-            if key in text or re.search(rf"\b{name}\b", text):
-                values[kind].add(key)
     return values
 
 
@@ -148,7 +130,9 @@ def value_risk(quote: str, assertion: str) -> str | None:
         return None
     before, after = _values(source), _values(target)
     for kind, asserted in after.items():
-        if kind in before and not asserted.issubset(before[kind]):
+        # Multiple dates, ranges and corrections require attribute/time
+        # alignment. The extractor decides which value applies.
+        if len(asserted) == 1 and len(before.get(kind, ())) == 1 and asserted != before[kind]:
             if kind == "money":
                 return "amount_changed"
             if kind in ("mass", "distance", "percentage", "volume"):

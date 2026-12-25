@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+import hashlib
+import json
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, Self, runtime_checkable
 
-from octop_memory.domain.retention import OriginReader
+from octop_memory.domain.retention import OriginReader, ReplyParentReader
 from octop_memory.types import (
     ActiveEntity,
     Alias,
@@ -29,6 +31,35 @@ from octop_memory.types import (
     RawEventType,
     Topic,
 )
+
+PROMPT_EXCLUSION_PREFIX = "prompt_excluded/v1/"
+
+
+def prompt_exclusion_key(event_id: str) -> str:
+    """Keep only an opaque ID while an archived source outlives its retired fact."""
+    return PROMPT_EXCLUSION_PREFIX + hashlib.sha256(event_id.encode()).hexdigest()
+
+
+def purged_references(rows: Iterable[Any]) -> set[str]:
+    """Decode only the two returned reference columns, never the underlying text."""
+    ids: set[str] = set()
+    for row in rows:
+        ids.add(row["quote_event_id"])
+        refs = row["raw_event_ids"]
+        if isinstance(refs, str):
+            refs = json.loads(refs)
+        if isinstance(refs, list):
+            ids.update(ref for ref in refs if isinstance(ref, str))
+    return ids
+
+
+@runtime_checkable
+class PromptEvidenceReader(OriginReader, ReplyParentReader, Protocol):
+    """Optional capability. Only stores with all three guards can supply a prompt quote."""
+
+    def blocked_evidence_ids(self, event_ids: Sequence[str]) -> set[str]:
+        """Return the requested sources cited by retired facts or unapproved drafts."""
+        ...
 
 
 class SearchIndexUpgradeRequired(RuntimeError):

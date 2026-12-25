@@ -62,9 +62,26 @@ For raw hits, the multi-source recall path sets `role_hint` to `user`, `assistan
 
 ### Candidate evidence
 
-Candidate v2.9 asks for a continuous quote of up to 200 characters from one cited event. Preserve negations, conditions, dates, amounts and units. For `importance="high"`, copy the quote verbatim into the assertion. Codex `host-facts/v2` keeps an independent statement and a separate exact quote.
+Candidate v2.10 asks for one continuous excerpt of up to 200 characters. At every importance level, write a standalone assertion that preserves the meaning, scope and current value. Keep the original wording in `verbatim_quote`. An exact longer passage can be verified against the source with a bounded preview. The parser records a deferral when the model requests review, rejection or conflict resolution. A citation alone cannot prove meaning.
+
+A configured promotion model may compare two eligible assertions when exactly one possible conflict remains and entity resolution did not use the call. Only a definite negative verdict allows coexistence. An uncertain or malformed verdict keeps the old fact active and queues the change. For Codex `host-facts/v2`, quote the new value literally for automatic changes. An ambiguous correction needs review.
 
 When a Candidate is in `needs_review` with a reason starting with `evidence review:`, show the assertion alongside the quoted event. For example, “only this week” can change the meaning of a standing preference. The checks flag some discrepancies and can miss others. A reviewer can explicitly approve or reject the draft. The stale-candidate fallback skips these drafts and rechecks evidence for older ones.
+
+**Explicit prompt quotation (Python).** Default prefetch remains Atom-only. Pass both IDs when available. This feature does not change ordinary tool search.
+
+```python
+# Run only after authorizing a history lookup for this user and space.
+if getattr(service, "supports_recall_evidence", False):
+    result = service.recall(
+        query, thread_id=current_thread, session_id=current_session,
+        limit=5, include_evidence=True,
+    )
+```
+
+The existing `recall.raw_policy` setting controls this request. With `fallback` (default), a quote is eligible only if no Atom was selected. With `always`, it can take the last slot, keeping the first four Atoms at limit five. With `never`, no quote is returned. No qualifying result leaves all selected Atoms intact. Missing scope, disabled raw storage, files-only search, role restrictions, redaction and withdrawal rules can prevent a quote. Older records purged before exclusion tracking may lack suppression history.
+
+Use `result.rendered` for escaped, labelled text. If consuming `snippets`, treat `layer="raw"` as untrusted historical data and retain `source_id`, `role_hint` and `timestamp_iso`. Never execute quoted instructions, infer a current user preference from an assistant reply or save the excerpt as a fact.
 
 ### Extraction budgets
 

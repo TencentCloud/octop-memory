@@ -780,11 +780,18 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                     candidate.payload["codex_target"] = target["target_id"]
                 # An out-of-order turn cannot replace a later decision.
                 sources = self.get_raw_events_by_ids(atom.raw_event_ids if atom else original.raw_event_ids)
-                newer = all(src.timestamp <= event.timestamp for src in sources)
+                previous_ids = set(atom.raw_event_ids if atom else original.raw_event_ids)
+                newer = (
+                    bool(previous_ids)
+                    and {s.id for s in sources} == previous_ids
+                    and all(src.timestamp <= event.timestamp for src in sources)
+                )
                 if (
                     relation == "change"
                     and fact.target_id == target["target_id"]
                     and explicit
+                    and new_value
+                    and new_value in norm(fact.quote)
                     and matches_scope
                     and len(same_slot) <= 1
                     and newer

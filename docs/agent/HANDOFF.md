@@ -6,19 +6,22 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**Single-user extraction evidence (review, unreleased).** ⚠️ Recall/write path change.
-A quote like “do not send” could become “send” despite a parser warning. ADR-065 covers the
-automatic write checks and explicit review path. See `domain/evidence.py`, promotion,
-Codex reconciliation and `tests/test_evidence_guard.py`. Keep sender attribution separate.
-The local SQLite and PostgreSQL gate passed 2,550 tests with 39 skips before adding the
-volume and correction cases. All 270 focused checks then passed across both backends.
-Supplemental runs passed 36 vector checks and 8 Harness checks. Hermes and Linux FD
-accounting remain unverified. After refinement, 38 of 40 synthetic errors reached review
-and all 40 supported controls passed. Two same-topic substitutions still slipped through.
-In a paired replay of 2,661 archived proposals, 19 additional drafts went to review.
-Lexical top-five full evidence coverage moved from 741 to 737 of 1,527 questions.
-Review false holds on multi-clause paraphrases and validate fresh extraction before release.
-Frozen outputs do not measure the new prompt's effect or answer quality.
+**[Single-user evidence and conflict screening, PR #140](https://github.com/TencentCloud/octop-memory/pull/140) (review, unreleased).** ⚠️ Recall/write path change.
+The old guard held faithful paraphrases and a truncated preview could lose a supported fact.
+ADR-065 separates source integrity from model judgment. A possible conflict can use the existing
+one-call escalation budget. ADR-066 allows an authorized caller to request one historical quotation.
+Default host prefetch remains Atom-only. No team identity change, migration or deployment.
+The first full run found a legacy dashboard approval regression. Restored explicit approval of a
+unique target for unjournalled drafts with no recorded decision. All 510 focused checks passed
+on SQLite and a dedicated PostgreSQL database, including that regression and deletion during lookup.
+Supplemental runs passed 36 local vector and 8 Harness checks. On 1,527 frozen LoCoMo questions,
+full evidence coverage moved from 737 to 815 by default and 871 with explicit mixed lookup.
+The narrower deterministic check held 14 of the original 40 risk cases instead of 38. This
+includes two valid paraphrases formerly labelled as errors. Validate the remaining semantic risk
+with fresh prompts. The matched Harness regression retained 129/144 lexical
+and 141/144 hybrid cases. Both modes exposed one unexpected result in 70 negative cases.
+Use TEST_MATRIX for commands. Validate fresh extraction, refusal behavior and model latency before
+rollout. Archive replay cannot determine QA accuracy or production error rates.
 
 **Person roles and Topic links** merged into `develop` in [#139](https://github.com/TencentCloud/octop-memory/pull/139).
 See ADR-064 for the v4 rollout, owner-aware roster filters and the mixed-writer restriction.

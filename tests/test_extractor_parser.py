@@ -166,8 +166,8 @@ class TestParseHappyPath:
 
 
 class TestAntiDilutionWarnings:
-    def test_high_importance_paraphrased_warns(self) -> None:
-        # Same negation present so we isolate the "high importance must equal verbatim" rule.
+    def test_high_importance_paraphrase_is_allowed(self) -> None:
+        # Rewording is allowed, even across languages.
         payload = _wrap_payload(
             _make_candidate_dict(
                 importance="high",
@@ -176,14 +176,13 @@ class TestAntiDilutionWarnings:
             )
         )
         result = parse_extractor_output(payload, session_id="s", raw_event_ids={"raw-1"})
-        # Candidate is still emitted (warn, not reject) so caller can decide.
         assert len(result.candidates) == 1
-        assert any("paraphrased" in w for w in result.warnings)
+        assert not any("paraphrased" in w for w in result.warnings)
 
     def test_lost_negation_warns(self) -> None:
         payload = _wrap_payload(
             _make_candidate_dict(
-                importance="medium",  # avoid the assertion==quote rule above
+                importance="medium",
                 assertion="decided to use Augment mode",  # negation lost
                 verbatim_quote="decided to use Augment mode first, NOT replace",
             )

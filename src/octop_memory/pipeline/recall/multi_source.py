@@ -81,6 +81,7 @@ def gather_candidates(
     resolved_labels: Mapping[str, str] | None = None,
     prompt_scope: PromptScope | None = None,
     manual_context: dict[str, str] | None = None,
+    manual_evidence: set[str] | None = None,
     min_token_coverage: float = 0.0,
     raw_scope: frozenset[str] = frozenset(),
     ambiguous_names: tuple[str, ...] = (),
@@ -165,6 +166,9 @@ def gather_candidates(
                 if duplicates_manual_context(memory, atom, manual_policy, manual_context):
                     raw_seen_ids.add(atom.quote_event_id)
                     raw_seen_ids.update(atom.raw_event_ids)
+                    if manual_evidence is not None:
+                        manual_evidence.add(atom.quote_event_id)
+                        manual_evidence.update(atom.raw_event_ids)
                     continue
                 # Keep the legacy flat rank for explicit multi-layer search.
                 candidate = from_atom(atom, rank_index=idx + (per_source_limit if vector else 0))

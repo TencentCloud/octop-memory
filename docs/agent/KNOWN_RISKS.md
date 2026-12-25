@@ -5,11 +5,16 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Writes, extraction, and review
 
-- Evidence checks use the primary quote and conservative text and value comparisons. Valid paraphrases
-  can enter review. A replacement such as paying rent in cash instead of by transfer can pass when
-  the assertion still shares words with the quote. Swapped values, indirect corrections and context outside the
-  quote can escape detection. Inspect the cited event before approving a draft. Existing Atoms receive
-  no retroactive audit. The checks do not resolve multiple senders.
+- A valid citation does not prove entailment. If the extractor confidently reverses a preference,
+  drops a condition or swaps two values, ordinary promotion can still succeed. Single typed values
+  can describe different attributes. Inspect the source before approval. No retroactive audit runs.
+- Candidate screening can miss conflicts expressed with synonyms or different wording. An incorrect
+  negative verdict can leave contrary facts live together. A positive verdict never retires an Atom.
+  Measure model calls and rejected changes separately from retrieval coverage.
+- Request prompt quotations only for authorized history lookups. An excerpt can be off-topic, stale
+  or malicious. Store and display its role. A citation hit is not an answer check. Rejections or
+  retirements purged before this version may have left no suppression record. An exclusion query
+  may scan held or retired references. A timeout leaves the Atom selection unchanged.
 - An adapter can omit or ignore reasoning controls. Without usage details a length stop still triggers normal bounded recovery. Verify the actual route, usage and elapsed time.
 - The 20,000-character extraction budget estimates content plus overhead; it is not a strict prompt/token limit.
   Context preflight depends on host estimates and declared model limits. Missing or inaccurate hints

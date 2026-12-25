@@ -16,7 +16,7 @@ one of the explicit downgrade conditions fires (low+low / dup / conflict
 LLM escalation (alias disambiguation, semantic dup, semantic conflict)
 is represented by :class:`LLMEscalationHook` from ``checks.py``.
 Current host adapters inject :class:`ModelEscalationHook` for entity
-disambiguation; duplicate/conflict checks remain rule-only in this worker.
+disambiguation or one possible conflict. Duplicate checks stay exact.
 """
 
 from __future__ import annotations
@@ -30,6 +30,13 @@ from typing import TYPE_CHECKING, Literal
 
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.identity import GENERIC_USER_NAMES, UNASSIGNED_ENTITY_ID
+from octop_memory.domain.retention import (
+    MANUAL_DOCUMENTS_RECALL_KEY,
+    OriginReader,
+    eligible_history,
+    eligible_origins,
+    withdrawal_target,
+)
 from octop_memory.pipeline.promotion.checks import (
     LLMEscalationHook,
     PromotionOutcome,
@@ -170,9 +177,8 @@ class PromotionWorker:
 
         Dashboard / CLI "采纳" for ``needs_review`` and ``conflict`` rows.
         The automatic 5-check path would just park a conflict candidate
-        back in ``conflict`` (same polarity-flip still holds), so a human
-        accept has to skip check 5 and, when a live contradictory atom
-        exists, supersede it — "以这条草稿为准".
+        back in ``conflict``. A reviewer can supersede the recorded
+        target when it is still the unique matching live atom.
 
         Exact-match duplicates still merge (no second identical row).
         Terminal rows (``promoted`` / ``rejected``) raise ``ValueError``.
@@ -240,23 +246,45 @@ class PromotionWorker:
             llm_hook=self._llm_hook,
         )
         if outcome is not None:
-            return self._apply_merge(candidate, outcome)
+            return self._apply_merge(candidate, replace(outcome, llm_calls=entity_outcome.llm_calls))
 
         # ---- check 5: conflict --------------------------------------
         outcome = check_conflict(
             candidate,
             entity_id=entity_id,
             atom_lookup=self._memory,
-            llm_hook=self._llm_hook,
+            llm_hook=None if entity_outcome.llm_calls else self._llm_hook,
+            can_compare=self._can_compare,
         )
         if outcome is not None:
-            return self._apply_conflict(candidate, outcome)
+            if outcome.kind == "conflict":
+                return self._apply_conflict(
+                    candidate, replace(outcome, llm_calls=outcome.llm_calls + entity_outcome.llm_calls)
+                )
+            entity_outcome = outcome
 
         # ---- happy path: write a new atom ---------------------------
         return self._apply_promote(
             candidate,
             entity_id=entity_id,
             entity_outcome=entity_outcome,
+        )
+
+    def _can_compare(self, candidate: Candidate, atom: AtomCard) -> bool:
+        """Check both assertions before disclosing a pair to a model."""
+        source = self._memory.backend
+        if not isinstance(source, OriginReader) or atom.id not in eligible_origins(source, [atom]):
+            return False
+        if withdrawal_target(candidate.assertion) or withdrawal_target(candidate.verbatim_quote):
+            return False
+        refs = set(candidate.raw_event_ids) | set(atom.raw_event_ids) | {candidate.quote_event_id, atom.quote_event_id}
+        policy = json.loads(self._memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY) or "{}")
+        if not refs.isdisjoint(policy.get("demoted_raw_ids", ())):
+            return False
+        events = self._memory.get_raw_events_by_ids(sorted(refs))
+        return len(eligible_history(source, events)) == len(refs) and all(
+            event.event_type in ("user_message", "assistant_message") and not event.payload.get("content_redacted")
+            for event in events
         )
 
     def replace_from_evidence(
@@ -416,17 +444,23 @@ class PromotionWorker:
                 )
                 return self._apply_merge(candidate, duplicate, actor="user")
 
-        conflict = check_conflict(
-            candidate,
-            entity_id=entity_id,
-            atom_lookup=self._memory,
-            llm_hook=self._llm_hook,
-        )
+        # Approval is a human decision. Do not re-query the model or
+        # silently retarget an ambiguous/stale conflict to another atom.
+        supersede_id = None
+        if candidate.status == "conflict":
+            history = self._memory.list_journal(action="conflict", target_candidate_id=candidate.id, limit=1)
+            conflict = check_conflict(candidate, entity_id=entity_id, atom_lookup=self._memory)
+            # Older hosts could mark a conflict directly without a worker
+            # decision or journal. Preserve their explicit approval path.
+            # A worker decision with a missing log cannot be retargeted.
+            legacy = not history and candidate.decided_at is None
+            if conflict and (legacy or (history and conflict.matched_atom_id == history[0].target_atom_id)):
+                supersede_id = conflict.matched_atom_id
         approved = PromotionOutcome(
             kind="promote",
             reason="user-approved via dashboard",
             entity_id=entity_id,
-            matched_atom_id=conflict.matched_atom_id if conflict is not None else None,
+            matched_atom_id=supersede_id,
             llm_calls=entity_outcome.llm_calls,
         )
         return self._apply_promote(
@@ -434,7 +468,7 @@ class PromotionWorker:
             entity_id=entity_id,
             entity_outcome=approved,
             actor="user",
-            supersede_atom_id=conflict.matched_atom_id if conflict is not None else None,
+            supersede_atom_id=supersede_id,
         )
 
     # ------------------------------------------------------------------

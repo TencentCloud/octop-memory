@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from octop_memory.application.runtime import MemoryRuntime
 from octop_memory.core import Memory
 from octop_memory.pipeline.promotion import (
     CandidateDecision,
@@ -25,6 +26,8 @@ from octop_memory.pipeline.promotion.checks import (
     check_evidence,
     check_value,
 )
+from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
+from octop_memory.ports.llm import MockLLMClient
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 from octop_memory.types import AtomCard, Candidate, RawEvent
 
@@ -729,6 +732,21 @@ def memory_both(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Memo
 
 
 class TestApproveConflictBothBackends:
+    def test_cleared_conflict_adds_a_fact_without_replacing_the_old_one(self, memory_both: Memory) -> None:
+        memory = memory_both
+        existing = _claim(memory, "first", "The warehouse team ships packages on Mondays.")
+        proposed = _claim(memory, "next", "The warehouse team does not ship packages on Sundays.")
+        memory.promote_candidates([existing])
+        client = MockLLMClient(default_response='{"contradiction":false}')
+        result = MemoryRuntime(memory, llm=client).promote({})
+
+        assert result["llm_calls"] == len(client.calls) == 1
+        call = client.calls[0]
+        assert call.tier == "light" and call.response_format == "json"
+        assert existing.assertion in call.prompt and proposed.assertion in call.prompt
+        assert result["promoted"] == 1 and result["conflicts"] == 0
+        assert {a.candidate_id for a in memory.list_atoms()} == {existing.id, proposed.id}
+
     def test_approve_conflict_supersedes_on_both_backends(self, memory_both: Memory) -> None:
         memory = memory_both
         first, flip = _conflicting_candidates(memory)
@@ -751,3 +769,120 @@ class TestApproveConflictBothBackends:
         entity = memory.get_entity(live[0].entity_id)
         assert entity is not None
         assert entity.atom_count == 1
+
+
+def _claim(memory: Memory, cid: str, text: str) -> Candidate:
+    event = memory.add_raw(content=text, event_type="user_message", host="t", session_id="s1")
+    claim = _make_candidate(cid, assertion=text, raw_event_ids=[event.id], quote_event_id=event.id)
+    memory.add_candidate(claim)
+    return claim
+
+
+@pytest.mark.parametrize(
+    "details",
+    ["another room", "notes", "parents", "whenever possible", "notable changes", "特别安排", "不同的安排"],
+)
+def test_word_fragments_are_not_conflict_signals(memory: Memory, details: str) -> None:
+    first = _claim(memory, "first", "The project review meeting starts today.")
+    next_claim = _claim(memory, "next", f"The project review meeting includes {details}.")
+    client = MockLLMClient(raise_on_call=True)
+    result = memory.promote_candidates([first, next_claim], llm_hook=ModelEscalationHook(client))
+    assert result.promoted == 2
+    assert result.llm_calls == len(client.calls) == 0
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"contradiction":true}',
+        '{"contradiction":null}',
+        '{"contradiction":"false"}',
+        '{"contradiction":0}',
+        '{"contradiction":true,"contradiction":false}',
+        '{"contradiction":false,"target":"x"}',
+        "bad JSON",
+        None,
+    ],
+)
+def test_conflict_or_no_verdict_keeps_existing_atom_and_counts_attempt(memory: Memory, reply: str | None) -> None:
+    first = _claim(memory, "first", "The warehouse team ships packages on Mondays.")
+    next_claim = _claim(memory, "next", "The warehouse team does NOT ship packages on Mondays.")
+    client = MockLLMClient(default_response=reply)
+    worker = PromotionWorker(memory, llm_hook=ModelEscalationHook(client))
+    result = worker.promote([first, next_claim])
+    assert result.promoted == result.conflicts == 1
+    assert result.llm_calls == len(client.calls) == 1
+    assert [a.candidate_id for a in memory.list_atoms()] == [first.id]
+    pending = memory.get_candidate(next_claim.id)
+    assert pending and pending.status == "conflict"
+    worker.approve(pending)
+    assert len(client.calls) == 1  # Explicit approval never re-asks the model.
+    assert [a.candidate_id for a in memory.list_atoms()] == [next_claim.id]
+
+
+def test_multiple_matches_cannot_be_cleared_or_replaced_by_one_verdict(memory: Memory) -> None:
+    first = _claim(memory, "first", "The warehouse team ships packages on Mondays.")
+    other = _claim(memory, "other", "The warehouse team ships packages on Tuesdays.")
+    next_claim = _claim(memory, "next", "The warehouse team doesn\u2019t ship packages on Sundays.")
+    client = MockLLMClient(default_response='{"contradiction":false}')
+    worker = PromotionWorker(memory, llm_hook=ModelEscalationHook(client))
+    result = worker.promote([first, other, next_claim])
+    assert result.promoted == 2 and result.conflicts == 1
+    assert result.llm_calls == len(client.calls) == 0
+    assert result.decisions[-1].outcome.matched_atom_id is None
+    pending = memory.get_candidate(next_claim.id)
+    assert pending and pending.status == "conflict"
+    # Even if the set shrinks to a single live match, there was no reviewed target.
+    memory.deprecate_atom(memory.list_atoms()[0].id)
+    approved = worker.approve(pending)
+    assert approved.atom is not None
+    assert len(memory.list_atoms()) == 2
+    assert not client.calls
+
+
+@pytest.mark.parametrize("withdraw", ["new", "old"])
+def test_withdrawal_disallows_model_conflict_review(memory_both: Memory, withdraw: str) -> None:
+    old = _claim(memory_both, "old", "Atlas juniper release should use lavender in district 621.")
+    memory_both.promote_candidates([old])
+    new = _claim(memory_both, "new", "Atlas juniper release should not use lavender.")
+    memory_both.add_raw(
+        "Forget " + (old if withdraw == "old" else new).assertion,
+        event_type="user_message",
+        host="t",
+        session_id="s1",
+    )
+    client = MockLLMClient(default_response='{"contradiction":false}')
+    report = MemoryRuntime(memory_both, llm=client).promote({})
+    assert report["conflicts"] == 1
+    assert len(client.calls) == report["llm_calls"] == 0
+    assert [a.candidate_id for a in memory_both.list_atoms()] == [old.id]
+
+
+def test_isolated_characters_do_not_trigger_a_conflict_call(memory: Memory) -> None:
+    first = _claim(memory, "first", "用户正在参与项目规划，负责周报数据收集。")
+    other = _claim(memory, "other", "用户不同意项目组周末临时安排线下聚餐。")
+    client = MockLLMClient(raise_on_call=True)
+    result = memory.promote_candidates([first, other], llm_hook=ModelEscalationHook(client))
+    assert result.promoted == 2
+    assert result.llm_calls == len(client.calls) == 0
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("我喝茶。", "我不喝茶。"),
+        ("I cycle.", "I don't cycle."),
+        ("月租为3500元。", "月租为3800元。"),
+        ("My team meeting starts at 3 PM.", "My team meeting starts at 4 PM."),
+    ],
+)
+def test_small_changes_are_sent_for_review_without_automatic_replacement(
+    memory: Memory, before: str, after: str
+) -> None:
+    first = _claim(memory, "first", before)
+    next_claim = _claim(memory, "next", after)
+    client = MockLLMClient(default_response='{"contradiction":null}')
+    result = memory.promote_candidates([first, next_claim], llm_hook=ModelEscalationHook(client))
+    assert result.promoted == result.conflicts == 1
+    assert result.llm_calls == len(client.calls) == 1
+    assert [a.candidate_id for a in memory.list_atoms()] == [first.id]

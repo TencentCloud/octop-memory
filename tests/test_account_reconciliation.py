@@ -167,3 +167,39 @@ def test_unverified_fact_cannot_append_or_replace_evidence(
     after_valid_repeat = memory.list_atoms()
     assert memory.promote_candidates([candidate]).needs_review == 1
     assert memory.list_atoms() == after_valid_repeat
+
+
+@pytest.mark.parametrize(
+    ("text", "quote"),
+    [
+        ("我决定不改用英文周报。", "改用英文周报"),
+        ("以后我的周报改用法文，不改用英文。", "以后我的周报改用法文，不改用英文。"),
+        ("以后我的周报改用法文。", "以后我的周报改用法文。"),
+        ("Don't switch my weekly report to English.", "switch my weekly report to English"),
+    ],
+)
+def test_change_request_does_not_authorize_a_refused_or_unquoted_value(memory: Memory, text: str, quote: str) -> None:
+    atom = PromotionWorker(memory).approve(_propose(memory, "new")).atom
+    assert atom is not None
+    event = memory.add_raw(
+        text,
+        event_type="user_message",
+        host="codex",
+        user="writer",
+        session_id="codex:one",
+        payload={"turn_id": "declined", "codex_review": True},
+    )
+    change = CodexFact(
+        event.id,
+        "Preference",
+        "用户长期采用英语周报。",
+        quote,
+        scope="user",
+        aspect="report language",
+        value="English" if text.isascii() else "英文",
+        relation="change",
+        target_id=atom.id,
+    )
+    [candidate] = memory.propose_codex_facts([change], caller="writer")
+    assert candidate.status == "conflict"
+    assert memory.list_atoms() == [atom]

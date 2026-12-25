@@ -276,13 +276,13 @@ class CandidateExtractor:
                 keep_rules=self._keep_rules,
                 skip_rules=self._skip_rules,
             )
-            raw_event_ids = {e.id for e in batch}
+            raw_events = {e.id: e.content for e in batch}
             return self._call_with_retry(
                 prompt=prompt,
                 chars=sum(len(event.content) for event in batch),
                 depth=depth,
                 session_id=session_id,
-                raw_event_ids=raw_event_ids,
+                raw_events=raw_events,
             )
 
         recovery = LengthRecovery() if self._max_retries > 0 else LengthRecovery(splits_left=0)
@@ -308,7 +308,7 @@ class CandidateExtractor:
         chars: int,
         depth: int,
         session_id: str | None,
-        raw_event_ids: set[str],
+        raw_events: dict[str, str],
     ) -> ExtractionResult | Truncated[ExtractionResult]:
         attempts = 0
         last_output: str | None = None
@@ -370,7 +370,8 @@ class CandidateExtractor:
                 parsed: ParseResult = parse_extractor_output(
                     raw_output,
                     session_id=session_id,
-                    raw_event_ids=raw_event_ids,
+                    raw_event_ids=set(raw_events),
+                    raw_contents=raw_events,
                     extractor_version=self._extractor_version,
                 )
             except ExtractorParseError as e:

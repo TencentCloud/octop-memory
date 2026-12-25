@@ -20,7 +20,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
-- Candidate v2.9 asks for one continuous supporting quote. Suspect quotes and changes to negation, conditions or explicit values can send a fact to review before automatic promotion or Codex reconciliation. Age alone cannot release it. Existing Atoms and sender attribution are unchanged.
+- Candidate v2.10 separates assertions from quotes. Check citations before automatic writes and honor model deferrals. Screen overlapping claims more precisely and let the existing light model review at most one suspected conflict within the promotion budget. Existing facts and sender attribution stay intact.
+- Authorized callers can request a single untrusted historical quote with `MemoryService.recall(include_evidence=True)`. Default prefetch stays Atom-only. SQLite and PostgreSQL retain exclusion markers for surviving sources when rejected drafts and retired facts are purged.
 - Look up separate subjects early in explicit history searches for totals and long Chinese questions. Preserve complete rankings and flag interrupted results.
 - Include inconclusive alias lookups and handled client errors in promotion and extraction `llm_calls`. This corrects reporting without adding requests or changing promotion decisions.
 - Match regular English `-es` variants such as `switch` and `switches` in both directions.

@@ -86,7 +86,7 @@ Codex delegated review (`OCTOP_CODEX_EXTRACTION=octop`) captures user evidence t
 | Manual-document review | `reconcile_manual_documents()` explicitly reconciles; `review_new_memory()` is called by a host background worker |
 
 Service configuration feeds Runtime tool search, capture, privacy, and extraction.
-`MemoryService.recall()` directly calls prompt recall without forwarding all Runtime recall configuration.
+`MemoryService.recall()` calls `recall_with_status` directly with Atom routing.
 Automatic injection is atom-only; Runtime raw/host-file configuration does not widen it.
 Tool search retains its multi-source policies and file sources.
 
@@ -295,7 +295,7 @@ Absolute event times use aware UTC.
 
 ### Extraction and durable progress
 
-Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.9 and Episode v2.1 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
+Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.10 and Episode v2.1 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
 
 `CandidateExtractor` in `pipeline/extractor/__init__.py` has no persistence side effects.
 Defaults split at **100 events** and **20,000 estimated characters**: body length plus 200 characters per event,
@@ -344,17 +344,23 @@ counts actual extraction attempts and skips promotion of a failed session, leavi
 This helper has no incremental cursor. Backfill throttles session starts, not individual model calls.
 
 Promotion, page regeneration, and Episode extraction follow the candidate/cursor commit, outside that transaction.
-`pipeline/promotion/checks.py` loads cited events and checks the primary `quote_event_id` against
-`raw_event_ids`. Candidate v2.9 requests a single continuous passage. The parser records quote
-truncation in the payload. `domain/evidence.py` and `domain/evidence_values.py` compare that
-passage with the assertion before automatic writes. High-importance extractions require literal
-agreement after formatting normalization. A flagged draft stays in `needs_review` with an
-`evidence review:` reason, even when promotion is retried. Fallback skips those drafts and
-rechecks older eligible rows across subject types before lowering confidence. Explicit approval
-and direct saves keep their own paths.
+`pipeline/promotion/checks.py` loads cited events and verifies primary quote membership.
+Candidate v2.10 asks for a continuous passage. `domain/evidence.py` can recheck a longer
+quote using a parser-generated start, end and digest in the Candidate payload. The preview
+stays within 200 characters. `domain/evidence_values.py` compares single explicit values in
+the same dimension for a single source. The extractor owns the meaning of a paraphrase.
+A model deferral or failed check keeps the draft in `needs_review` with an `evidence review:`
+reason. Fallback rechecks older eligible rows. Manual approval and direct saves remain separate.
 
-Promotion `llm_calls` counts attempted entity lookups, including abstentions, invalid answers and
-handled client errors. Rule-only resolutions count zero. The extract total includes those attempts.
+Conflict screening considers up to 200 active Atoms on the same entity. Look for opposite
+polarity and at least three overlapping terms covering half the shorter set, an otherwise
+identical short negation or a changed typed number in the same wording. If one match is
+eligible for disclosure and identity resolution did not spend the budget, the configured
+light model may allow coexistence. Otherwise retain the possible conflict for review.
+No automatic replacement follows. On approval, recheck a single matching journal target.
+Older directly flagged drafts without a recorded decision may use a unique matching live Atom.
+Promotion `llm_calls` includes attempted identity and contradiction checks, even on abstention
+or handled failure. The extract total includes those attempts.
 A hook invocation can wrap provider retries, so use provider records for billing.
 The cursor certifies candidate extraction, not every downstream stage. Pending candidates can resume through promote.
 Episodes use the same raw input and an independent prompt; their failures are nonfatal enrichment failures.
@@ -402,7 +408,7 @@ applicable source policy. Path rendering rejects inactive Atoms and excluded raw
 producing the excerpt or metadata, using the existing missing-path error. This is an agent read
 boundary. Direct archive methods, unrelated pages, host files and backups do not acquire redaction.
 
-Candidate v2.9 and `domain/identity.py` separate the speaker, fact subject and namespace account.
+Candidate v2.10 and `domain/identity.py` separate the speaker, fact subject and namespace account.
 A host can provide `payload.speaker` with a verified name, Person type and owner or participant role.
 Capture applies privacy filters before prompt projection. `Candidate.subject_is_owner`, `Entity.is_owner`
 and `Alias.is_owner` decode legacy User. The SQL and v1 boundary encodes owner Person as User for older
@@ -523,7 +529,13 @@ Automatic recall rechecks active candidates after a vector read. The optional th
 on hits and is bypassed for vector stores. SQL reads and vector reads use separate bounded workers.
 Tool searches keep their multi-layer rules.
 `recall_for_prompt(atom_only=True)` is the automatic-injection default, gathering atom and optional vector atom hits only.
-No atom match returns empty; raw, page_headline, and episode cannot fill the prompt. Service, Hermes prefetch, and CLI use this default.
+By default an Atom miss returns empty. Hermes prefetch and CLI use this default.
+An explicit `MemoryService.recall(include_evidence=True)` can request a single historical
+quote under `MemoryRuntime.prompt_evidence_policy`. `pipeline/recall/evidence.py` applies
+session, role, privacy, provenance, scope, duplicate and budget checks after Atom selection.
+The last slot accepts a raw excerpt only on success. Both built-in backends implement
+`PromptEvidenceReader`. GC retains only a `prompt_excluded/v1/` key derived from each
+surviving source ID of a retired Atom or rejected Candidate, removed with the source.
 Runtime `memory_search` explicitly passes `atom_only=False` for ordinary tools and preserves configurable raw fallback and host Markdown.
 OpenClaw hybrid prefetch sends `atomOnly: true`; Runtime then skips non-atom sources and host files. The plugin also filters
 host-prefetched/returned results and prompt rendering to canonical atom paths. Explicit tools keep existing sources.

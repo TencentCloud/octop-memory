@@ -20,7 +20,9 @@ equivalent fact; change only for an explicit, durable replacement; conflict for 
 An undecided personal preference that conflicts with an existing value goes to review. A hypothetical
 about an alternative or a question about capabilities is skipped.
 For repeat/change/conflict provide the matching record's target_id. For change the exact quote must
-include both the changed value and the user's change/standing-rule wording. An example, another person's
+include both the changed value and the user's change/standing-rule wording. For an automatic change,
+copy value directly from this exact quote. If a proposed value is refused, temporary, conditional
+or merely under discussion, never label it as a durable change. An example, another person's
 preference, a different project, or a one-time exception does not change an existing default.
 A repeated user assertion IS new evidence: submit it even if the fact was already saved."""
 
@@ -84,7 +86,11 @@ def classify_evidence(text: str, quote: str) -> tuple[bool, bool]:
     )
     if not polite_rule and (_QUERY.search(clause) or re.search(r"[？?]\s*$", clause)):
         return False, False
-    return True, bool(_CHANGE.search(quote) and not _UNCERTAIN.search(clause))
+    # A rejected option and an affirmative change may occur together.
+    # With no independent verifier here, require review before retiring
+    # an existing value. Never decide which alternative the user intended.
+    ambiguous = re.search(r"不|没|勿|别|\b(?:no|not|never|avoid|cannot)\b|n['\u2019]t\b", clause, re.I)
+    return True, bool(_CHANGE.search(quote) and not _UNCERTAIN.search(clause) and not ambiguous)
 
 
 def terms(s: str) -> set[str]:

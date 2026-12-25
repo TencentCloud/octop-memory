@@ -10,21 +10,21 @@ only step away from the happy path in these cases:
 5. Existing atom directly contradicts → needs_review / conflict
 
 The five checks run in fixed order. The first one that produces a
-terminal outcome wins; later checks are skipped. This module is **pure
-rule**: it never calls an LLM. The optional LLM escalation hooks
-(check 3 alias disambiguation, check 4/5 grey-zone semantic match) are
-exposed via the ``LLMEscalationHook`` Protocol so M2.5b can inject them
-without touching the orchestration loop.
+terminal outcome wins; later checks are skipped. Only entity resolution
+and conflict screening can use the optional ``LLMEscalationHook``.
 """
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX, evidence_risk
+from octop_memory.domain.evidence_values import value_risk
 from octop_memory.domain.identity import (
     GENERIC_USER_NAMES,
     UNASSIGNED_ENTITY_ID,
@@ -41,41 +41,17 @@ from octop_memory.types import AtomCard, Candidate, RawEvent
 # Negation-token dictionary used by check 5
 # ---------------------------------------------------------------------------
 
-# Legacy conflict heuristic compares two distinct assertions. The evidence
-# guard compares one assertion with its source, independently of this check.
-_NEGATION_TOKENS = (
-    # Chinese (most common forms)
-    "不",
-    "没",
-    "别",
-    "勿",
-    "暂不",
-    # English
-    "not",
-    "won't",
-    "wont",
-    "no ",  # trailing space avoids matching "noise" / "norm"
-    "avoid",
-    "never",
-    "don't",
-    "dont",
-    "isn't",
-    "isnt",
-    "aren't",
-    "arent",
+# These are only cues for comparing two claims. ASCII boundaries avoid
+# matching "not" in "notes" and still work in mixed Chinese/English text.
+_NEGATION_CUE = re.compile(
+    r"\b(?:not|nothing|no|avoid|never|cannot|wont|dont|isnt|arent|[a-z]+n['\u2019]t)\b"
+    r"|不(?!同的)|没|(?<![特区类识])别|勿",
+    re.IGNORECASE | re.ASCII,
 )
 
 
 def _has_negation(text: str) -> bool:
-    """True iff ``text`` contains any token from ``_NEGATION_TOKENS``.
-
-    Lowercased compare (case-insensitive). Chinese tokens compare verbatim
-    since Chinese has no case. The trailing space on ``"no "`` is a cheap
-    way to avoid matching English words that start with ``no`` but are
-    not negations (``noise``, ``norm``).
-    """
-    haystack = text.lower()
-    return any(tok in haystack for tok in _NEGATION_TOKENS)
+    return _NEGATION_CUE.search(text) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -175,8 +151,7 @@ class LLMEscalationHook(Protocol):
     ) -> bool | None:
         """Do these two assertions contradict each other?
 
-        Used by check 5 grey zone (token overlap with same polarity but
-        suspicious phrasing). Worker only invokes this once per candidate.
+        Used by check 5 for a single possible conflict. Only an explicit False clears the suspected conflict.
         """
         ...
 
@@ -467,50 +442,90 @@ def check_duplicate(
 # ---------------------------------------------------------------------------
 
 
+def _without_cue(text: str) -> str:
+    # A short statement can be identical apart from a negation, even
+    # when neither side has three content words. Only screen exact pairs.
+    return normalize_alias(_NEGATION_CUE.sub("", re.sub(r"\bdo +not\b", "not", text, flags=re.I)))
+
+
+def _numeric_pattern(text: str) -> str | None:
+    """Only compare typed values when the entire surrounding claim matches."""
+    if not any(ch.isdecimal() for ch in text):
+        return None
+    return re.sub(r"\d+", "#", normalize_alias(text))
+
+
 def check_conflict(
     candidate: Candidate,
     *,
     entity_id: str,
     atom_lookup: AtomLookup,
     llm_hook: LLMEscalationHook | None = None,
+    can_compare: Callable[[Candidate, AtomCard], bool] | None = None,
 ) -> PromotionOutcome | None:
-    """Detect direct contradiction against existing atoms.
+    """Screen for a possible conflict, consulting the model on a single pair.
 
-    Pure-rule signal: same entity + overlapping subject + opposite
-    negation polarity. Concretely we compare the negation flag of the
-    new candidate's assertion against each existing atom on the same
-    entity that shares ≥3 characters of token overlap (very coarse,
-    intentionally cheap). On polarity mismatch we return ``conflict``;
-    on polarity match (a possible paraphrased duplicate that check 4
-    did not catch) this check returns no conflict.
-
-    We deliberately do NOT extract structured triples here; this worker
-    keeps conflict detection deterministic and rule-based.
+    No match returns None. A cleared match returns a promote outcome so
+    the worker records the call. A conflict queues review, never replacement.
     """
-    del llm_hook  # Semantic contradiction escalation is not used here.
     new_neg = _has_negation(candidate.assertion)
-
+    tokens = _content_tokens(candidate.assertion)
+    pattern = _numeric_pattern(candidate.assertion)
+    bare = _without_cue(candidate.assertion)
+    match: AtomCard | None = None
     existing = atom_lookup.list_atoms(
         entity_id=entity_id,
         include_deprecated=False,
         limit=200,
     )
     for atom in existing:
-        if not _shares_meaningful_overlap(candidate.assertion, atom.assertion):
-            continue
-        old_neg = _has_negation(atom.assertion)
-        if new_neg != old_neg:
+        if new_neg == _has_negation(atom.assertion):
+            if not (
+                pattern
+                and pattern == _numeric_pattern(atom.assertion)
+                and value_risk(atom.assertion, candidate.assertion)
+            ):
+                continue
+        elif not bare or bare != _without_cue(atom.assertion):
+            previous = _content_tokens(atom.assertion)
+            overlap = len(tokens & previous)
+            # A few common words (or isolated Han characters) in long,
+            # unrelated statements are insufficient to send a pair to the model.
+            if overlap < 3 or 2 * overlap < min(len(tokens), len(previous)):
+                continue
+        if match is not None:
+            # One pairwise verdict cannot clear every match. Never guess a
+            # replacement target based on the order of the database rows.
             return PromotionOutcome(
                 kind="conflict",
-                reason=(
-                    f"polarity flip vs atom {atom.id}: "
-                    f"{'NEG' if new_neg else 'POS'} now, "
-                    f"{'NEG' if old_neg else 'POS'} previously"
-                ),
+                reason="multiple possible conflicts require review",
                 entity_id=entity_id,
-                matched_atom_id=atom.id,
             )
-    return None
+        match = atom
+    if match is None:
+        return None
+
+    reason = "possible conflict requires review"
+    if llm_hook is not None and (can_compare is None or not can_compare(candidate, match)):
+        llm_hook = None
+    if llm_hook is not None:
+        verdict = llm_hook.is_contradiction(candidate_assertion=candidate.assertion, existing_assertion=match.assertion)
+        if verdict is False:
+            return PromotionOutcome(
+                kind="promote",
+                reason=f"model found no contradiction with atom {match.id}",
+                entity_id=entity_id,
+                llm_calls=1,
+            )
+        if verdict is True:
+            reason = "model flagged a contradiction"
+    return PromotionOutcome(
+        kind="conflict",
+        reason=f"{reason} vs atom {match.id}",
+        entity_id=entity_id,
+        matched_atom_id=match.id,
+        llm_calls=int(llm_hook is not None),
+    )
 
 
 # Stop-words that must NOT count toward "meaningful overlap" — they're
@@ -602,15 +617,6 @@ def _content_tokens(text: str) -> set[str]:
         if "\u4e00" <= ch <= "\u9fff" and ch not in _STOP_WORDS_CN:
             tokens.add(ch)
     return tokens
-
-
-def _shares_meaningful_overlap(a: str, b: str, *, min_overlap: int = 3) -> bool:
-    """Heuristic: do these two strings discuss the same topic?
-
-    Conservative — we'd rather miss a true conflict (later LLM check 5
-    catches it) than flag two unrelated atoms.
-    """
-    return len(_content_tokens(a) & _content_tokens(b)) >= min_overlap
 
 
 # ---------------------------------------------------------------------------

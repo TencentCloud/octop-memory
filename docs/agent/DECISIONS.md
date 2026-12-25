@@ -552,11 +552,20 @@ personal summaries and thread focus. Prompt changes and SQL constraints need no 
 
 ## ADR-065: Check the cited passage before automatic writes (local implementation)
 
-A valid event ID can accompany a misquoted decision. Compare each assertion with a continuous
-passage from its primary event. Require literal wording for high-importance extractions. Keep
-the separate statement required by Codex and check the receiving fact before appending evidence.
-Run the same checks before automatic promotion and when reconsidering old drafts.
+A valid event ID can accompany a misquoted decision. Keep an independent assertion and a
+continuous primary quotation. Validate the source and single comparable typed values in code.
+The v2.10 extractor owns meaning, including temporary exceptions and negation scope. A deferral
+persists across retries and expiry. Existing Atoms, direct saves and explicit approval remain available.
 
-Hold suspected discrepancies for explicit review without another model call. This can increase
-the review queue and cannot establish semantic correctness. Preserve direct saves and manual
-approval. Leave existing Atoms and sender attribution unchanged.
+Use the existing per-candidate escalation budget for either identity resolution or one suspected
+conflict. Withhold ambiguous replacements. A model can clear a pair for coexistence but has no
+write authority. Codex change proposals still require a scoped target and new user evidence.
+
+## ADR-066: Bound a requested history quote to one result slot (local implementation)
+
+Keep the automatic Atom default from ADR-059. Some questions ask for original words missing
+from a standalone assertion. Allow an authorized host to request one untrusted excerpt per
+call. Reuse history search, check suppression and current conversation exclusions and charge
+the quote budget. Keep the first four Atoms at limit five. A failed lookup leaves all Atoms
+intact. Never cache the mixed result or write it back as a fact. Retain opaque exclusions for
+retired evidence while its RawEvent survives garbage collection.

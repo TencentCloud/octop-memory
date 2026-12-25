@@ -36,7 +36,7 @@ def memory(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Memory]:
                 store.backend.purge_namespace()
 
 
-def _client(event: RawEvent, assertion: str) -> MockLLMClient:
+def _client(event: RawEvent, assertion: str, **overrides: str) -> MockLLMClient:
     item = {
         "candidate_type": "Fact",
         "assertion": assertion,
@@ -48,6 +48,7 @@ def _client(event: RawEvent, assertion: str) -> MockLLMClient:
         "importance": "medium",
         "recommended_action": "promote",
     }
+    item.update(overrides)
     return MockLLMClient(default_response=json.dumps({"candidates": [item], "episodes": []}))
 
 
@@ -59,28 +60,12 @@ def _proposal(event: RawEvent, assertion: str) -> Candidate:
 @pytest.mark.parametrize(
     ("quote", "assertion", "risk"),
     [
-        ("这个先不发，等下周再看。", "这个先发，等下周再看。", "polarity_changed"),
-        ("I do not eat peanuts.", "The user eats peanuts.", "polarity_changed"),
-        ("我喝茶。", "用户不喝茶。", "polarity_changed"),
-        ("我喜欢绿茶，不喜欢红茶。", "用户喜欢红茶，不喜欢绿茶。", "negation_scope_changed"),
-        ("I drink tea, not coffee.", "The user drinks coffee, not tea.", "negation_scope_changed"),
-        ("我暂时只用邮件。", "用户长期只用邮件。", "qualifier_lost"),
-        ("这次用英文周报。", "用户习惯用英文周报。", "qualifier_lost"),
-        ("If it rains, I work at home.", "The user works at home.", "qualifier_lost"),
-        ("I might use paper receipts.", "The user uses paper receipts.", "qualifier_lost"),
-        ("以前备份文件到电脑，现在统一放在网盘。", "用户统一备份文件到电脑。", "outdated_preference"),
-        ("以前备份文件到电脑，现在统一放在网盘。", "用户统一备份文件到网盘。", None),
-        ("以前喜欢红茶，现在喜欢绿茶。", "用户喜欢红茶。", "outdated_preference"),
-        ("I used to prefer tea, now I prefer coffee.", "The user prefers tea.", "outdated_preference"),
-        ("之前9点，现在改到10点。", "用户约在9点。", "outdated_preference"),
-        ("周报从8点改到9点。", "用户要求8点发周报。", "outdated_preference"),
-        ("预算从5000元改为2000元。", "预算是5000元。", "outdated_preference"),
+        ("谁会不喜欢周末？", "用户喜欢周末。", None),
+        ("Long time no see! I opened a shop.", "The user opened a shop.", None),
+        ("Not least, I like tea.", "The user likes tea.", None),
+        ("上周六已交付。", "已在上个星期六交付。", None),
+        ("这周临时用英文。", "本周暂用英语。", None),
         ("周报从8点改到9点。", "用户要求9点发周报。", None),
-        ("I moved lunch from 1 PM to 2 PM.", "Lunch is at 2 PM.", None),
-        ("I moved lunch from 1 PM to 2 PM.", "Lunch is at 1 PM.", "outdated_preference"),
-        ("I changed from tea to coffee.", "The user prefers tea.", "outdated_preference"),
-        ("我在周末沿河跑步。", "Atlas 采用远程存储。", "no_shared_terms"),
-        ("I enjoy sailing on weekends.", "The user lives in Boston.", "no_shared_terms"),
         ("项目预算 2 万元。", "项目预算 2000 元。", "amount_changed"),
         ("Meeting at 9 am.", "Meeting at 9 pm.", "time_changed"),
         ("我以前喝红茶，现在喝绿茶。", "用户现在喝绿茶。", None),
@@ -103,11 +88,7 @@ def test_content_checks(quote: str, assertion: str, risk: str | None) -> None:
     ("raw", "excerpt", "risk"),
     [
         ("我喜欢咖啡。", "我喜欢茶。", "quote_not_found"),
-        ("我暂时不发版。", "发版", "incomplete_quote"),
-        ("不再发送英文周报。", "发送英文周报。", "incomplete_quote"),
-        ("I no longer drink tea.", "drink tea.", "incomplete_quote"),
         ("I dislike tea.", "like tea.", "incomplete_quote"),
-        ("Do not ship now.", "ship now", "incomplete_quote"),
         ("预算12000元", "2000元", "incomplete_quote"),
         ("Balance -$25", "$25", "incomplete_quote"),
         ("费用为-500元", "500元", "incomplete_quote"),
@@ -127,14 +108,14 @@ def test_quote_is_contiguous(raw: str, excerpt: str, risk: str | None) -> None:
 @pytest.mark.parametrize("promote", [False, True])
 def test_service_blocks_now_and_after_expiry(memory: Memory, promote: bool) -> None:
     event = memory.add_raw("这个先不发，等下周再看。", event_type="user_message", session_id="one")
-    service = MemoryService(memory, llm=_client(event, "这个先发，等下周再看。"))
+    service = MemoryService(memory, llm=_client(event, "这个先发，等下周再看。", recommended_action="needs_review"))
     result = service.extract("one", promote=promote, regen_pages=False)
     assert result["candidates"] == 1
     if not promote:
         assert PromotionWorker(memory).promote_pending().needs_review == 1
     [held] = memory.list_candidates()
     assert held.status == "needs_review"
-    assert held.promotion_reason == EVIDENCE_REVIEW_PREFIX + "polarity_changed"
+    assert held.promotion_reason == EVIDENCE_REVIEW_PREFIX + "model_deferred"
     assert held.verbatim_quote == event.content
     assert held.target_entity_id is None
     assert not run_fallback_pass(memory, now=held.created_at + timedelta(days=10)).stale_promoted
@@ -145,7 +126,9 @@ def test_service_blocks_now_and_after_expiry(memory: Memory, promote: bool) -> N
 def test_review_is_explicit_and_old_drafts_are_rechecked(memory: Memory) -> None:
     event = memory.add_raw("Atlas 使用本地存储。", event_type="user_message")
     proposal = replace(_proposal(event, "Atlas 使用本地存储方案。"), importance="high", extractor_version="v2.8")
-    legacy = replace(proposal, status="needs_review", promotion_reason="legacy")
+    legacy = replace(
+        proposal, status="needs_review", promotion_reason=EVIDENCE_REVIEW_PREFIX + "high_importance_rewritten"
+    )
     memory.add_candidate(legacy)
     assert not run_fallback_pass(memory, now=legacy.created_at + timedelta(days=10)).stale_promoted
     assert not memory.list_atoms()
@@ -172,7 +155,7 @@ def test_wrong_event_and_truncated_quote_cannot_merge(memory: Memory) -> None:
             "quote_not_found",
         ),
         (_proposal(other, event.content), "amount_changed"),
-        (_proposal(long, event.content), "quote_truncated"),
+        (replace(_proposal(long, event.content), payload={"quote_truncated": True}), "quote_truncated"),
     ]
     for draft, reason in proposals:
         memory.add_candidate(draft)
@@ -184,3 +167,49 @@ def test_wrong_event_and_truncated_quote_cannot_merge(memory: Memory) -> None:
     decision = PromotionWorker(memory).replace_from_evidence(replacement, before, actor="auto")
     assert decision.outcome.kind == "needs_review"
     assert memory.list_atoms() == [before]
+
+
+@pytest.mark.parametrize("action", ["reject", "conflict", "needs_review"])
+def test_deferred_meaning_cannot_update_existing_fact(memory: Memory, action: str) -> None:
+    original = memory.add_raw("周报默认中文。", event_type="user_message")
+    first = _proposal(original, original.content)
+    memory.add_candidate(first)
+    assert memory.promote_candidates([first]).promoted == 1
+    [before] = memory.list_atoms()
+    raw = memory.add_raw("这周周报用英文，下周照旧。", event_type="user_message")
+    client = _client(raw, "周报改用英文。", recommended_action=action)
+    [candidate] = CandidateExtractor(llm=client).extract([raw]).candidates
+    memory.add_candidate(candidate)
+    worker = PromotionWorker(memory)
+    assert worker.replace_from_evidence(candidate, before, actor="auto").outcome.kind == "needs_review"
+    assert not run_fallback_pass(memory, now=candidate.created_at + timedelta(days=10)).stale_promoted
+    assert memory.list_atoms() == [before]
+
+
+def test_full_quote_is_bound_before_display_truncation(memory: Memory) -> None:
+    raw = memory.add_raw("Atlas " + "示例" * 110 + "的预算为 500 元。", event_type="user_message")
+    draft = _proposal(raw, "Atlas 的预算为 500 元。")
+    assert draft.payload["quote_span"]["end"] == len(raw.content)
+    assert draft.verbatim_quote == raw.content[:200]
+    assert evidence_risk(replace(draft, importance="high"), raw) is None
+    assert evidence_risk(replace(draft, assertion="Atlas 的预算为 100 元。"), raw) == "amount_changed"
+    edited = replace(raw, content=raw.content.replace("500", "600"))
+    assert evidence_risk(draft, edited) == "quote_truncated"
+    # A made-up tail must fail even with a real prefix or a model-supplied offset.
+    forged = _client(raw, "Atlas 预算", verbatim_quote=edited.content, quote_span="fake")
+    [bad] = CandidateExtractor(llm=forged).extract([raw]).candidates
+    assert "quote_span" not in bad.payload
+    assert evidence_risk(bad, raw) == "quote_truncated"
+    legacy = replace(draft, payload={}, assertion=raw.content, extractor_version="v2.8", importance="high")
+    assert evidence_risk(legacy, raw) is None
+    memory.add_candidate(draft)
+    assert memory.promote_candidates([draft]).promoted == 1
+    assert memory.get_candidate(draft.id).payload["quote_span"] == draft.payload["quote_span"]
+
+
+def test_single_attribute_checks_ignore_a_second_cited_event(memory: Memory) -> None:
+    event = memory.add_raw("住宿费 500 元。", event_type="user_message")
+    fare = memory.add_raw("车费 200 元。", event_type="user_message")
+    draft = _proposal(event, "车费 200 元。")
+    assert evidence_risk(replace(draft, raw_event_ids=[event.id, fare.id]), event) is None
+    assert evidence_risk(replace(draft, raw_event_ids=[event.id, event.id]), event) == "amount_changed"

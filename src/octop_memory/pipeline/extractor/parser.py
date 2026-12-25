@@ -6,10 +6,8 @@ Responsibilities:
    leading/trailing whitespace, occasional prose around the JSON object.
 2. **Validate against the expected schema shape** — types, required fields,
    enums (candidate_type / confidence / importance / etc.).
-3. **Apply post-hoc anti-dilution checks** — flag suspicious paraphrasing
-   (importance=high but assertion != verbatim_quote, lost negation tokens).
-   We **warn** rather than reject because the LLM occasionally adds harmless
-   trailing punctuation.
+3. **Report diagnostics** — missing qualifier tokens can help debug
+   a prompt. They do not establish a change in meaning.
 4. **Map JSON dicts to ``Candidate`` dataclass** — assigning worker-side ids
    and filling in fields that the LLM is forbidden to populate.
 
@@ -27,6 +25,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from octop_memory.domain.evidence import QUOTE_LIMIT, quote_span
 from octop_memory.domain.search_terms import search_phrases
 from octop_memory.domain.topics import normalize_topics
 from octop_memory.pipeline.extractor.prompts import EXTRACTOR_VERSION, NEGATION_TOKENS
@@ -156,19 +155,9 @@ def _validate_enum(value: Any, allowed: set[str], field_name: str) -> str:
     return value
 
 
-def _validate_str(
-    value: Any,
-    field_name: str,
-    *,
-    max_len: int | None = None,
-    truncate: bool = False,
-) -> str:
+def _validate_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str):
         raise ExtractorParseError(f"{field_name}: expected string, got {type(value).__name__}")
-    if max_len is not None and len(value) > max_len:
-        if truncate:
-            return value[:max_len]
-        raise ExtractorParseError(f"{field_name}: length {len(value)} exceeds max {max_len}")
     return value
 
 
@@ -187,19 +176,11 @@ def _validate_str_list(value: Any, field_name: str, *, min_len: int = 0) -> list
 
 def _check_anti_dilution(
     *,
-    importance: ImportanceLevel,
     assertion: str,
     verbatim_quote: str,
 ) -> list[str]:
     """Post-hoc anti-dilution checks. Returns a list of warning strings."""
     warnings: list[str] = []
-
-    # Rule: high importance => assertion must match verbatim_quote.
-    if importance == "high" and assertion.strip() != verbatim_quote.strip():
-        warnings.append(
-            f"importance=high but assertion was paraphrased "
-            f"(quote={verbatim_quote[:60]!r}, assertion={assertion[:60]!r})"
-        )
 
     # Rule: negation tokens in quote should survive in assertion.
     quote_lower = verbatim_quote.lower()
@@ -219,6 +200,7 @@ def _map_candidate_dict(
     *,
     session_id: str | None,
     raw_event_ids_universe: set[str],
+    raw_contents: dict[str, str] | None,
     extractor_version: str,
 ) -> tuple[Candidate, list[str]]:
     """Validate one ``candidates[]`` dict and convert to a ``Candidate``.
@@ -234,9 +216,9 @@ def _map_candidate_dict(
     # --- core text fields ------------------------------------------------
     title = _validate_str(item.get("title", ""), "title")
     assertion = _validate_str(item.get("assertion", ""), "assertion")
-    raw_quote = item.get("verbatim_quote", "")
-    quote_truncated = isinstance(raw_quote, str) and len(raw_quote) > 200
-    verbatim_quote = _validate_str(raw_quote, "verbatim_quote", max_len=200, truncate=True)
+    raw_quote = _validate_str(item.get("verbatim_quote", ""), "verbatim_quote")
+    quote_truncated = len(raw_quote) > QUOTE_LIMIT
+    verbatim_quote = raw_quote[:QUOTE_LIMIT]
     if not verbatim_quote.strip():
         raise ExtractorParseError("verbatim_quote is required (cannot be empty)")
     quote_event_id = _validate_str(item.get("quote_event_id", ""), "quote_event_id")
@@ -284,7 +266,6 @@ def _map_candidate_dict(
 
     # --- anti-dilution checks (warnings only, do not abort) -------------
     warnings = _check_anti_dilution(
-        importance=importance,  # type: ignore[arg-type]
         assertion=assertion,
         verbatim_quote=verbatim_quote,
     )
@@ -293,8 +274,12 @@ def _map_candidate_dict(
 
     phrases = search_phrases(item.get("search_phrases"), subject=subject_name)
     payload: dict[str, Any] = {}
+    if recommended_action in ("needs_review", "reject", "conflict") or candidate_type == "ConflictCandidate":
+        payload["model_deferred"] = True
     if quote_truncated:
         payload["quote_truncated"] = True
+        if raw_contents and (span := quote_span(raw_contents.get(quote_event_id, ""), raw_quote)):
+            payload["quote_span"] = span
     if phrases:
         payload["search_phrases"] = phrases
     labels = item.get("topics")
@@ -337,6 +322,7 @@ def parse_extractor_output(
     *,
     session_id: str | None,
     raw_event_ids: set[str] | None = None,
+    raw_contents: dict[str, str] | None = None,
     extractor_version: str = EXTRACTOR_VERSION,
 ) -> ParseResult:
     """Parse one LLM response into a ``ParseResult``.
@@ -348,6 +334,7 @@ def parse_extractor_output(
             are checked against this set (rejects fabricated ids). Pass
             ``None`` to skip referential validation (e.g. in unit tests
             that want to use synthetic event ids).
+        raw_contents: Batch text for binding oversized quotations to exact offsets.
         extractor_version: Persisted on every Candidate for replay.
 
     Raises:
@@ -383,6 +370,7 @@ def parse_extractor_output(
                 item,
                 session_id=session_id,
                 raw_event_ids_universe=universe,
+                raw_contents=raw_contents,
                 extractor_version=extractor_version,
             )
         except ExtractorParseError as e:

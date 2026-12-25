@@ -18,7 +18,14 @@ from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX
 from octop_memory.domain.identity import legacy_type
 from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
 from octop_memory.domain.topics import topic_id
-from octop_memory.storage.backends import _UNSET, CodexReviewEvidence, SearchIndexUpgradeRequired, _Unset
+from octop_memory.storage.backends import (
+    _UNSET,
+    CodexReviewEvidence,
+    SearchIndexUpgradeRequired,
+    _Unset,
+    prompt_exclusion_key,
+    purged_references,
+)
 from octop_memory.storage.backends import topics as topic_store
 from octop_memory.storage.backends.fts_text import (
     FTS_TEXT_VERSION,
@@ -1189,12 +1196,21 @@ class SqliteMemoryBackend:
     def delete_raw_before(self, before: datetime) -> int:
         """GC: delete events with ``timestamp < before``. Returns rows deleted."""
         ns = self._ns
-        cur = self._conn.execute(
+        return self._delete_raw_rows(
             f"DELETE FROM {ns}_raw_events WHERE timestamp < ?",
             (before.isoformat(),),
         )
-        self._commit()
-        return cur.rowcount
+
+    def _delete_raw_rows(self, sql: str, params: Sequence[Any]) -> int:
+        """Prune prompt exclusions in the same transaction as their source events."""
+        with self.transaction():
+            deleted = self._conn.execute(sql + " RETURNING id", params)
+            while batch := deleted.fetchmany(512):
+                self._conn.execute(
+                    f"DELETE FROM {self._ns}_meta WHERE key IN (SELECT value FROM json_each(?))",
+                    (json.dumps([prompt_exclusion_key(r["id"]) for r in batch]),),
+                )
+            return int(deleted.rowcount)
 
     # ------------------------------------------------------------------
     # M2 — Candidates
@@ -1612,6 +1628,22 @@ class SqliteMemoryBackend:
             (json.dumps(list(atom_ids)),),
         )
         return {row["id"]: self._row_to_atom(row) for row in rows}
+
+    @locked_sqlite_operation
+    def blocked_evidence_ids(self, event_ids: Sequence[str]) -> set[str]:
+        """Return only matching source IDs, including non-primary references."""
+        by_key = {prompt_exclusion_key(event_id): event_id for event_id in event_ids}
+        rows = self._conn.execute(
+            f"""SELECT DISTINCT ref.value FROM (
+                    SELECT raw_event_ids, quote_event_id FROM {self._ns}_atoms WHERE deprecated_at IS NOT NULL
+                    UNION ALL
+                    SELECT raw_event_ids, quote_event_id FROM {self._ns}_candidates WHERE status <> 'promoted'
+                ) AS held, json_each(json_insert(held.raw_event_ids, '$[#]', held.quote_event_id)) AS ref
+                WHERE ref.value IN (SELECT value FROM json_each(?))
+                UNION SELECT req.value FROM json_each(?) req JOIN {self._ns}_meta m ON m.key=req.key""",
+            (json.dumps(list(event_ids)), json.dumps(by_key)),
+        )
+        return {row[0] for row in rows}
 
     @locked_sqlite_operation
     def reply_parent_ids(self, reply_ids: Sequence[str]) -> dict[str, str]:
@@ -2627,9 +2659,18 @@ class SqliteMemoryBackend:
         if dry_run:
             row = self._conn.execute(f"SELECT COUNT(*) FROM ({subquery})", params).fetchone()
             return int(row[0]) if row else 0
-        cur = self._conn.execute(f"DELETE FROM {ns}_candidates WHERE id IN ({subquery})", params)
-        self._commit()
-        return int(cur.rowcount)
+        with self.transaction():
+            return self._delete_with_evidence(f"DELETE FROM {ns}_candidates WHERE id IN ({subquery})", params)
+
+    def _delete_with_evidence(self, sql: str, params: Sequence[Any]) -> int:
+        """A purged rejection or retirement must not accidentally enable a raw quotation."""
+        deleted = self._conn.execute(sql + " RETURNING raw_event_ids, quote_event_id", params)
+        self._conn.executemany(
+            f"INSERT OR IGNORE INTO {self._ns}_meta(key, value) SELECT ?, '1' "
+            f"WHERE EXISTS (SELECT 1 FROM {self._ns}_raw_events WHERE id=?)",
+            [(prompt_exclusion_key(eid), eid) for eid in purged_references(deleted)],
+        )
+        return int(deleted.rowcount)
 
     @locked_sqlite_operation
     def delete_deprecated_atoms(
@@ -2658,8 +2699,7 @@ class SqliteMemoryBackend:
             self._conn.execute(
                 f"DELETE FROM {ns}_memory_nodes WHERE level = 'leaf' AND atom_id IN ({subquery})", params
             )
-            cur = self._conn.execute(f"DELETE FROM {ns}_atoms WHERE id IN ({subquery})", params)
-            return int(cur.rowcount)
+            return self._delete_with_evidence(f"DELETE FROM {ns}_atoms WHERE id IN ({subquery})", params)
 
     @locked_sqlite_operation
     def delete_stale_atom_leaves(self, *, limit: int, dry_run: bool = False) -> int:
@@ -2718,9 +2758,7 @@ class SqliteMemoryBackend:
         params = (cutoff_iso, limit)
         if dry_run:
             return int(self._conn.execute(f"SELECT COUNT(*) FROM ({victims})", params).fetchone()[0])
-        cur = self._conn.execute(f"DELETE FROM {ns}_raw_events WHERE id IN ({victims})", params)
-        self._commit()
-        return int(cur.rowcount)
+        return self._delete_raw_rows(f"DELETE FROM {ns}_raw_events WHERE id IN ({victims})", params)
 
     @locked_sqlite_operation
     def get_meta(self, key: str) -> str | None:

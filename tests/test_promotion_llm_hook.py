@@ -154,6 +154,14 @@ class TestIsContradiction:
         hook = ModelEscalationHook(llm)
         assert hook.is_contradiction(candidate_assertion="x", existing_assertion="y") is False
 
+    def test_timeout_abstains(self) -> None:
+        class _Timeout:
+            def call_llm(self, *args: object, **kwargs: object) -> str:
+                raise TimeoutError("model timed out")
+
+        hook = ModelEscalationHook(_Timeout())
+        assert hook.is_contradiction(candidate_assertion="x", existing_assertion="y") is None
+
 
 # ---------------------------------------------------------------------------
 # Integration: hook plugged into PromotionWorker fixes the dogfood case

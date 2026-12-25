@@ -33,7 +33,11 @@ def test_render_prompt_includes_few_shot_examples() -> None:
     assert "Example 1" in prompt
     assert "Example 2" in prompt
     assert "Example 3" in prompt
-    # Few-shot must demonstrate the high-importance verbatim rule
+    assert "assertion = verbatim_quote" not in prompt
+    assert 'recommended_action="needs_review"' in prompt
+    assert "standalone" in prompt
+    assert "temporary exception" in prompt
+    assert '"assertion": "Octop Memory 决定先做 Augment 模式，不做 Replace"' in prompt
     assert "记住" in prompt or "remember" in prompt.lower()
 
 
