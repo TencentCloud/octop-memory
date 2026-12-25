@@ -1260,6 +1260,9 @@ class SqliteMemoryBackend:
         rows = cur.execute(
             f"""SELECT c.id AS candidate_id, coalesce(a.id,c.id) AS target_id,
                c.assertion AS candidate_assertion, coalesce(a.assertion,c.assertion) AS assertion,
+               coalesce(a.raw_event_ids,c.raw_event_ids) AS raw_event_ids,
+               coalesce(a.quote_event_id,c.quote_event_id) AS quote_event_id,
+               coalesce(a.verbatim_quote,c.verbatim_quote) AS verbatim_quote,
                json_extract(c.payload, '$.scope') AS scope,
                json_extract(c.payload, '$.aspect') AS aspect,
                json_extract(c.payload, '$.value') AS value, c.status, a.id AS atom_id
@@ -1272,7 +1275,7 @@ class SqliteMemoryBackend:
         ORDER BY c.created_at DESC""",
             (caller, caller, EVIDENCE_REVIEW_PREFIX + "%"),
         )
-        return [dict(row) for row in rows.fetchall()]
+        return [dict(row, raw_event_ids=json.loads(row["raw_event_ids"])) for row in rows.fetchall()]
 
     @locked_sqlite_operation
     def append_codex_evidence(self, candidate: Candidate, atom: AtomCard | None, event_id: str, quote: str) -> None:
@@ -1304,6 +1307,14 @@ class SqliteMemoryBackend:
             if cur.rowcount != 1:
                 raise ValueError("memory was updated concurrently")
         self._commit()
+
+    @locked_sqlite_operation
+    def pending_codex_targets(self) -> set[str]:
+        rows = self._conn.execute(
+            f"""SELECT json_extract(payload,'$.codex_target') FROM {self._ns}_candidates
+                WHERE status='conflict' AND json_type(payload,'$.codex_target')='text'"""
+        )
+        return {row[0] for row in rows}
 
     @locked_sqlite_operation
     def retire_codex_draft(self, candidate_id: str, successor: str) -> bool:
@@ -1611,6 +1622,17 @@ class SqliteMemoryBackend:
             (topic_id(name), max(0, limit)),
         )
         return [self._row_to_atom(row) for row in rows]
+
+    @locked_sqlite_operation
+    def property_atoms(self, entity_id: str) -> list[tuple[AtomCard, dict[str, Any]]]:
+        ns = self._ns
+        rows = self._conn.execute(
+            f"""SELECT a.*, c.payload AS labels FROM {ns}_atoms a
+                JOIN {ns}_candidates c ON c.id=a.candidate_id AND a.assertion=c.assertion
+                WHERE a.entity_id=? AND a.deprecated_at IS NULL AND json_extract(c.payload,'$.scope') IS NOT NULL""",
+            (entity_id,),
+        )
+        return [(self._row_to_atom(row), json.loads(row["labels"])) for row in rows]
 
     @locked_sqlite_operation
     def get_atom(self, atom_id: str) -> AtomCard | None:

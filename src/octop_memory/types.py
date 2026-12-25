@@ -157,7 +157,7 @@ class CodexFact:
     scope: str = ""
     aspect: str = ""
     value: str = ""
-    relation: Literal["new", "repeat", "change", "conflict"] = "new"
+    relation: Literal["new", "repeat", "change", "conflict", "exception"] = "new"
     target_id: str | None = None
 
 

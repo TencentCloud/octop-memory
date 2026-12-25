@@ -1040,6 +1040,17 @@ def test_delegated_codex_review_only_reads_the_credential_and_turns_evidence(bac
         for token, turn in [(other, "turn"), (writer, "different")]:
             assert _mcp_result(client, token, "memory_codex_review_evidence", **{**args, "turn_id": turn})["isError"]
 
+        local = {**batch, "octop_model_review": False, "session_id": "codex:local"}
+        local_ids = _mcp_call(client, writer, "memory_capture", **local)["user_event_ids"]
+        assert "policy" in _mcp_call(client, writer, "memory_codex_related", event_ids=local_ids)
+        _mcp_call(client, writer, "memory_capture", source="codex", content="Forget " + phrase, extract=False)
+        for tool, params in (
+            ("memory_codex_related", {"event_ids": local_ids}),
+            ("memory_codex_review_evidence", {**args, "include_related": True}),
+        ):
+            denied = _mcp_result(client, writer, tool, **params)
+            assert denied["isError"] and phrase not in str(denied)
+
 
 def test_usage_accounting_failure_does_not_reject_a_valid_request(control, tmp_path, monkeypatch):
     control.create_space("alpha", "Alpha", "sqlite", {"db_path": str(tmp_path / "a.db")})

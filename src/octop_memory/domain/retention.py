@@ -173,6 +173,14 @@ def eligible_history(source: object, events: list[RawEvent]) -> list[RawEvent]:
     return extraction_evidence(events, hidden_ids=hidden, reply_parents=parents)
 
 
+def citation_controls(source: object, ids: Sequence[str]) -> tuple[dict[str, RecallOrigin], set[str]]:
+    """Apply withdrawals to all cited events, including paraphrases of withdrawn turns."""
+    provenance, parents = _read_controls(source, ids, ids)
+    withdrawn = {k for k, origin in provenance.items() if origin.withdrawn}
+    withdrawn.update(reply for reply, parent in parents.items() if parent in withdrawn)
+    return provenance, withdrawn
+
+
 def eligible_origins(source: object, atoms: Sequence[AtomCard]) -> dict[str, str | None]:
     """Apply the same provenance checks before prompt injection and vector export.
 
@@ -182,11 +190,7 @@ def eligible_origins(source: object, atoms: Sequence[AtomCard]) -> dict[str, str
     if not atoms:
         return {}
     ids = list(dict.fromkeys(ref for a in atoms for ref in (*a.raw_event_ids, a.quote_event_id) if ref))
-    provenance, parents = _read_controls(source, ids, ids)
-    withdrawn = {k for k, origin in provenance.items() if origin.withdrawn}
-    # An assistant paraphrase can be the only cited source on an older
-    # Atom. A retraction of its parent must cover that derived vote too.
-    withdrawn.update(reply for reply, parent in parents.items() if parent in withdrawn)
+    provenance, withdrawn = citation_controls(source, ids)
     allowed: dict[str, str | None] = {}
     for atom in atoms:
         if atom.deprecated_at or is_withdrawal_atom(atom):

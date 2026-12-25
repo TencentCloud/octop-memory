@@ -2760,10 +2760,16 @@ def test_codex_reconciles_only_durable_evidence(backend: Any) -> None:
     )
     assert submit(uncertain)[0].status == "conflict" and memory.get_atom(atom.id).deprecated_at is None
     change = fact(
-        "以后我的周报改用英文。", "用户今后的周报采用英语。", value="英文", relation="change", target_id=atom.id
+        "以后我的周报改用英文。",
+        "用户今后的周报采用英语。",
+        value="英文",
+        relation="change",
+        target_id=atom.id,
     )
     [changed] = submit(change)
-    assert changed.status == "promoted"
+    assert changed.status == "conflict" and changed.payload["codex_target"] == atom.id
+    assert memory.list_atoms()[0].id == atom.id
+    assert PromotionWorker(memory).approve(changed).atom is not None
     [live] = memory.list_atoms()
     assert live.assertion == changed.assertion and live.quote_event_id == change.event_id
     assert memory.get_atom(atom.id).superseded_by == live.id

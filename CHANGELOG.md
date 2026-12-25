@@ -20,7 +20,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
-- Candidate v2.10 separates assertions from quotes. Check citations before automatic writes and honor model deferrals. Screen overlapping claims more precisely and let the existing light model review at most one suspected conflict within the promotion budget. Existing facts and sender attribution stay intact.
+- Candidate v3.0 uses a shorter prompt for evidence, meaning and duration. Optional scope, aspect, value and relation fields preserve older records. Promotion checks quotations and comparable values, with at most one model comparison per candidate.
+- Codex `host-facts/v2` changes now require human approval before replacement. Similar wording alone cannot select an Atom to retire. MCP review and proposal retries exclude withdrawn sources, including citations added by a repeat.
 - Authorized callers can request a single untrusted historical quote with `MemoryService.recall(include_evidence=True)`. Default prefetch stays Atom-only. SQLite and PostgreSQL retain exclusion markers for surviving sources when rejected drafts and retired facts are purged.
 - Look up separate subjects early in explicit history searches for totals and long Chinese questions. Preserve complete rankings and flag interrupted results.
 - Include inconclusive alias lookups and handled client errors in promotion and extraction `llm_calls`. This corrects reporting without adding requests or changing promotion decisions.

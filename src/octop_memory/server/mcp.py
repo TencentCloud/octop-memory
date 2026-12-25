@@ -185,6 +185,30 @@ def build_mcp(registry: SpaceRegistry) -> FastMCP:
         _require("write")
         return {"space_id": _current_space.get(), "token_id": _current_token.get()}
 
+    def _review_messages(
+        memory: Memory, caller: str, event_ids: list[str], delegated_turn: tuple[str, str] | None = None
+    ) -> list[dict[str, str]]:
+        """Authorize the entire requested batch before exposing any text to a reviewer."""
+        ids = list(dict.fromkeys(event_ids))
+        events = memory.get_raw_events_by_ids(ids)
+        mode = "octop_model_review" if delegated_turn else "codex_review"
+        if (
+            {e.id for e in events} != set(ids)
+            or any(
+                e.user != caller
+                or e.host != "codex"
+                or e.event_type != "user_message"
+                or e.payload.get("content_redacted")
+                or not e.payload.get(mode)
+                or (delegated_turn and (e.session_id, e.payload.get("turn_id")) != delegated_turn)
+                for e in events
+            )
+            or len(eligible_history(memory.backend, events)) != len(ids)
+        ):
+            raise ValueError("Codex review evidence is unavailable")
+        texts = {event.id: event.content[:8000] for event in events}
+        return [{"id": key, "text": texts[key]} for key in ids]
+
     @mcp.tool()
     async def memory_codex_related(
         event_ids: Annotated[list[str], Field(min_length=1, max_length=4)],
@@ -195,19 +219,7 @@ def build_mcp(registry: SpaceRegistry) -> FastMCP:
         caller = _current_token.get()
 
         def read(memory: Memory) -> dict[str, Any]:
-            texts = []
-            for event_id in event_ids:
-                event = memory.get_raw(event_id)
-                if (
-                    not event
-                    or event.user != caller
-                    or event.host != "codex"
-                    or event.event_type != "user_message"
-                    or event.payload.get("content_redacted")
-                    or not event.payload.get("codex_review")
-                ):
-                    raise ValueError("Codex review evidence is unavailable")
-                texts.append(event.content[:8000])
+            texts = [item["text"] for item in _review_messages(memory, caller, event_ids)]
             return {"policy": CODEX_REVIEW_POLICY, "related": memory.related_codex_facts(caller, texts)}
 
         return await asyncio.to_thread(registry.call, _current_space.get(), read)
@@ -225,21 +237,7 @@ def build_mcp(registry: SpaceRegistry) -> FastMCP:
         caller, space = _current_token.get(), _current_space.get()
 
         def read(memory: Memory) -> dict[str, Any]:
-            messages = []
-            for event_id in dict.fromkeys(event_ids):
-                event = memory.get_raw(event_id)
-                if (
-                    event is None
-                    or event.user != caller
-                    or event.host != "codex"
-                    or event.session_id != session_id
-                    or event.payload.get("turn_id") != turn_id
-                    or event.event_type != "user_message"
-                    or event.payload.get("content_redacted")
-                    or not event.payload.get("octop_model_review")
-                ):
-                    raise ValueError("Codex review evidence is unavailable")
-                messages.append({"id": event.id, "text": event.content[:8000]})
+            messages = _review_messages(memory, caller, event_ids, (session_id, turn_id))
             if include_related:
                 return {
                     "token_id": caller,

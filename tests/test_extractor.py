@@ -309,27 +309,21 @@ class TestCapWarningPassthrough:
         assert "99" in result.cap_warning
 
 
-# ---------------------------------------------------------------------------
-# Anti-dilution warnings propagate
-# ---------------------------------------------------------------------------
-
-
-class TestAntiDilutionPropagation:
-    def test_paraphrased_high_importance_warns(self) -> None:
-        events = [_make_event("raw-1", "decided to use Augment, NOT replace")]
-        # LLM paraphrased the assertion; should warn but still emit.
-        payload = _candidate_payload(
-            importance="high",
-            assertion="decided to use Augment mode",  # lost negation + paraphrased
-            verbatim_quote="decided to use Augment, NOT replace",
+def test_model_deferral_is_preserved_without_reprompting() -> None:
+    text = "这次周报暂时用英文，下周照旧。"
+    mock = MockLLMClient(
+        default_response=_candidate_payload(
+            assertion="这次周报暂时用英文",
+            verbatim_quote=text,
+            recommended_action="needs_review",
+            promotion_reason="temporary exception",
         )
-        mock = MockLLMClient(default_response=payload)
-        extractor = CandidateExtractor(llm=mock)
-
-        result = extractor.extract(events)
-
-        assert len(result.candidates) == 1
-        assert any("paraphrased" in w or "negation" in w.lower() for w in result.warnings)
+    )
+    result = CandidateExtractor(llm=mock).extract([_make_event("raw-1", text)])
+    assert result.llm_calls == 1 and not result.warnings
+    (candidate,) = result.candidates
+    assert candidate.payload["model_deferred"] is True
+    assert candidate.promotion_reason == "temporary exception"
 
 
 # ---------------------------------------------------------------------------

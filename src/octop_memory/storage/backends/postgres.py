@@ -1512,6 +1512,9 @@ class PostgresMemoryBackend:
             cur.execute(
                 """SELECT c.id AS candidate_id, coalesce(a.id,c.id) AS target_id,
                    c.assertion AS candidate_assertion, coalesce(a.assertion,c.assertion) AS assertion,
+                   coalesce(a.raw_event_ids,c.raw_event_ids) AS raw_event_ids,
+                   coalesce(a.quote_event_id,c.quote_event_id) AS quote_event_id,
+                   coalesce(a.verbatim_quote,c.verbatim_quote) AS verbatim_quote,
                c.payload->>'scope' AS scope,
                    c.payload->>'aspect' AS aspect, c.payload->>'value' AS value, c.status, a.id AS atom_id
             FROM candidates c JOIN raw_events r ON r.id=c.quote_event_id AND r.namespace=c.namespace
@@ -1548,6 +1551,15 @@ class PostgresMemoryBackend:
                 )
                 if cur.rowcount != 1:
                     raise ValueError("memory was updated concurrently")
+
+    def pending_codex_targets(self) -> set[str]:
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT payload->>'codex_target' AS target FROM candidates
+                   WHERE namespace=%s AND status='conflict' AND payload->>'codex_target' IS NOT NULL""",
+                (self._ns,),
+            )
+            return {row["target"] for row in cur.fetchall()}
 
     def retire_codex_draft(self, candidate_id: str, successor: str) -> bool:
         with self._cursor() as cur:
@@ -1834,6 +1846,17 @@ class PostgresMemoryBackend:
                 (self._ns, topic_id(name), max(0, limit)),
             )
             return [self._row_to_atom(row) for row in cur]
+
+    def property_atoms(self, entity_id: str) -> list[tuple[AtomCard, dict[str, Any]]]:
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT a.*, c.payload AS labels FROM atoms a
+                   JOIN candidates c ON c.namespace=a.namespace AND c.id=a.candidate_id AND a.assertion=c.assertion
+                   WHERE a.namespace=%s AND a.entity_id=%s AND a.deprecated_at IS NULL
+                     AND c.payload->>'scope' IS NOT NULL""",
+                (self._ns, entity_id),
+            )
+            return [(self._row_to_atom(row), row["labels"]) for row in cur.fetchall()]
 
     def get_atom(self, atom_id: str) -> AtomCard | None:
         with self._cursor() as cur:

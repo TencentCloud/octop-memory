@@ -16,15 +16,14 @@ and conflict screening can use the optional ``LLMEscalationHook``.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from typing import Literal, Protocol
 
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX, evidence_risk
-from octop_memory.domain.evidence_values import value_risk
 from octop_memory.domain.identity import (
     GENERIC_USER_NAMES,
     UNASSIGNED_ENTITY_ID,
@@ -33,31 +32,10 @@ from octop_memory.domain.identity import (
     account_owner,
     transcript_speaker,
 )
-from octop_memory.domain.retention import is_runtime_error_candidate
+from octop_memory.domain.proposals import can_merge, property_key
+from octop_memory.domain.retention import eligible_history, eligible_origins, is_runtime_error_candidate
 from octop_memory.domain.search_terms import search_phrases
 from octop_memory.types import AtomCard, Candidate, RawEvent
-
-# ---------------------------------------------------------------------------
-# Negation-token dictionary used by check 5
-# ---------------------------------------------------------------------------
-
-# These are only cues for comparing two claims. ASCII boundaries avoid
-# matching "not" in "notes" and still work in mixed Chinese/English text.
-_NEGATION_CUE = re.compile(
-    r"\b(?:not|nothing|no|avoid|never|cannot|wont|dont|isnt|arent|[a-z]+n['\u2019]t)\b"
-    r"|不(?!同的)|没|(?<![特区类识])别|勿",
-    re.IGNORECASE | re.ASCII,
-)
-
-
-def _has_negation(text: str) -> bool:
-    return _NEGATION_CUE.search(text) is not None
-
-
-# ---------------------------------------------------------------------------
-# Public types
-# ---------------------------------------------------------------------------
-
 
 PromotionOutcomeKind = Literal[
     "promote",  # new atom should be created
@@ -89,6 +67,8 @@ class PromotionOutcome:
     # Number of LLM escalations consumed by this candidate (for budget
     # tracking + telemetry). Pure-rule path always returns 0.
     llm_calls: int = 0
+    # Retrieval alone may flag a pair, never authorize retiring a fact.
+    confirmed_target: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -138,8 +118,7 @@ class LLMEscalationHook(Protocol):
     ) -> bool | None:
         """Do these two assertions claim the same fact?
 
-        Used by check 4 grey zone (FTS overlap high but signatures
-        differ). Worker only invokes this once per candidate.
+        Used separately by lifecycle consolidation.
         """
         ...
 
@@ -151,7 +130,7 @@ class LLMEscalationHook(Protocol):
     ) -> bool | None:
         """Do these two assertions contradict each other?
 
-        Used by check 5 for a single possible conflict. Only an explicit False clears the suspected conflict.
+        Legacy boolean hooks can still classify one pair at a time.
         """
         ...
 
@@ -194,20 +173,7 @@ def check_evidence(
     evidence_store: EvidenceLookup,
     now: datetime | None = None,
 ) -> PromotionOutcome | None:
-    """Verify every cited raw event and the primary quote before automatic writes.
-
-    Failure modes:
-    - ``raw_event_ids`` is empty                     → drop
-    - any cited event id is missing from L0          → needs_review
-      (the candidate is suspicious — the LLM may have hallucinated
-      an event id; we do NOT silently drop because the user might
-      still want to manually re-attach evidence)
-
-    We do NOT check ``timestamp <= now`` here — the L0 backend already
-    rejects future-dated rows on insert, and the candidate row itself
-    is bounded by ``created_at`` which the worker assigned. Keeping this
-    check lightweight saves one DB hit per cited event.
-    """
+    """Validate primary source, membership, withdrawals and previous review holds."""
     del now  # reserved for future "future-dated event" check
     events = {
         key: evidence_store.get_raw(key)
@@ -227,9 +193,11 @@ def check_evidence(
                 kind="needs_review",
                 reason=f"evidence missing: raw_event_id {ev_id!r} not found in L0",
             )
-    # A host can park an otherwise valid proposal because it did not
-    # support the *target* of an append. Retrying just the proposal would
-    # lose that context. Only explicit approval can release the hold.
+    source = getattr(evidence_store, "backend", evidence_store)
+    refs = [event for event in events.values() if event]
+    if len(eligible_history(source, refs)) != len(refs) or any(e.payload.get("content_redacted") for e in refs):
+        return PromotionOutcome("needs_review", EVIDENCE_REVIEW_PREFIX + "unavailable_source")
+    # A prior hold requires explicit review, including on retries.
     if candidate.status == "needs_review" and candidate.promotion_reason.startswith(EVIDENCE_REVIEW_PREFIX):
         return PromotionOutcome(kind="needs_review", reason=candidate.promotion_reason)
     event = events.get(candidate.quote_event_id)
@@ -368,7 +336,7 @@ def check_entity(
 # ---------------------------------------------------------------------------
 
 
-class AtomLookup(Protocol):
+class AtomLookup(EvidenceLookup, Protocol):
     """Duck-typed interface for finding existing atoms within an entity."""
 
     def list_atoms(
@@ -383,17 +351,6 @@ class AtomLookup(Protocol):
         ...
 
 
-def _assertion_signature(text: str) -> str:
-    """Coarse signature for "same-fact" exact match.
-
-    Strips whitespace differences + applies the same normalization as
-    aliases (NFKC fold, casefold, whitespace collapse). Punctuation is
-    intentionally NOT stripped — "I will NOT use it" and "I will use it"
-    must NOT collapse to the same signature.
-    """
-    return normalize_alias(text)
-
-
 def check_duplicate(
     candidate: Candidate,
     *,
@@ -401,58 +358,44 @@ def check_duplicate(
     atom_lookup: AtomLookup,
     llm_hook: LLMEscalationHook | None = None,
 ) -> PromotionOutcome | None:
-    """Detect an exact duplicate of this candidate.
-
-    Compare normalized signatures only within the resolved owner. Even
-    identical first-person assertions can belong to different accounts.
-
-    ``llm_hook`` is reserved by the shared promotion contract, but this
-    check currently flags exact matches only. Semantic duplicate
-    consolidation uses ``llm_hook.same_assertion`` in
-    :mod:`octop_memory.pipeline.lifecycle.consolidate`.
-
-    Returns None when no duplicate is found (caller continues to check 5).
-    """
+    """Explicit approval may reuse an exact active assertion within the same entity."""
     del llm_hook  # Semantic duplicate escalation is not used in this check.
-    sig = _assertion_signature(candidate.assertion)
-    if not sig:
-        return None
-
-    # Cap at 200 — entities with more atoms are pathological and we'd
-    # rather skip dedup than scan unbounded.
-    existing = atom_lookup.list_atoms(
-        entity_id=entity_id,
-        include_deprecated=False,
-        limit=200,
-    )
-    for atom in existing:
-        if _assertion_signature(atom.assertion) == sig:
-            return PromotionOutcome(
-                kind="merge",
-                reason="exact-match assertion already in atom store",
-                entity_id=entity_id,
-                matched_atom_id=atom.id,
-            )
-
+    sig = normalize_alias(candidate.assertion)
+    existing = [
+        a
+        for a in atom_lookup.list_atoms(entity_id=entity_id, include_deprecated=False, limit=200)
+        if sig and normalize_alias(a.assertion) == sig
+    ]
+    allowed = eligible_origins(getattr(atom_lookup, "backend", atom_lookup), existing)
+    if matched := next(iter(allowed), None):
+        return PromotionOutcome("merge", "exact-match assertion already in atom store", entity_id, matched)
     return None
 
 
-# ---------------------------------------------------------------------------
-# Check 5 — conflict detection
-# ---------------------------------------------------------------------------
-
-
-def _without_cue(text: str) -> str:
-    # A short statement can be identical apart from a negation, even
-    # when neither side has three content words. Only screen exact pairs.
-    return normalize_alias(_NEGATION_CUE.sub("", re.sub(r"\bdo +not\b", "not", text, flags=re.I)))
-
-
-def _numeric_pattern(text: str) -> str | None:
-    """Only compare typed values when the entire surrounding claim matches."""
-    if not any(ch.isdecimal() for ch in text):
-        return None
-    return re.sub(r"\d+", "#", normalize_alias(text))
+def _near(left: str, right: str) -> bool:
+    """Bound pair selection by surface similarity, independent of language or polarity."""
+    if not left or not right or max(len(left), len(right)) > 512:
+        return False
+    shorter, longer = sorted((left, right), key=len)
+    if longer.startswith(shorter + " "):
+        return False
+    # Cheap length and character bounds avoid constructing a matcher for most rows.
+    size = len(shorter) + len(longer)
+    if 5 * len(shorter) < 2 * size:
+        words = shorter.split()
+        return len(words) == 2 and longer.startswith(words[0] + " ") and longer.endswith(" " + words[-1])
+    # Long claims need at least two shared fragments to warrant a full comparison.
+    if len(shorter) >= 24:
+        hits = 0
+        for i in range(0, len(shorter) - 3, 4):
+            if shorter[i : i + 4] in longer:
+                hits += 1
+                if hits >= len(shorter) // 12:
+                    break
+        else:
+            return False
+    pair = SequenceMatcher(None, shorter, longer)
+    return pair.quick_ratio() >= 0.8 and pair.ratio() >= 0.8
 
 
 def check_conflict(
@@ -463,165 +406,95 @@ def check_conflict(
     llm_hook: LLMEscalationHook | None = None,
     can_compare: Callable[[Candidate, AtomCard], bool] | None = None,
 ) -> PromotionOutcome | None:
-    """Screen for a possible conflict, consulting the model on a single pair.
-
-    No match returns None. A cleared match returns a promote outcome so
-    the worker records the call. A conflict queues review, never replacement.
-    """
-    new_neg = _has_negation(candidate.assertion)
-    tokens = _content_tokens(candidate.assertion)
-    pattern = _numeric_pattern(candidate.assertion)
-    bare = _without_cue(candidate.assertion)
-    match: AtomCard | None = None
-    existing = atom_lookup.list_atoms(
-        entity_id=entity_id,
-        include_deprecated=False,
-        limit=200,
-    )
+    """Resolve exact and structured matches before a single optional model comparison."""
+    signature = normalize_alias(candidate.assertion)
+    source = getattr(atom_lookup, "backend", atom_lookup)
+    relation = candidate.payload.get("relation")
+    key = property_key(candidate.payload)
+    lookup = getattr(source, "property_atoms", None)
+    labelled = dict()
+    exact, nearby = [], []
+    matches: list[AtomCard] = []
+    if key and lookup:
+        for atom, labels in lookup(entity_id):
+            if stored := property_key(labels):
+                labelled[atom.id] = labels
+                if stored == key:
+                    matches.append(atom)
+    existing = atom_lookup.list_atoms(entity_id=entity_id, include_deprecated=False, limit=200)
     for atom in existing:
-        if new_neg == _has_negation(atom.assertion):
-            if not (
-                pattern
-                and pattern == _numeric_pattern(atom.assertion)
-                and value_risk(atom.assertion, candidate.assertion)
-            ):
-                continue
-        elif not bare or bare != _without_cue(atom.assertion):
-            previous = _content_tokens(atom.assertion)
-            overlap = len(tokens & previous)
-            # A few common words (or isolated Han characters) in long,
-            # unrelated statements are insufficient to send a pair to the model.
-            if overlap < 3 or 2 * overlap < min(len(tokens), len(previous)):
-                continue
-        if match is not None:
-            # One pairwise verdict cannot clear every match. Never guess a
-            # replacement target based on the order of the database rows.
-            return PromotionOutcome(
-                kind="conflict",
-                reason="multiple possible conflicts require review",
-                entity_id=entity_id,
-            )
-        match = atom
-    if match is None:
-        return None
-
-    reason = "possible conflict requires review"
-    if llm_hook is not None and (can_compare is None or not can_compare(candidate, match)):
-        llm_hook = None
-    if llm_hook is not None:
-        verdict = llm_hook.is_contradiction(candidate_assertion=candidate.assertion, existing_assertion=match.assertion)
-        if verdict is False:
-            return PromotionOutcome(
-                kind="promote",
-                reason=f"model found no contradiction with atom {match.id}",
-                entity_id=entity_id,
-                llm_calls=1,
-            )
-        if verdict is True:
-            reason = "model flagged a contradiction"
-    return PromotionOutcome(
-        kind="conflict",
-        reason=f"{reason} vs atom {match.id}",
-        entity_id=entity_id,
-        matched_atom_id=match.id,
-        llm_calls=int(llm_hook is not None),
-    )
-
-
-# Stop-words that must NOT count toward "meaningful overlap" — they're
-# function words shared by virtually every Chinese / English sentence
-# and would otherwise let totally-unrelated atoms be flagged as conflict.
-_STOP_WORDS_CN = frozenset(
-    [
-        "的",
-        "了",
-        "是",
-        "在",
-        "我",
-        "你",
-        "他",
-        "她",
-        "我们",
-        "他们",
-        "和",
-        "与",
-        "或",
-        "也",
-        "都",
-        "就",
-        "要",
-        "把",
-        "对",
-        "用",
-        "被",
-        "让",
-        "给",
-    ]
-)
-_STOP_WORDS_EN = frozenset(
-    [
-        "the",
-        "a",
-        "an",
-        "is",
-        "are",
-        "was",
-        "were",
-        "be",
-        "to",
-        "of",
-        "for",
-        "and",
-        "or",
-        "but",
-        "in",
-        "on",
-        "at",
-        "by",
-        "with",
-        "i",
-        "you",
-        "he",
-        "she",
-        "we",
-        "they",
-        "it",
-        "this",
-        "that",
-        "these",
-        "those",
-    ]
-)
-
-
-def _content_tokens(text: str) -> set[str]:
-    """Tokenize into lowercase content words.
-
-    Cheap heuristic: split on whitespace + take individual CJK characters
-    as their own tokens (Chinese has no spaces). Drop ASCII stop-words +
-    Chinese stop-words. NOT a real tokenizer — only used for overlap
-    coarse-filtering inside check 5.
-    """
-    norm = normalize_alias(text)
-    tokens: set[str] = set()
-    # ASCII words on whitespace
-    for w in norm.split():
-        if not w:
+        if atom.id in labelled:
             continue
-        # Strip trailing/leading punctuation but keep in-word ones
-        cleaned = w.strip(".,;:!?\"'()[]{}<>")
-        if cleaned and cleaned not in _STOP_WORDS_EN:
-            tokens.add(cleaned)
-    # Each CJK ideograph as a token (rough but workable for this purpose)
-    for ch in norm:
-        if "\u4e00" <= ch <= "\u9fff" and ch not in _STOP_WORDS_CN:
-            tokens.add(ch)
-    return tokens
+        old = normalize_alias(atom.assertion)
+        if signature == old:
+            exact.append(atom)
+        elif _near(signature, old):
+            nearby.append(atom)
+    # Never use a withdrawn statement as an append or replacement target.
+    allowed = eligible_origins(source, matches + exact + nearby)
 
+    def live(rows: list[AtomCard]) -> list[AtomCard]:
+        return [a for a in rows if a.id in allowed]
 
-# ---------------------------------------------------------------------------
-# Atom construction (called by the worker after all 5 checks pass)
-# ---------------------------------------------------------------------------
+    targets = live(matches) or live(exact) or live(nearby)
+    if not targets:
+        # A standalone current value can be the first fact in a fresh store.
+        # A reaffirmed setting can stand alone when unrelated properties already exist.
+        first = (
+            (not existing or relation == "repeat")
+            and candidate.status == "pending"
+            and key
+            and candidate.payload.get("value")
+        )
+        if relation == "conflict" or (relation in ("change", "repeat") and not first):
+            return PromotionOutcome("conflict", "no verified previous fact", entity_id)
+        return None
+    if len(targets) > 1:
+        return PromotionOutcome("conflict", "multiple possible matches require review", entity_id)
+    target = targets[0]
+    identical = signature == normalize_alias(target.assertion)
+    prior = labelled.get(target.id, {})
+    calls = 0
+    verdict = None
+    merge = can_merge(candidate.payload, prior, identical=identical, quote=candidate.verbatim_quote)
+    if not merge and relation in (None, "new") and llm_hook and can_compare and can_compare(candidate, target):
+        calls = 1
+        classify = getattr(llm_hook, "classify_relation", None)
+        kwargs = dict(candidate_assertion=candidate.assertion, existing_assertion=target.assertion)
+        if classify:
+            verdict = classify(**kwargs)
+        else:
+            legacy = llm_hook.is_contradiction(**kwargs)
+            if isinstance(legacy, bool):
+                verdict = "conflict" if legacy else "new"
+        if verdict == "new" and not prior:
+            return PromotionOutcome("promote", "model found independent claims", entity_id, llm_calls=calls)
+        if verdict == "exception":
+            return PromotionOutcome(
+                "needs_review", EVIDENCE_REVIEW_PREFIX + "temporary exception", entity_id, llm_calls=calls
+            )
+        merge = verdict == "repeat" and (
+            not prior
+            or can_merge(
+                {**candidate.payload, "relation": "repeat"}, prior, identical=identical, quote=candidate.verbatim_quote
+            )
+        )
+    if merge:
+        if not identical:
+            event = atom_lookup.get_raw(candidate.quote_event_id)
+            risk = evidence_risk(replace(candidate, assertion=target.assertion), event) if event else "missing_source"
+            if risk:
+                return PromotionOutcome("needs_review", EVIDENCE_REVIEW_PREFIX + risk, entity_id, llm_calls=calls)
+        return PromotionOutcome("merge", "same assertion or verified repeat", entity_id, target.id, llm_calls=calls)
+    confirmed = verdict in ("conflict", "change") or (bool(prior) and relation == "change")
+    return PromotionOutcome(
+        "conflict",
+        "possible conflict requires review",
+        entity_id,
+        target.id,
+        llm_calls=calls,
+        confirmed_target=confirmed,
+    )
 
 
 def build_atom_from_candidate(

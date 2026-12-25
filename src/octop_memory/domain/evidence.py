@@ -86,6 +86,9 @@ def evidence_risk(candidate: Candidate, event: RawEvent) -> str | None:
     # and host-facts proposals use different review semantics.
     if candidate.payload.get("model_deferred") is True:
         return "model_deferred"
+    value = candidate.payload.get("value")
+    if candidate.extractor_version == "v3.0" and value and (not isinstance(value, str) or value not in quote):
+        return "unquoted_value"
     if len(set(candidate.raw_event_ids)) == 1:
         return value_risk(quote, candidate.assertion)
     return None

@@ -598,7 +598,9 @@ class TestPromotionWorker:
 
     def test_approve_conflict_supersedes_old_atom(self, memory: Memory) -> None:
         first, flip = _conflicting_candidates(memory)
-        memory.promote_candidates([first, flip])
+        memory.promote_candidates(
+            [first, flip], llm_hook=ModelEscalationHook(MockLLMClient(default_response='{"relation":"conflict"}'))
+        )
         old = memory.list_atoms(include_deprecated=False)
         assert len(old) == 1
         old_id = old[0].id
@@ -750,7 +752,9 @@ class TestApproveConflictBothBackends:
     def test_approve_conflict_supersedes_on_both_backends(self, memory_both: Memory) -> None:
         memory = memory_both
         first, flip = _conflicting_candidates(memory)
-        auto = memory.promote_candidates([first, flip])
+        auto = memory.promote_candidates(
+            [first, flip], llm_hook=ModelEscalationHook(MockLLMClient(default_response='{"relation":"change"}'))
+        )
         assert auto.promoted == 1
         assert auto.conflicts == 1
         old = memory.list_atoms(include_deprecated=False)
@@ -817,7 +821,8 @@ def test_conflict_or_no_verdict_keeps_existing_atom_and_counts_attempt(memory: M
     assert pending and pending.status == "conflict"
     worker.approve(pending)
     assert len(client.calls) == 1  # Explicit approval never re-asks the model.
-    assert [a.candidate_id for a in memory.list_atoms()] == [next_claim.id]
+    expected = {next_claim.id} if reply == '{"contradiction":true}' else {first.id, next_claim.id}
+    assert {a.candidate_id for a in memory.list_atoms()} == expected
 
 
 def test_multiple_matches_cannot_be_cleared_or_replaced_by_one_verdict(memory: Memory) -> None:
@@ -826,8 +831,11 @@ def test_multiple_matches_cannot_be_cleared_or_replaced_by_one_verdict(memory: M
     next_claim = _claim(memory, "next", "The warehouse team doesn\u2019t ship packages on Sundays.")
     client = MockLLMClient(default_response='{"contradiction":false}')
     worker = PromotionWorker(memory, llm_hook=ModelEscalationHook(client))
-    result = worker.promote([first, other, next_claim])
-    assert result.promoted == 2 and result.conflicts == 1
+    # Seed two independent facts. Only the third decision is under test.
+    assert worker.promote([first]).promoted == 1
+    assert worker.approve(other).atom is not None
+    result = worker.promote([next_claim])
+    assert result.promoted == 0 and result.conflicts == 1
     assert result.llm_calls == len(client.calls) == 0
     assert result.decisions[-1].outcome.matched_atom_id is None
     pending = memory.get_candidate(next_claim.id)
@@ -853,9 +861,17 @@ def test_withdrawal_disallows_model_conflict_review(memory_both: Memory, withdra
     )
     client = MockLLMClient(default_response='{"contradiction":false}')
     report = MemoryRuntime(memory_both, llm=client).promote({})
-    assert report["conflicts"] == 1
     assert len(client.calls) == report["llm_calls"] == 0
-    assert [a.candidate_id for a in memory_both.list_atoms()] == [old.id]
+    assert report["conflicts"] == 0
+    saved = memory_both.get_candidate(new.id)
+    assert saved is not None
+    if withdraw == "new":
+        assert saved.status == "needs_review" and "unavailable_source" in saved.promotion_reason
+        assert [a.candidate_id for a in memory_both.list_atoms()] == [old.id]
+    else:
+        # Withdrawn facts cannot veto or absorb a fresh, authorized assertion.
+        assert saved.status == "promoted"
+        assert {a.candidate_id for a in memory_both.list_atoms()} == {old.id, new.id}
 
 
 def test_isolated_characters_do_not_trigger_a_conflict_call(memory: Memory) -> None:

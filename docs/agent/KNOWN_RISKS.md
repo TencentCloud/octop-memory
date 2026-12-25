@@ -8,9 +8,10 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 - A valid citation does not prove entailment. If the extractor confidently reverses a preference,
   drops a condition or swaps two values, ordinary promotion can still succeed. Single typed values
   can describe different attributes. Inspect the source before approval. No retroactive audit runs.
-- Candidate screening can miss conflicts expressed with synonyms or different wording. An incorrect
-  negative verdict can leave contrary facts live together. A positive verdict never retires an Atom.
-  Measure model calls and rejected changes separately from retrieval coverage.
+- Labels can drift and similar wording can describe independent facts. The fallback examines up to
+  200 active Atoms per entity and can miss a reworded conflict. An incorrect model verdict can
+  combine unrelated evidence or allow contradictory facts to coexist. Inspect the journal target
+  before approving a replacement. Measure held pairs, incorrect merges and review calls separately.
 - Request prompt quotations only for authorized history lookups. An excerpt can be off-topic, stale
   or malicious. Store and display its role. A citation hit is not an answer check. Rejections or
   retirements purged before this version may have left no suppression record. An exclusion query
@@ -141,7 +142,10 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   A command-like quotation can be suppressed incorrectly. A mistaken adjacent reply link can hide a
   separate fact. Missing parent links on third-party backends weaken these checks. Direct archive access,
   existing summaries, host files, exports and old generations can still contain the information. Sync the active projection after capture to remove stale entries.
-  Receipts persist in namespace metadata. Opaque hashes must still be protected like other store data.
+  Receipts persist in namespace metadata. Legacy control messages without a stored cutoff are
+  not backfilled. Earlier matching statements may still reach recall and MCP review. A new explicit
+  withdrawal can set a fresh cutoff in the same scope. It cannot reconstruct the historical boundary.
+  Opaque hashes must still be protected like other store data.
 - Bounded workers can finish after a stage timeout and under load may skip useful vector results. The 200 ms
   automatic stage budget does not bound all parsing, SQL validation, lock contention, or host operations.
   Use trusted local model files and bump the generation for sidecar changes. Matching dimensions alone do not

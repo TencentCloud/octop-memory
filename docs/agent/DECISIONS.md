@@ -335,7 +335,7 @@ Background review records evidence of possible assignment errors, similar names 
 
 ## ADR-047: Index alternate wording and require evidence for requested fields (local implementation)
 
-The original assertion remains the prompt evidence. Extractor v2.5 may emit up to three alternate topic phrases in its existing response. Promotion carries them into the atom's existing lexical index. They have no authority to link entities or supply a requested value. On correction the new assertion discards the old generated phrases.
+The original assertion remains the prompt evidence. Since v2.5, the extractor can emit up to three alternate topic phrases in its existing response. Promotion carries them into the atom's existing lexical index. They have no authority to link entities or supply a requested value. On correction the new assertion discards the old generated phrases.
 
 For recognized subject/field combinations, query expansion uses both existing lexical routes and preserves the complete recognized subject before ranking. A field-specific check admits only assertions with the requested value and scope. This supports old atoms without reindexing. Empty recall is appropriate when the correct type of evidence is absent. New fields need positive examples and close negative controls on both backends.
 
@@ -459,8 +459,9 @@ extraction, projection and prompt time. For new captures, atomically store the l
 bounded exact statement scoped by host and author or anonymous conversation. Preserve raw evidence,
 allow later statements, and keep model-generated paraphrases out of the matching rule. A semantic
 match cannot establish consent to erase data. Receipts add a metadata write on matching turns and
-a batched lookup on affected read paths. Revisit coverage, key retention, and explicit tool behavior
-before extending this into an erasure workflow. See [limits](KNOWN_RISKS.md#retrieval-quality-and-validation).
+a batched lookup on affected read paths. Apply the same controls to MCP evidence disclosure,
+proposal retries and all citations of possible reconciliation targets. Revisit coverage and key
+retention before extending this into an erasure workflow. See [limits](KNOWN_RISKS.md#retrieval-quality-and-validation).
 
 ## ADR-059: Separate quotation lookup from automatic recall (local implementation)
 
@@ -554,12 +555,14 @@ personal summaries and thread focus. Prompt changes and SQL constraints need no 
 
 A valid event ID can accompany a misquoted decision. Keep an independent assertion and a
 continuous primary quotation. Validate the source and single comparable typed values in code.
-The v2.10 extractor owns meaning, including temporary exceptions and negation scope. A deferral
-persists across retries and expiry. Existing Atoms, direct saves and explicit approval remain available.
+The v3.0 extractor judges negation, exceptions and lasting change in context. A model deferral
+survives retries and expiry. Keep scope, aspect, value and relation optional so old Candidates
+need no rewrite. A repeated claim may add evidence without changing the saved assertion.
 
-Use the existing per-candidate escalation budget for either identity resolution or one suspected
-conflict. Withhold ambiguous replacements. A model can clear a pair for coexistence but has no
-write authority. Codex change proposals still require a scoped target and new user evidence.
+Spend the existing per-candidate escalation budget on identity resolution or one pair comparison.
+Surface similarity can queue review but cannot designate a replacement. Approval can retire an
+existing Atom only when a confirmed target still matches. Codex `host-facts/v2` changes also
+require human approval, even when the model is certain. Direct saves remain separate.
 
 ## ADR-066: Bound a requested history quote to one result slot (local implementation)
 

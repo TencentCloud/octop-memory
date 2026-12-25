@@ -2,12 +2,9 @@
 
 Two scheduled tasks the user can run via ``memory candidate fallback``:
 
-1. **Stale needs_review → auto-promote (D19)**
-   Per design §8.3.3, a candidate sitting in ``needs_review`` longer
-   than ``stale_days`` (default 7) gets force-promoted as a low-confidence
-   atom. We do NOT silently drop it — even if the rule path was uncertain,
-   the user's words deserve to live somewhere recallable. The
-   journal actor is ``"rule"`` so audit can distinguish from auto / user.
+1. **Stale needs_review → guarded promotion (D19)**
+   An old draft may enter the same transactional write path at low
+   confidence. Expiry grants no right to bypass evidence or replace a fact.
 
 2. **Repeated rejections → re-escalate**
    Per design §8.3.3, when a candidate's normalized assertion has been
@@ -23,17 +20,14 @@ run on a cron / Code Studio nightly task.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
-from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
-from octop_memory.pipeline.promotion.checks import build_atom_from_candidate, check_entity, check_evidence
+from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.types import (
-    Alias,
     Candidate,
-    Entity,
     JournalEntry,
 )
 
@@ -99,112 +93,23 @@ def _promote_stale_needs_review(
     stale_days: int,
     limit: int,
 ) -> list[str]:
-    """Auto-promote needs_review candidates older than ``stale_days``.
-
-    The atom is created with ``importance`` and ``confidence`` of the
-    candidate **forced down to "low"** so it ranks low at recall time
-    (per design §8.3.3 "not lost, but ranked low").
-    """
+    """Resolve stale drafts without changing the review state of blocked rows."""
     cutoff = when - timedelta(days=stale_days)
-    queue = memory.list_candidates(status="needs_review", limit=limit)
-
-    promoted: list[str] = []
-    for cand in queue:
-        # ``decided_at`` is when the candidate ENTERED needs_review —
-        # we age from there. Some legacy rows may not have decided_at;
-        # fall back to created_at so they still age out eventually.
+    worker = PromotionWorker(memory)
+    promoted = []
+    # Keep referenced draft IDs stable until the user resolves the proposal.
+    pending: set[str] = getattr(memory.backend, "pending_codex_targets", set)()
+    for cand in memory.list_candidates(status="needs_review", limit=limit):
+        if cand.id in pending:
+            continue
         anchor = cand.decided_at or cand.created_at
         if anchor.tzinfo is None:
             anchor = anchor.replace(tzinfo=UTC)
-        if anchor > cutoff:
-            continue
-
-        # Force-promote: build atom with confidence=low; reuse subject_name
-        # to resolve / create the entity, mirroring the worker happy path
-        # but with actor="rule" + reason flagging the fallback.
-        if cand.promotion_reason.startswith(("ambiguous entity name:", "possible entity alias ", "ambiguous account:")):
-            continue
-        # Older rows may predate evidence checks or carry a different reason.
-        if check_evidence(cand, evidence_store=memory) is not None:
-            continue
-        downgraded = _downgrade_for_fallback(cand)
-        entity_id = _resolve_or_create_entity(memory, downgraded, when=when)
-        if entity_id is None:
-            continue
-        atom = build_atom_from_candidate(
-            downgraded,
-            atom_id=str(uuid.uuid4()),
-            entity_id=entity_id,
-            now=when,
-        )
-        memory.add_atom(atom)
-        memory.bump_entity_atom_count(entity_id, delta=1, last_promoted_at=when)
-        memory.update_candidate_status(
-            cand.id,
-            status="promoted",
-            decided_by="rule",
-            decided_at=when,
-            target_entity_id=entity_id,
-            promotion_reason=f"7-day fallback auto-promote (stale needs_review > {stale_days}d)",
-        )
-        memory.append_journal(
-            JournalEntry(
-                id=str(uuid.uuid4()),
-                timestamp=when,
-                action="promote",
-                actor="rule",
-                target_entity_id=entity_id,
-                target_atom_id=atom.id,
-                target_candidate_id=cand.id,
-                note=f"stale_days={stale_days}",
-            )
-        )
-        promoted.append(cand.id)
+        if anchor <= cutoff and worker.promote_stale(cand, when=when):
+            promoted.append(cand.id)
     return promoted
 
 
-def _downgrade_for_fallback(c: Candidate) -> Candidate:
-    """Return a copy with confidence forced to 'low' for fallback promotion."""
-    return replace(c, confidence="low")
-
-
-def _resolve_or_create_entity(memory: Memory, c: Candidate, *, when: datetime) -> str | None:
-    """Recheck current ownership even for old rows with no review reason."""
-    if c.target_entity_id == UNASSIGNED_ENTITY_ID:
-        return None  # Expiry cannot prove a shared subject or restore retired manual evidence.
-    decision = check_entity(c, resolver=memory)
-    if decision.kind != "promote":
-        return None
-    if decision.entity_id:
-        return decision.entity_id
-    normalized = normalize_alias(c.subject_name)
-    new_id = str(uuid.uuid4())
-    memory.add_entity(
-        Entity(
-            id=new_id,
-            entity_type=c.subject_entity_type,
-            is_owner=c.subject_is_owner,
-            canonical_name=c.subject_name or "(unknown)",
-            aliases=[],
-            atom_count=0,
-            created_at=when,
-        )
-    )
-    if normalized:
-        memory.add_alias(
-            Alias(
-                alias=normalized,
-                entity_id=new_id,
-                entity_type=c.subject_entity_type,
-                is_owner=c.subject_is_owner,
-                created_by="rule",
-                created_at=when,
-            )
-        )
-    return new_id
-
-
-# ---------------------------------------------------------------------------
 # Task 2 — repeated rejections → re-escalate to needs_review
 # ---------------------------------------------------------------------------
 

@@ -1,11 +1,11 @@
 """Candidate Extractor — turns a batch of L0 raw events into L1 candidates.
 
 Orchestration:
-1. Render the prompt v2 against the input raw events
+1. Render the prompt against the input raw events
 2. Call ``LLMClient.call_llm(tier="light", response_format="json")``
 3. Parse the JSON response (with one retry if parse fails)
-4. Run post-hoc validation (referential integrity + anti-dilution warnings)
-5. Return a ``ExtractionResult``
+4. Validate schema and references
+5. Return an ``ExtractionResult``
 
 The Extractor never persists anything itself — that's the caller's job
 (via ``Memory.add_candidate`` / promotion worker). This keeps the extractor
@@ -58,7 +58,7 @@ DEFAULT_MAX_CANDIDATES = 20
 DEFAULT_MAX_EVENTS_PER_BATCH = 100
 DEFAULT_MAX_CHARS_PER_BATCH = 20_000
 # Rough per-event overhead (event_id, event_type, timestamp, session_id, JSON
-# syntax/indent) added to ``len(content)`` when estimating a batch's size.
+# syntax) added to ``len(content)`` when estimating a batch's size.
 _EVENT_OVERHEAD_CHARS = 200
 
 
@@ -69,7 +69,7 @@ class ExtractionResult:
     - ``candidates``: zero or more candidates ready to be persisted. Empty
       means "no extraction-worthy content" (which is a normal outcome —
       most session_end batches contain chit-chat that should not promote).
-    - ``warnings``: anti-dilution / shape concerns from the parser, plus
+    - ``warnings``: schema and truncation warnings from the parser, plus
       retry / cap-warning messages added by the orchestrator.
     - ``cap_warning``: set when the LLM signalled it truncated the output
       (caller should consider re-batching).
@@ -139,7 +139,7 @@ def _serialize_events_for_prompt(events: list[RawEvent]) -> str:
         if speaker := transcript_speaker(e):
             row["speaker"] = speaker
         payload.append(row)
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _chunk_events(
@@ -160,7 +160,7 @@ def _chunk_events(
     for event in events:
         cost = len(event.content) + _EVENT_OVERHEAD_CHARS
         if speaker := transcript_speaker(event):
-            cost += len(json.dumps({"speaker": speaker}, ensure_ascii=False, indent=2))
+            cost += len(json.dumps({"speaker": speaker}, ensure_ascii=False))
         if current and (len(current) >= max_events or current_chars + cost > max_chars):
             batches.append(current)
             current = []
