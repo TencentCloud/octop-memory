@@ -38,6 +38,8 @@ _UNITS = {
     **dict.fromkeys(("克", "g"), ("mass", 1)),
     **dict.fromkeys(("公里", "千米", "km"), ("distance", 1000)),
     **dict.fromkeys(("米", "m"), ("distance", 1)),
+    **dict.fromkeys(("升", "l", "liter", "litre"), ("volume", 1000)),
+    **dict.fromkeys(("毫升", "ml", "milliliter", "millilitre"), ("volume", 1)),
     **dict.fromkeys(("%", "percent"), ("percentage", 1)),
 }
 _RANGE = re.compile(rf"(\d\s*(?:{_CURRENCY}|(?:{'|'.join(_UNITS)})s?)?)\s*-\s*(?=(?:{_CURRENCY})?\s*-?\d)")
@@ -149,7 +151,7 @@ def value_risk(quote: str, assertion: str) -> str | None:
         if kind in before and not asserted.issubset(before[kind]):
             if kind == "money":
                 return "amount_changed"
-            if kind in ("mass", "distance", "percentage"):
+            if kind in ("mass", "distance", "percentage", "volume"):
                 return "quantity_changed"
             return "time_changed"
     return None

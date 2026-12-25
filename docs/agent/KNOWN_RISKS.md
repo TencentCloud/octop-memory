@@ -6,7 +6,8 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 ## Writes, extraction, and review
 
 - Evidence checks use the primary quote and conservative text and value comparisons. Valid paraphrases
-  can enter review. Swapped values within one passage, indirect corrections and context outside the
+  can enter review. A replacement such as paying rent in cash instead of by transfer can pass when
+  the assertion still shares words with the quote. Swapped values, indirect corrections and context outside the
   quote can escape detection. Inspect the cited event before approving a draft. Existing Atoms receive
   no retroactive audit. The checks do not resolve multiple senders.
 - An adapter can omit or ignore reasoning controls. Without usage details a length stop still triggers normal bounded recovery. Verify the actual route, usage and elapsed time.

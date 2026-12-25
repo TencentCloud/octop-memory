@@ -85,6 +85,8 @@ def _quote_risk(raw: str, quote: str) -> str | None:
         right = raw[match.end() : match.end() + 2]
         if re.search(r"[a-zA-Z]$", left) and re.match(r"[a-zA-Z]", quote):
             continue
+        if quote[0] in "$¥€£" and re.search(r"(?<!\d)[\-\u2212] *$", left):
+            continue
         if quote[0].isdigit() and re.search(r"[\d.+\-\u2212]$|\d,$", left):
             continue
         if quote[-1].isdigit() and re.match(r"\d|[.,]\d|%", right):
@@ -155,6 +157,12 @@ def _assertion_risk(quote: str, assertion: str) -> str | None:
             assert current
             before, after = quote[: current.start()], quote[current.end() :]
         old, new = _terms(before), _terms(after)
+        # Shared nouns or adverbs can appear in either clause. For a Chinese
+        # correction, also compare distinct objects at the ends of both clauses.
+        previous = re.search(r"([\u4e00-\u9fff]{2})[, ]*$", before)
+        latest = re.search(r"([\u4e00-\u9fff]{2})[.!? ]*$", after)
+        if previous and latest and previous[1] in (old - new) & terms and latest[1] not in terms:
+            return "outdated_preference"
         if (terms & (old - new) and not terms & (new - old)) or value_risk(after, assertion):
             return "outdated_preference"
     if risk := value_risk(quote, assertion):

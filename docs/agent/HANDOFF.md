@@ -10,8 +10,11 @@ Compress or replace completed records, move durable knowledge to its owning docu
 A quote like “do not send” could become “send” despite a parser warning. ADR-065 covers the
 automatic write checks and explicit review path. See `domain/evidence.py`, promotion,
 Codex reconciliation and `tests/test_evidence_guard.py`. Keep sender attribution separate.
-The local SQLite and PostgreSQL gate passed 2,550 tests with 39 skips. Supplemental runs
-passed 36 vector checks and 8 Harness checks. Hermes and Linux FD accounting remain unverified.
+The local SQLite and PostgreSQL gate passed 2,550 tests with 39 skips before adding the
+volume and correction cases. All 270 focused checks then passed across both backends.
+Supplemental runs passed 36 vector checks and 8 Harness checks. Hermes and Linux FD
+accounting remain unverified. After refinement, 38 of 40 synthetic errors reached review
+and all 40 supported controls passed. Two same-topic substitutions still slipped through.
 In a paired replay of 2,661 archived proposals, 19 additional drafts went to review.
 Lexical top-five full evidence coverage moved from 741 to 737 of 1,527 questions.
 Review false holds on multi-clause paraphrases and validate fresh extraction before release.

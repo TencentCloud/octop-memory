@@ -59,6 +59,8 @@ def test_time_change(source: str, assertion: str) -> None:
     ("source", "assertion"),
     [
         ("5 kg", "500 g"),
+        ("浇水 300 毫升", "浇水 300 升"),
+        ("15 millilitres", "15 litres"),
         ("12%", "20 percent"),
         ("10公里", "11 km"),
         ("本月收益率为-20%。", "本月收益率为20%。"),
@@ -103,6 +105,8 @@ def test_quantity_change(source: str, assertion: str) -> None:
         ("last year", "2024年"),
         ("2 hours", "120分钟"),
         ("5 公里", "5000 米"),
+        ("1.5 L", "1500毫升"),
+        ("1,500 mL", "1.5 liters"),
         ("5 公斤", "5,000 g"),
         ("1.5千克", "1500克"),
         ("10ms", "30 m"),
