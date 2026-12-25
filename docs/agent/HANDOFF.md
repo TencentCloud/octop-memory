@@ -6,6 +6,16 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Person ownership follow-up to [#139](https://github.com/TencentCloud/octop-memory/pull/139) (local).**
+⚠️ Recall/write path change. A named transcript speaker could become the account's alias and
+a second User could receive the first User's facts. Keep the stored roles, require unambiguous
+ownership on promotion, manual writes and expiry, and isolate personal fields and follow-ups.
+The dedicated SQLite and PostgreSQL run passed 207 focused checks and the full gate passed
+2,340 with 39 skips. The separate vector and Harness suites covered 36 skipped cases. Hermes
+and Linux FD accounting remain unverified. See ADR-063. No historical profiles were merged.
+Replay of frozen extraction responses does not validate live model behavior or answer quality.
+Persistent sender bindings, role correction during review and reversible identity migration remain open.
+
 **Combined search candidate (local, unreleased).** ⚠️ Recall/write path change.
 The project recall draft and the Atom ranking changes now share one route. A turn such as
 "What about the Silver deployment port?" must suppress every other project's port and clear

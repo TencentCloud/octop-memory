@@ -519,14 +519,14 @@ def _recall_for_prompt_impl(
         return RecallResult(snippets=[], rendered="")
     # Re-resolve before accepting a cache hit. A newly ambiguous name
     # or a different thread focus must invalidate the previous result.
-    decision = route(memory, parsed, thread_id=thread_id, context_entity_ids=context_entity_ids)
+    decision = route(memory, parsed, thread_id=thread_id, context_entity_ids=context_entity_ids, atom_only=atom_only)
 
     if decision.unresolved_subject and thread_id:
         memory._clear_active_entities(thread_id)
     elif atom_only and not thread_id and not decision.resolved_entity_ids and needs_subject(parsed.text):
         return RecallResult(snippets=[], rendered="")
     # An explicit switch still changes focus on a cache hit.
-    if thread_id is not None and decision.resolved_entity_ids:
+    if thread_id is not None and decision.labels:
         push_query_mentions(
             memory,
             thread_id,
@@ -555,6 +555,7 @@ def _recall_for_prompt_impl(
                     decision.resolved_entity_ids,
                     decision.topic,
                     decision.contextual,
+                    decision.ambiguous_names,
                 ),
                 "tuning": (
                     weights,
@@ -631,6 +632,8 @@ def _recall_for_prompt_impl(
         per_source_limit=max(limit * 4, 10),
         sw=sw,
         entity_anchor_ids=decision.resolved_entity_ids,
+        resolved_labels=decision.labels if decision.contextual else None,
+        ambiguous_names=decision.ambiguous_names,
         prompt_scope=scope,
         raw_scope=_session_scope_keys(thread_id=thread_id, session_id=session_id),
         manual_context=manual_context,
@@ -711,10 +714,12 @@ def _recall_for_prompt_impl(
         )
         if layer == "atom" and c.entity_id in labels:
             topics[c.source_id] = labels[c.entity_id]
-        if c.entity_id and (not decision.resolved_entity_ids or c.entity_id in decision.resolved_entity_ids):
+        if c.entity_id and not decision.resolved_entity_ids:
             hit_entity_ids.append(c.entity_id)
 
     # 10. Push recall hits --------------------------------------------
+    # Keep the stronger explicit mention across successful retrieval and
+    # chained follow-ups. A topical hit alone must never become a mention.
     if thread_id is not None and hit_entity_ids and not decision.unresolved_subject:
         push_recall_hits(memory, thread_id, entity_ids=hit_entity_ids, when=pin)
 

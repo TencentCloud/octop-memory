@@ -144,13 +144,14 @@ _DOCUMENT_FORMAT = _field(
     ("格式", "导出", "format"),
 )
 _PHONE_NUMBER = _field(
-    _PHONE + r"\s*(?:(?:是|有)?(?:多少|什么|哪个)|给我|发我|[？?]?\s*$)|(?:拨|要打|拨打)(?:哪个|什么)号(?:码)?"
+    _PHONE + r"\s*(?:(?:是|有)?(?:多少|什么|哪个)|给我|发我|(?:呢\s*)?[？?]?\s*$)"
+    r"|(?:拨|要打|拨打)(?:哪个|什么)号(?:码)?"
     r"|\b(?:phone number|mobile number|telephone number)\b",
     _PHONE_VALUE,
     ("电话", "手机号", "phone"),
 )
 _EMAIL_ADDRESS = _field(
-    _EMAIL + r"\s*(?:(?:是|有)?(?:多少|什么|哪个)|[？?]?\s*$)|\be-?mail address\b",
+    _EMAIL + r"\s*(?:(?:是|有)?(?:多少|什么|哪个)|(?:呢\s*)?[？?]?\s*$)|\be-?mail address\b",
     _MAIL_VALUE,
     ("邮箱", "邮件地址", "email"),
 )
@@ -162,6 +163,17 @@ class FieldLookup:
     subject: Vocabulary | None
     contact_context: tuple[str, ...] = ()
     alternatives: tuple[FieldLookup, ...] = ()
+
+    def contact_clauses(self, assertion: str) -> tuple[str, ...]:
+        """Include other contacts visible in a returned phone or email result."""
+        if self.field not in (_PHONE_NUMBER, _EMAIL_ADDRESS):
+            return ()
+        return tuple(
+            part
+            for sentence in _CLAUSE.split(assertion)
+            for part in _CONTACT_CLAUSE.split(sentence)
+            if _PHONE_NUMBER.value.search(part) or _EMAIL_ADDRESS.value.search(part)
+        )
 
     def expand(self, topic: str, terms: tuple[str, ...]) -> tuple[str, ...]:
         for other in self.alternatives:

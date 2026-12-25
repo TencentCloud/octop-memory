@@ -28,7 +28,8 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
-from octop_memory.pipeline.promotion.checks import build_atom_from_candidate
+from octop_memory.domain.identity import HUMAN_TYPES
+from octop_memory.pipeline.promotion.checks import build_atom_from_candidate, check_entity, check_evidence
 from octop_memory.types import (
     Alias,
     Candidate,
@@ -122,7 +123,7 @@ def _promote_stale_needs_review(
         # to resolve / create the entity, mirroring the worker happy path
         # but with actor="rule" + reason flagging the fallback.
         downgraded = _downgrade_for_fallback(cand)
-        if cand.promotion_reason.startswith(("ambiguous entity name:", "possible entity alias ")):
+        if cand.promotion_reason.startswith(("ambiguous entity name:", "possible entity alias ", "ambiguous account:")):
             continue
         entity_id = _resolve_or_create_entity(memory, downgraded, when=when)
         if entity_id is None:
@@ -187,26 +188,15 @@ def _downgrade_for_fallback(c: Candidate) -> Candidate:
 
 
 def _resolve_or_create_entity(memory: Memory, c: Candidate, *, when: datetime) -> str | None:
-    """Mini version of check 3 happy path (no LLM). Returns entity_id.
-
-    Mirrors the User singleton rule from ``check_entity``: if the candidate
-    is of entity_type "User", always resolve to the single existing User
-    entity (if any) rather than creating a duplicate.
-    """
-    # User singleton rule: one agent → one User entity, regardless of subject_name.
-    if c.subject_entity_type == "User":
-        existing_users = memory.list_entities(entity_type="User", limit=1)
-        if existing_users:
-            return existing_users[0].id
-
-    normalized = normalize_alias(c.subject_name)
-    owners = [
-        e for e in memory.match_entity_names([normalized]).get(normalized, []) if e.entity_type == c.subject_entity_type
-    ]
-    if len(owners) > 1:
+    """Recheck current ownership even for old rows with no review reason."""
+    if c.subject_entity_type in HUMAN_TYPES and check_evidence(c, evidence_store=memory) is not None:
         return None
-    if owners:
-        return owners[0].id
+    decision = check_entity(c, resolver=memory)
+    if decision.kind != "promote":
+        return None
+    if decision.entity_id:
+        return decision.entity_id
+    normalized = normalize_alias(c.subject_name)
     new_id = str(uuid.uuid4())
     memory.add_entity(
         Entity(

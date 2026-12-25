@@ -2203,6 +2203,128 @@ class TestMemoryNodeParity:
 
 
 class TestEntityIdentityAndRecall:
+    @pytest.mark.parametrize("case", ["wrong_id", "wrong_name", "wrong_quote", "blank_person"])
+    def test_account_evidence_requires_consistent_speaker(self, backend: Any, case: str) -> None:
+        from octop_memory.pipeline.promotion import PromotionWorker
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        speaker = {"name": "Casey" if case == "wrong_name" else "Robin", "entity_type": "User"}
+        if case == "blank_person":
+            speaker = {"name": "", "entity_type": "Person"}
+        memory.add_raw_batch(
+            [
+                _make_raw(content="Robin plays piano.", payload={"speaker": speaker}),
+                _make_raw(id="other", content="Another message", event_type="assistant_message"),
+            ]
+        )
+        candidate = _make_candidate(
+            subject_name="Robin",
+            subject_entity_type="User",
+            quote_event_id="other" if case == "wrong_id" else "raw-1",
+            verbatim_quote="Robin plays piano." if case != "wrong_quote" else "Robin runs.",
+        )
+        memory.add_candidate(candidate)
+        assert PromotionWorker(memory).promote([candidate]).needs_review == 1
+        assert not memory.list_entities()
+
+    def test_manual_account_alias_requires_disambiguation(self, backend: Any) -> None:
+        memory = Memory(namespace=backend._ns, backend=backend)
+        _, owner, _ = memory.create_atom("I like dogs", entity_name="Casey", entity_type="User")
+        with pytest.raises(ValueError, match="unverified account alias"):
+            memory.create_atom("I like cats", entity_name="Robin", entity_type="User")
+        _, same, _ = memory.create_atom("I like cats", entity_name="User", entity_type="User")
+        assert same.id == owner.id
+
+    def test_multiple_accounts_require_an_id_even_at_expiry(self, backend: Any) -> None:
+        from octop_memory.pipeline.promotion import PromotionWorker
+        from octop_memory.pipeline.promotion.fallback import run_fallback_pass
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        for key in ("Alice", "Bob"):
+            memory.add_entity(_make_entity(id=key, canonical_name=key, entity_type="User", aliases=[]))
+        text = "I am a photographer."
+        first, _, _ = memory.create_atom(text, entity_id="Alice")
+        with pytest.raises(ValueError, match="multiple User"):
+            memory.create_atom("I take photos.", entity_type="User", entity_name="Bob")
+        assert len(memory.list_atoms()) == 1
+
+        memory.add_raw_batch([_make_raw(content=text)])
+        candidate = _make_candidate(subject_entity_type="User", subject_name="Bob", assertion=text, verbatim_quote=text)
+        memory.add_candidate(candidate)
+        worker = PromotionWorker(memory)
+        assert worker.promote([candidate]).needs_review == 1
+        # Imported rows may predate the ownership checks. Re-evaluate without relying on a reason string.
+        memory.update_candidate_status(
+            candidate.id, status="needs_review", decided_at=_now() - timedelta(days=10), promotion_reason="legacy"
+        )
+        assert run_fallback_pass(memory).stale_promoted == []
+        pending = memory.get_candidate(candidate.id)
+        assert pending and worker.approve(pending).outcome.kind == "needs_review"
+        approved = worker.approve(memory.get_candidate(candidate.id), entity_id="Bob")
+        assert approved.atom and approved.atom.entity_id == "Bob"
+        assert memory.get_atom(first.id).entity_id == "Alice"
+        assert len(memory.list_atoms()) == 2
+
+    @pytest.mark.parametrize(("name", "quote"), [("User", "I play piano."), ("Riley", "I play violin.")])
+    def test_person_speaker_cannot_rename_or_feed_the_account(self, backend: Any, name: str, quote: str) -> None:
+        from octop_memory.pipeline.promotion import PromotionWorker
+        from octop_memory.pipeline.promotion.fallback import run_fallback_pass
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        memory.add_entity(_make_entity(id="account", canonical_name="User", entity_type="User", aliases=[]))
+        memory.add_raw_batch(
+            [_make_raw(content="I play piano.", payload={"speaker": {"entity_type": "Person", "name": "Riley"}})]
+        )
+        candidate = _make_candidate(
+            subject_entity_type="User", subject_name=name, assertion=quote, verbatim_quote=quote
+        )
+        memory.add_candidate(candidate)
+        worker = PromotionWorker(memory)
+        assert worker.promote([candidate]).needs_review == 1
+        assert not memory.list_atoms()
+        memory.update_candidate_status(
+            candidate.id, status="needs_review", decided_at=_now() - timedelta(days=10), promotion_reason=""
+        )
+        assert not run_fallback_pass(memory).stale_promoted
+        assert worker.approve(memory.get_candidate(candidate.id)).outcome.kind == "needs_review"
+        assert memory.get_entity("account").canonical_name == "User"
+        assert not memory.list_aliases(entity_id="account")
+        assert not memory.list_atoms()
+
+    @pytest.mark.parametrize("existing_person", [True, False])
+    def test_unverified_account_alias_cannot_capture_another_person(self, backend: Any, existing_person: bool) -> None:
+        from octop_memory.pipeline.promotion import PromotionWorker
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        owner = "User" if existing_person else "Casey"
+        memory.add_entity(_make_entity(id="account", canonical_name=owner, entity_type="User", aliases=[]))
+        if existing_person:
+            memory.add_entity(_make_entity(id="other", canonical_name="Robin", entity_type="Person", aliases=[]))
+        memory.add_raw_batch([_make_raw()])
+        candidate = _make_candidate(subject_name="Robin", subject_entity_type="User")
+        memory.add_candidate(candidate)
+        worker = PromotionWorker(memory)
+        assert worker.promote([candidate]).needs_review == 1
+        assert not memory.list_atoms()
+        approved = worker.approve(memory.get_candidate(candidate.id), entity_id="account")
+        assert approved.atom and approved.atom.entity_id == "account"
+        assert memory.get_entity("account").canonical_name == owner
+        assert "robin" not in {a.alias for a in memory.list_aliases(entity_id="account")}
+
+    def test_generic_account_can_still_learn_its_own_name(self, backend: Any) -> None:
+        from octop_memory.pipeline.promotion import PromotionWorker
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        memory.add_entity(_make_entity(id="account", canonical_name="User", entity_type="User", aliases=[]))
+        memory.add_raw_batch([_make_raw(content="I'm Casey.")])
+        candidate = _make_candidate(
+            subject_name="Casey", subject_entity_type="User", assertion="I'm Casey.", verbatim_quote="I'm Casey."
+        )
+        memory.add_candidate(candidate)
+        assert PromotionWorker(memory).promote([candidate]).promoted == 1
+        assert memory.get_entity("account").canonical_name == "Casey"
+        assert memory.list_atoms()[0].entity_id == "account"
+
     def test_typed_writes_and_ambiguous_legacy_owners(self, backend: Any) -> None:
         from dataclasses import replace
 

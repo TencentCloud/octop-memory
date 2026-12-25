@@ -19,11 +19,12 @@ entity stack).
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+from octop_memory.domain.identity import HUMAN_TYPES
 from octop_memory.pipeline.recall.names import project_hint, resolve_mentions
-from octop_memory.pipeline.recall.parser import ParsedQuery, needs_subject
+from octop_memory.pipeline.recall.parser import ParsedQuery, needs_subject, person_follow_up_topic, topic_terms
 from octop_memory.storage.driver_errors import DRIVER_ERRORS
 
 _log = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ class RoutingDecision:
     contextual: bool = False
     labels: dict[str, str] = field(default_factory=dict)
     unresolved_subject: bool = False
+    ambiguous_names: tuple[str, ...] = ()
 
 
 def route(
@@ -63,12 +65,12 @@ def route(
     *,
     thread_id: str | None = None,
     context_entity_ids: tuple[str, ...] = (),
+    atom_only: bool = False,
 ) -> RoutingDecision:
     """Decide which recall sources to consult.
 
-    ``thread_id`` is required for co-reference resolution; without it
-    we can't read the active-entity stack and pronouns can only fall
-    back to topical recall.
+    Personal follow-ups in automatic recall need a uniquely named
+    person in the current thread. Explicit search keeps its own scope.
     """
     if not parsed.text:
         return RoutingDecision(sources=())
@@ -83,19 +85,39 @@ def route(
         return RoutingDecision(sources=("raw",))
     if ambiguous:
         # Only explicit tool searches can consult raw evidence for clarification.
-        return RoutingDecision(sources=("raw",), topic=topic, unresolved_subject=True)
+        return RoutingDecision(sources=("raw",), topic=topic, unresolved_subject=True, ambiguous_names=ambiguous)
 
     # ---- co-reference resolution (D41a-A reverse — read from stack) ----
     coref_eid: str | None = None
     unresolved = not resolved and project_hint(parsed.text) is not None
-    if parsed.has_coreference and thread_id and not resolved and not unresolved:
+    person_topic = person_follow_up_topic(topic) if atom_only and not unresolved else None
+    if person_topic is not None and resolved:
+        # A second person can be an object ("What did she tell Dana?").
+        # Without any subject terms, an overview of Dana would be misleading.
+        if not topic_terms(replace(parsed, topic=person_topic)):
+            return RoutingDecision(sources=(), unresolved_subject=True)
+        person_topic = None
+    if person_topic is not None and not thread_id:
+        return RoutingDecision(sources=())
+    if (parsed.has_coreference or person_topic is not None) and thread_id and not resolved and not unresolved:
         # A timestamp tie can represent a comparison, not a choice. Never
         # pick the next subject by arbitrary storage or UUID order.
         recent = memory.list_active_entities(thread_id, limit=2)
         if recent and (len(recent) == 1 or recent[0].last_seen_at != recent[1].last_seen_at):
             coref_eid = recent[0].entity_id
+            if person_topic is not None:
+                # A topically similar fact, project or participant roster
+                # alone cannot establish who a pronoun refers to.
+                entity = memory.get_entity(coref_eid)
+                if recent[0].source != "query_mention" or entity is None or entity.entity_type not in HUMAN_TYPES:
+                    return RoutingDecision(sources=())
+                if context_entity_ids and coref_eid not in context_entity_ids:
+                    # A later turn without a roster must not revive the stale person.
+                    return RoutingDecision(sources=(), unresolved_subject=True)
+                topic = person_topic
+                contextual = True
             resolved.append(coref_eid)
-        elif needs_subject(parsed.text):
+        elif person_topic is not None or needs_subject(parsed.text):
             return RoutingDecision(sources=())
 
     # ---- choose sources ------------------------------------------------

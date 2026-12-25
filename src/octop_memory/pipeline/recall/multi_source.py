@@ -17,13 +17,14 @@ import logging
 import math
 import re
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.datetime import as_utc
+from octop_memory.domain.identity import HUMAN_TYPES
 from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import is_runtime_error
 from octop_memory.pipeline.recall.aggregate import (
@@ -75,10 +76,12 @@ def gather_candidates(
     per_source_limit: int = 10,
     sw: Stopwatch | None = None,
     entity_anchor_ids: Sequence[str] = (),
+    resolved_labels: Mapping[str, str] | None = None,
     prompt_scope: PromptScope | None = None,
     manual_context: dict[str, str] | None = None,
     min_token_coverage: float = 0.0,
     raw_scope: frozenset[str] = frozenset(),
+    ambiguous_names: tuple[str, ...] = (),
 ) -> list[RerankCandidate]:
     """Run each enabled source, collect ``RerankCandidate``s.
 
@@ -171,7 +174,12 @@ def gather_candidates(
             try:
                 atoms = with_deadline(
                     lambda: _gather_atoms(
-                        memory, parsed, limit=per_source_limit, anchor_ids=entity_anchor_ids, prompt_scope=prompt_scope
+                        memory,
+                        parsed,
+                        limit=per_source_limit,
+                        anchor_ids=entity_anchor_ids,
+                        resolved_labels=resolved_labels,
+                        prompt_scope=prompt_scope,
                     ),
                     stage="atom",
                     budget_ms=atom_budget,
@@ -195,6 +203,7 @@ def gather_candidates(
                         parsed,
                         limit=per_source_limit * 2,
                         owner=owner,
+                        ambiguous_names=ambiguous_names,
                         scope=raw_scope,
                         hidden=frozenset(raw_seen_ids),
                         deadline=deadline,
@@ -293,7 +302,12 @@ def gather_candidates(
             try:
                 vector_atoms = vector_with_deadline(
                     partial(
-                        _gather_vector_atoms, memory, vector_query, limit=per_source_limit, anchor_ids=entity_anchor_ids
+                        _gather_vector_atoms,
+                        memory,
+                        vector_query,
+                        limit=per_source_limit,
+                        anchor_ids=entity_anchor_ids,
+                        resolved_labels=resolved_labels,
                     ),
                     budget_ms=vector_budget,
                 )
@@ -367,6 +381,7 @@ def _gather_atoms(
     *,
     limit: int,
     anchor_ids: Sequence[str] = (),
+    resolved_labels: Mapping[str, str] | None = None,
     prompt_scope: PromptScope | None = None,
 ) -> list[AtomCard]:
     """Score topical matches before truncating the entity and global pools."""
@@ -438,7 +453,7 @@ def _gather_atoms(
         global_hits = memory.search_atom_terms(missing, start=start, end=end, limit=limit)
     else:
         global_hits = search(())
-    allowed = _scoped_atom_ids(memory, [*global_hits, *local_hits], anchor_ids, lookup)
+    allowed = _scoped_atom_ids(memory, [*global_hits, *local_hits], anchor_ids, lookup, resolved_labels)
     if relation:
         allowed.intersection_update(
             _relation_hits(memory, [*global_hits, *local_hits], parsed.text, subject, anchor_ids)
@@ -489,11 +504,12 @@ def _scoped_atom_ids(
     hits: Sequence[AtomCard],
     anchor_ids: Sequence[str],
     lookup: FieldLookup | None,
+    resolved_labels: Mapping[str, str] | None,
 ) -> set[str]:
     from octop_memory.pipeline.recall.names import mention_owners, mentions
 
     allowed: set[str] = set()
-    inspect: dict[str, tuple[bool, list[str]]] = {}
+    inspect: dict[str, tuple[AtomCard, list[str]]] = {}
     for aid, atom in {a.id: a for a in hits}.items():
         local = atom.entity_id in anchor_ids
         if local and not lookup:
@@ -501,22 +517,58 @@ def _scoped_atom_ids(
             continue
         evidence = lookup.evidence(atom.assertion) if lookup else (atom.assertion + " / " + atom.verbatim_quote,)
         if evidence:
-            inspect[aid] = (local, [normalize_alias(clause) for clause in evidence])
+            inspect[aid] = (atom, [normalize_alias(clause) for clause in evidence])
 
     if not inspect:
         return allowed
-    owners = mention_owners(memory, [c for _, clauses in inspect.values() for c in clauses])
-    anchor_types = set()
-    if lookup and any(e.id not in anchor_ids for matches in owners.values() for e in matches):
-        anchor_types = {entity.entity_type for eid in anchor_ids if (entity := memory.get_entity(eid)) is not None}
+    anchor_types: set[str] = set()
+    person_labels: dict[str, str] = {}
+    if lookup:
+        for eid in anchor_ids:
+            entity = memory.get_entity(eid)
+            if entity is None:
+                continue
+            anchor_types.add(entity.entity_type)
+            if entity.entity_type in HUMAN_TYPES:
+                # A different person's contact can sit in a User fact and vice versa.
+                anchor_types.update(HUMAN_TYPES)
+                if resolved_labels is not None:
+                    # A resolved follow-up can carry an ID without repeating the name.
+                    person_labels[eid] = resolved_labels.get(eid, normalize_alias(entity.canonical_name))
 
-    for aid, (local, clauses) in inspect.items():
+    texts = [c for _, clauses in inspect.values() for c in clauses]
+    contacts: dict[str, tuple[str, ...]] = {}
+    if lookup and anchor_types & HUMAN_TYPES:
+        for aid, (atom, _) in inspect.items():
+            if contact_clauses := lookup.contact_clauses(atom.assertion):
+                contacts[aid] = contact_clauses
+                texts.append(normalize_alias(atom.assertion))
+    owners = mention_owners(memory, texts)
+
+    for aid, (atom, clauses) in inspect.items():
+        owner_id = atom.entity_id
         names = [name for clause in clauses for _, _, name in mentions(clause, owners)]
+        # The entire Atom is displayed. Other contact values can disqualify
+        # it but must never establish a connection to the queried person.
+        checked = set(names)
+        for part in contacts.get(aid, ()):
+            people = [name for _, _, name in mentions(normalize_alias(part), owners)]
+            if not any(e.entity_type in HUMAN_TYPES for name in people for e in owners[name]):
+                # "Li, phone: ..." can split the owner from the value.
+                checked.update(name for _, _, name in mentions(normalize_alias(atom.assertion), owners))
+                break
+            checked.update(people)
+        # Exempt the exact name already resolved for this fact's owner. Keep
+        # checking other people in the clause, including other shared aliases.
         if anchor_types and any(
-            e.entity_type in anchor_types and e.id not in anchor_ids for name in names for e in owners[name]
+            e.entity_type in anchor_types
+            and e.id not in anchor_ids
+            and not (e.entity_type in HUMAN_TYPES and name == person_labels.get(owner_id))
+            for name in checked
+            for e in owners[name]
         ):
             continue
-        if local or any(len(owners[name]) == 1 and owners[name][0].id in anchor_ids for name in names):
+        if owner_id in anchor_ids or any(len(owners[name]) == 1 and owners[name][0].id in anchor_ids for name in names):
             allowed.add(aid)
     return allowed
 
@@ -548,6 +600,10 @@ def _owner_pattern(memory: Memory, owner: str, deadline: float) -> re.Pattern[st
     if entity:
         names.add(normalize_alias(entity.canonical_name))
         names.update(normalize_alias(name) for name in entity.aliases)
+    return _name_pattern(tuple(names))
+
+
+def _name_pattern(names: Sequence[str]) -> re.Pattern[str]:
     alternatives = "|".join(re.escape(name) for name in names if name)
     if not alternatives:
         return re.compile(r"(?!)")
@@ -605,6 +661,7 @@ def _raw_probes(
     hidden: frozenset[str],
     deadline: float,
     owner: str | None = None,
+    ambiguous_names: tuple[str, ...] = (),
 ) -> Iterator[_RawProbe]:
     """Publish one whole result list per probe, after owner resolution."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
@@ -615,9 +672,11 @@ def _raw_probes(
     if not terms:
         terms = topic_terms(replace(parsed, topic=None)) or (parsed.text,)
     named = parsed.topic is not None and parsed.topic != normalize_alias(parsed.text)
-    scoped_name = (
-        _owner_pattern(memory, owner, deadline) if owner and (refs or named or parsed.has_coreference) else None
-    )
+    # An unresolved name still constrains the quotation. Returning a
+    # different person's account of the same topic would hide the ambiguity.
+    scoped_name = _name_pattern(ambiguous_names) if ambiguous_names else None
+    if owner and (refs or named or parsed.has_coreference):
+        scoped_name = _owner_pattern(memory, owner, deadline)
     if aggregate:
         split = split_subjects(topic)
         focused = topic_terms(replace(parsed, topic=split))
@@ -804,6 +863,7 @@ def _gather_vector_atoms(
     *,
     limit: int,
     anchor_ids: Sequence[str] = (),
+    resolved_labels: Mapping[str, str] | None = None,
 ) -> list[AtomCard]:
     """Recall AtomCards via vector semantic search.
 
@@ -864,7 +924,7 @@ def _gather_vector_atoms(
         if not anchor_ids:
             atoms = [atom for atom in atoms if lookup.evidence(atom.assertion)]
         else:
-            allowed = _scoped_atom_ids(memory, atoms, anchor_ids, lookup)
+            allowed = _scoped_atom_ids(memory, atoms, anchor_ids, lookup, resolved_labels)
             atoms = [atom for atom in atoms if atom.id in allowed]
     return atoms[:limit]
 

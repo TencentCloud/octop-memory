@@ -33,6 +33,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Fixed
 
+- Keep account writes and duplicate detection scoped to one owner. Conflicting transcript speakers, ambiguous accounts and unsafe preference changes stay in review. Personal follow-ups and contact lookups check the resolved person.
 - Explicit history lookup keeps evidence from completed terms when another term times out. Search warns about incomplete results, including when there are no hits.
 - Aggregate questions give distinct supporting records priority. A deployment port alone no longer answers a request for elapsed minutes. Explicit raw search identifies known speakers in `role_hint`. Try `/history` and `/open 1` in [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval). The general recall benchmarks and trial now live there.
 

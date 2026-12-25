@@ -16,6 +16,7 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | AtomCard / L2 | Canonical fact; corrections append a successor and invalidate the old fact |
 | Episode / L2.5 | Event memory; absolute times use aware UTC |
 | Entity / EntityPage / L3 | Entity anchor / versioned, regenerable consolidated page |
+| User / Person | Account role in this namespace / other named person. Both can be human subjects. The author of an event can be different from the subject of its facts. |
 | journal / L4 | Business decisions and selected lifecycle records; not a log of every SQL operation |
 | root / branch / leaf | Organization-tree levels; leaves reference facts through atom_id |
 | source | Automatic prompts accept active Atoms, including semantic hits. Explicit search may include raw, page headlines and other configured sources |

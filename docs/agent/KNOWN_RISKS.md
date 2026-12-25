@@ -106,6 +106,14 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Retrieval quality and validation
 
+- A shared display name cannot prove identity. `merge_entity` moves facts but leaves the source
+  entity addressable. The historical store can contain multiple User rows. The application guard
+  detects them on lookup and does not guarantee uniqueness across racing first writes.
+- Human contact checks depend on recognized field expressions and known names. An implicit author
+  or a topic sharing a person's name can cause a missed match. Thread focus has no independent
+  verified sender mapping. Do not infer an account from a group chat or a first-person pronoun.
+- Waiting for ownership review can increase the queue. A choice must match the candidate's stored
+  role. A mistaken role can require rejection and an explicit corrected write.
 - Active Atom source coverage can exceed support in the displayed assertion. A session can contain unrelated turns.
   Audit regressed pairs, held-out histories and answer quality separately. Comparison questions may still require more evidence than the configured total or owner cap.
 - Calendar filters use the stored occurrence time, which can differ from the time of the described event.

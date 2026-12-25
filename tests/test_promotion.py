@@ -253,12 +253,12 @@ class TestCheckDuplicateCrossEntity:
         assert out.matched_atom_id == "atom-1"
         assert out.entity_id == "ent-1"
 
-    def test_cross_entity_exact_duplicate_detected(self, memory: Memory) -> None:
-        """A cross-entity exact duplicate is detected as merge, with entity_id
-        pointing at the entity that already has the atom."""
+    def test_identical_assertion_cannot_move_a_fact_between_accounts(self, memory: Memory) -> None:
+        """Distinct User rows may survive an import. Keep each owner's facts separate."""
         from octop_memory.types import Entity
 
-        memory.add_entity(Entity("ent-A", "User", "old user", [], 1, _now()))
+        memory.add_entity(Entity("ent-A", "User", "Alice", [], 1, _now()))
+        memory.add_entity(Entity("ent-B", "User", "Bob", [], 0, _now()))
         atom = AtomCard(
             id="atom-cross",
             entity_id="ent-A",  # exists under ent-A
@@ -278,9 +278,9 @@ class TestCheckDuplicateCrossEntity:
         # matches an atom under ent-A.
         c = _make_candidate(assertion="用户喜欢喝咖啡")
         out = check_duplicate(c, entity_id="ent-B", atom_lookup=memory)
-        assert out is not None and out.kind == "merge"
-        assert out.matched_atom_id == "atom-cross"
-        assert out.entity_id == "ent-A"  # points at the entity that already has the atom
+        assert out is None
+        same = check_duplicate(c, entity_id="ent-A", atom_lookup=memory)
+        assert same is not None and same.kind == "merge" and same.matched_atom_id == "atom-cross"
 
     def test_cross_entity_different_content_no_false_positive(self, memory: Memory) -> None:
         """Different content across entities should not produce a false positive."""
@@ -696,6 +696,7 @@ class TestPromotionWorker:
                 _make_candidate(
                     cid=f"c-{i}",
                     subject_name=f"S{i}",
+                    subject_entity_type="Person",  # independent people, not contradictory account identities
                     assertion=f"我叫S{i}",  # distinct assertions to avoid duplicate merge
                     raw_event_ids=[evs[0].id],
                     quote_event_id=evs[0].id,

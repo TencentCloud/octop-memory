@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.identity import GENERIC_USER_NAMES, transcript_speaker
 from octop_memory.domain.retention import extraction_evidence
 from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
 from octop_memory.pipeline.extractor.parser import (
@@ -97,16 +98,13 @@ def _speaker_type(candidate: Candidate, evidence: dict[str, RawEvent]) -> Candid
     if candidate.subject_entity_type != "User" or candidate.quote_event_id not in candidate.raw_event_ids:
         return candidate
     quote = evidence.get(candidate.quote_event_id)
-    if not quote or quote.event_type != "user_message" or candidate.verbatim_quote not in quote.content:
+    if not quote or not candidate.verbatim_quote.strip() or candidate.verbatim_quote not in quote.content:
         return candidate
     name = normalize_alias(candidate.subject_name)
-    if name in {"", "user", "i", "me", "myself", "用户", "我", "本人"}:
+    if not name or name in GENERIC_USER_NAMES:
         return candidate
-    speaker = quote.payload.get("speaker")
-    if not isinstance(speaker, dict) or speaker.get("entity_type") != "Person":
-        return candidate
-    raw_name = speaker.get("name")
-    if not isinstance(raw_name, str) or normalize_alias(raw_name) != name:
+    speaker = transcript_speaker(quote)
+    if not speaker or speaker["entity_type"] != "Person" or normalize_alias(speaker["name"]) != name:
         return candidate
     for ref in candidate.raw_event_ids:
         event = evidence.get(ref)
@@ -124,20 +122,21 @@ def _speaker_type(candidate: Candidate, evidence: dict[str, RawEvent]) -> Candid
 def _serialize_events_for_prompt(events: list[RawEvent]) -> str:
     """Render raw events as compact JSON for prompt embedding.
 
-    We deliberately pick the small subset of fields the prompt cares about
-    (event_id / event_type / content / timestamp / session_id). Including
-    the full payload would burn tokens on data the LLM doesn't need.
+    Project only verified speaker fields. Keep the rest of the host's
+    payload, including external identifiers, outside the model prompt.
     """
-    payload = [
-        {
+    payload: list[dict[str, object]] = []
+    for e in events:
+        row: dict[str, object] = {
             "event_id": e.id,
             "event_type": e.event_type,
             "content": e.content,
             "timestamp": e.timestamp.isoformat(),
             "session_id": e.session_id,
         }
-        for e in events
-    ]
+        if speaker := transcript_speaker(e):
+            row["speaker"] = speaker
+        payload.append(row)
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -158,6 +157,8 @@ def _chunk_events(
     current_chars = 0
     for event in events:
         cost = len(event.content) + _EVENT_OVERHEAD_CHARS
+        if speaker := transcript_speaker(event):
+            cost += len(json.dumps({"speaker": speaker}, ensure_ascii=False, indent=2))
         if current and (len(current) >= max_events or current_chars + cost > max_chars):
             batches.append(current)
             current = []

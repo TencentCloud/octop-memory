@@ -127,6 +127,27 @@ def needs_subject(query: str) -> bool:
     return bool(_FOLLOW_UP.search(query))
 
 
+# Only a leading personal subject or possessive can request a person from
+# the previous turn. In particular, 其他 and object pronouns in "I asked
+# her" must not turn an ordinary topic into a lookup of the last person.
+_PERSON_FOLLOW_UP = re.compile(
+    r"^(?:请问|那么?)?\s*[他她](?!们|人)"
+    r"|^(?:(?:what|which|where|when|why|who|how)(?: [a-z-]+){0,3}? )?"
+    r"(?:does|did|is|was|has|had|can|could|will|would) (he|she)\b"
+    r"|^(?:(?:what|which|where|who|when|how)(?: is| was| are| were| about|['\u2019]s)? )?(his|her)\b",
+    re.I,
+)
+
+
+def person_follow_up_topic(query: str) -> str | None:
+    """Strip a singular pronoun for field lookups on an already identified person."""
+    match = _PERSON_FOLLOW_UP.match(query)
+    if not match:
+        return None
+    prefix = query[: match.start(match.lastindex or 0)]
+    return (prefix + query[match.end() :].lstrip()).strip()
+
+
 def local_only(query: str) -> bool:
     return bool(_LOCAL_ONLY.search(query) or _INLINE_VALUE.search(query))
 

@@ -95,7 +95,7 @@ def project_hint(query: str) -> str | None:
 
 def resolve_mentions(
     memory: Memory, query: str, *, context_entity_ids: tuple[str, ...] = ()
-) -> tuple[dict[str, str], str, bool, bool]:
+) -> tuple[dict[str, str], str, tuple[str, ...], bool]:
     """Resolve names, reporting unresolved ambiguity and any use of trusted context.
 
     A host may identify participants by stored ID. Only an exact, unique
@@ -106,7 +106,7 @@ def resolve_mentions(
     owners = mention_owners(memory, [text])
     labels: dict[str, str] = {}
     residual = list(text)
-    ambiguous = False
+    ambiguous: list[str] = []
     contextual = False
     context = set(context_entity_ids)
     for start, end, name in mentions(text, owners):
@@ -117,6 +117,6 @@ def resolve_mentions(
         if len(matches) == 1:
             labels[matches[0].id] = name
         else:
-            ambiguous = True
+            ambiguous.append(name)
         residual[start:end] = " " * (end - start)
-    return labels, "".join(residual), ambiguous, contextual
+    return labels, "".join(residual), tuple(dict.fromkeys(ambiguous)), contextual

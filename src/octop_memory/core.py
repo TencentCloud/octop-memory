@@ -679,12 +679,23 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         self, fact: CodexFact, event: RawEvent, slot: str, caller: str, review_model: str | None, explicit: bool
     ) -> Candidate:
         from octop_memory.pipeline.promotion import PromotionWorker
+        from octop_memory.pipeline.promotion.checks import check_entity
 
         labels = {k: getattr(fact, k).strip() for k in ("scope", "aspect", "value")}
         if any(len(label) > 160 for label in labels.values()):
             raise ValueError("fact labels must be at most 160 characters")
         candidate = self._quote_candidate(fact, event, slot, "host-facts/v2", review_model)
         candidate.payload.update(labels)
+        # Reconciliation can append evidence or replace an Atom before the
+        # normal promotion worker runs. Check ownership before either write.
+        account_id = None
+        if candidate.subject_entity_type == "User":
+            owner = check_entity(candidate, resolver=self)
+            if owner.kind == "needs_review":
+                candidate.promotion_reason = owner.reason
+                self.add_candidate(candidate)
+                return candidate
+            account_id = owner.entity_id
         records = self._codex_fact_targets(caller)
         choices = codex_review.related(records, [event.content])
         norm = codex_review.normalized
@@ -707,6 +718,14 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             original = self.get_candidate(target["candidate_id"])
             atom = self.get_atom(target["atom_id"]) if target["atom_id"] else None
             assert original is not None
+            if "User" in (candidate.subject_entity_type, original.subject_entity_type) and (
+                candidate.subject_entity_type != original.subject_entity_type
+                or (atom is not None and atom.entity_id != account_id)
+                or (atom is None and check_entity(original, resolver=self).kind == "needs_review")
+            ):
+                candidate.promotion_reason = "ambiguous account: previous evidence has a different or unresolved owner"
+                self.add_candidate(candidate)
+                return candidate
             known_slot = bool(target["scope"] and target["aspect"])
             matches_scope = not known_slot or target in same_slot
             old_value = norm(target["value"] or "")
@@ -866,8 +885,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     def find_atom_by_signature(self, sig: str) -> AtomCard | None:
         """Find the first non-deprecated atom globally whose assertion signature matches ``sig``.
 
-        Delegates to the backend's ``find_atom_by_signature`` implementation;
-        used for exact cross-entity duplicate detection (check_duplicate step 2).
+        This global lookup does not establish that two facts have the same owner.
         """
         return self._backend.find_atom_by_signature(sig)
 
@@ -966,8 +984,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         promotion so recall, FTS, and the memory tree stay consistent.
 
         Pass ``entity_id`` to attach to an existing topic, or ``entity_name``
-        (+ ``entity_type``) to resolve-or-create one. User-type entities
-        remain a singleton.
+        (+ ``entity_type``) to resolve-or-create one. Pass an explicit ID
+        if the stored account is ambiguous or its name conflicts.
 
         Returns ``(atom, entity, created_entity)``.
         """
@@ -2381,6 +2399,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         alias, then canonical name; create a new entity when nothing matches.
         """
         from octop_memory.domain.alias import normalize_alias
+        from octop_memory.domain.identity import account_owner
 
         if entity_id:
             entity = self.get_entity(entity_id)
@@ -2392,10 +2411,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         if not name:
             raise ValueError("entity_id or entity_name is required")
 
-        if entity_type == "User":
-            existing_users = self.list_entities(entity_type="User", limit=1)
-            if existing_users:
-                return existing_users[0], False
+        if entity_type == "User" and (account := account_owner(self, name, inferred=False)) is not None:
+            return account, False
 
         normalized = normalize_alias(name)
         owners = [e for e in self.match_entity_names([normalized]).get(normalized, []) if e.entity_type == entity_type]

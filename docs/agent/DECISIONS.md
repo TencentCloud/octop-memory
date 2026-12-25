@@ -521,3 +521,18 @@ use dialogue retrieval.
 No new browser capture, embedding calls, automatic sources, storage tables or writes.
 A role on a snapshot describes its recorder. It conveys no approval or evidence of a completed
 action. Compare site mixing, requested-label visibility and readback cost separately from QA.
+
+## ADR-063: Separate the account role, speaker and fact owner (local implementation)
+
+The storage contract uses User for a namespace's account and Person for another human. A transcript
+can contain several speakers, each recorded as a user message. Collapsing both types by display name
+would transfer unrelated facts and change the meaning of existing preferences and exports.
+
+Keep both storage values. Apply one account resolver to implicit writes. Trust a typed speaker
+for attribution only with supporting evidence. Leave unclear ownership for review and deduplicate
+within one owner. A personal follow-up may use a unique, explicit human mention in its thread.
+An optional roster still disambiguates only a single matching name.
+
+This favors missed recall and extra review over attaching a claim to the wrong owner. Existing
+collisions remain visible. Revisit a single person identity plus namespace roles after stable host
+identity bindings, reversible migration and legacy readers can be verified together.

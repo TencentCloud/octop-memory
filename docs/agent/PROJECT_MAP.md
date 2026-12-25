@@ -295,7 +295,7 @@ Absolute event times use aware UTC.
 
 ### Extraction and durable progress
 
-Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.6 and Episode v2 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
+Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.7 and Episode v2 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
 
 `CandidateExtractor` in `pipeline/extractor/__init__.py` has no persistence side effects.
 Defaults split at **100 events** and **20,000 estimated characters**: body length plus 200 characters per event,
@@ -397,6 +397,18 @@ A host can supply a verified `payload.speaker` mapping with `entity_type="Person
 can refine an explicit, matching named User subject to Person only when the quoted event is cited, the
 literal quote occurs in it, and the cited speaker evidence agrees. It does not infer speakers from text,
 rename owners, or repair historical Atoms.
+
+`domain/identity.py` defines human roles, the account lookup and the two speaker fields accepted by
+Candidate v2.7. `user_message` describes an input channel. A trusted speaker identifies the author.
+`Candidate.subject_entity_type` describes the proposed owner. These can differ. A second User, a new
+unverified alias for a named account or a conflicting Person quote stops automatic account assignment.
+The promotion worker, stale fallback and Codex preference reconciliation recheck identity before mutation.
+Exact duplicate matching stays within the chosen owner. A manual ID selects the owner of this fact only.
+
+On automatic recall a singular personal pronoun requires a unique, explicit human focus in the same
+thread. Topical hits cannot set that focus. Contact checks treat both roles as people, retaining
+disambiguated names only on their own facts. Explicit memory search can still consult historical quotes
+under raw policy. If a shared name is unresolved the displayed passage must mention it. See ADR-063.
 
 ### Runtime error isolation
 

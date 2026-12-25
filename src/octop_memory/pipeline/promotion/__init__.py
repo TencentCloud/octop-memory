@@ -24,11 +24,12 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
 from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.identity import GENERIC_USER_NAMES
 from octop_memory.pipeline.promotion.checks import (
     LLMEscalationHook,
     PromotionOutcome,
@@ -274,18 +275,40 @@ class PromotionWorker:
         if candidate.status == "conflict" and (target_id := candidate.payload.get("codex_target")):
             with self._memory.backend.transaction():
                 target_atom = self._memory.get_atom(target_id)
+                if target_atom and target_atom.deprecated_at is not None:
+                    raise ValueError("the referenced memory has since changed")
+                if target_atom and selected_id and selected_id != target_atom.entity_id:
+                    raise ValueError("selected entity does not own the referenced memory")
+                previous = self._memory.get_candidate(target_atom.candidate_id if target_atom else target_id)
+                if (
+                    previous
+                    and previous.subject_entity_type != candidate.subject_entity_type
+                    and "User" in (previous.subject_entity_type, candidate.subject_entity_type)
+                ):
+                    raise ValueError("the referenced fact has a different account role")
+                if candidate.subject_entity_type == "User":
+                    resolution = check_entity(candidate, resolver=self._memory)
+                    if not selected_id and resolution.kind == "needs_review":
+                        # Retain the conflict and its link. A later explicit choice can resolve it.
+                        return CandidateDecision(candidate_id=candidate.id, outcome=resolution)
+                    if target_atom:
+                        owner = self._memory.get_entity(target_atom.entity_id)
+                        if (
+                            not owner
+                            or owner.entity_type != "User"
+                            or (selected_id or resolution.entity_id) != owner.id
+                        ):
+                            raise ValueError("the referenced memory has a different owner")
                 if target_atom:
-                    if target_atom.deprecated_at is not None:
-                        raise ValueError("the referenced memory has since changed")
                     return self.replace_from_evidence(candidate, target_atom, actor="user")
-                if not self._memory.backend.retire_codex_draft(target_id, candidate.id):
+                # Retire a draft only if the new fact actually took its place.
+                payload = {key: value for key, value in candidate.payload.items() if key != "codex_target"}
+                result = self._approve_one(replace(candidate, payload=payload), selected_id=selected_id)
+                if result.outcome.kind in ("promote", "merge") and not self._memory.backend.retire_codex_draft(
+                    target_id, candidate.id
+                ):
                     raise ValueError("the referenced draft has since changed")
-                # The reviewer approves the new draft in the same transaction.
-                candidate.payload.pop("codex_target")
-                try:
-                    return self._approve_one(candidate, selected_id=selected_id)
-                finally:
-                    candidate.payload["codex_target"] = target_id
+                return result
         entity_outcome = check_entity(candidate, resolver=self._memory)
         target_id = selected_id or candidate.target_entity_id
         target = self._memory.get_entity(target_id) if target_id else None
@@ -305,6 +328,9 @@ class PromotionWorker:
             )
         ):
             entity_id = target.id
+            if selected_id and candidate.subject_entity_type == "User" and entity_outcome.kind == "needs_review":
+                # Choosing an owner for a fact does not confirm a proposed account alias.
+                candidate = replace(candidate, subject_name=target.canonical_name)
         elif entity_outcome.kind == "needs_review":
             return self._apply_needs_review(candidate, entity_outcome)
         elif entity_outcome.entity_id is not None:
@@ -613,10 +639,6 @@ class PromotionWorker:
             )
         )
 
-    # Generic placeholder names that should be replaced by a real name
-    # when the user later reveals their actual name.
-    _GENERIC_USER_NAMES = frozenset({"user", "the user", "用户", "我", "i"})
-
     def _upgrade_user_canonical_name(
         self,
         *,
@@ -638,9 +660,9 @@ class PromotionWorker:
         # Only upgrade if the current name is a known generic placeholder
         # and the new name looks like a real name (not also a placeholder).
         if (
-            current.lower() in self._GENERIC_USER_NAMES
+            normalize_alias(current) in GENERIC_USER_NAMES
             and new_name
-            and new_name.lower() not in self._GENERIC_USER_NAMES
+            and normalize_alias(new_name) not in GENERIC_USER_NAMES
             and current.lower() != new_name.lower()
         ):
             self._memory.update_entity_canonical_name(entity_id, new_name)
