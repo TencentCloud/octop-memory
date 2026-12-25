@@ -147,6 +147,16 @@ class TestDiversifyAndBudget:
 
 
 class TestCacheIntegration:
+    def test_cached_recall_respects_smaller_token_budget(self, seeded: tuple[Memory, dict[str, str]]) -> None:
+        mem, _ = seeded
+        cache = RecallCache(ttl_seconds=60.0)
+        initial = recall_for_prompt(mem, "Hermes Postgres", thread_id="t", cache=cache, now=_NOW)
+        assert initial.snippets
+        limited = recall_for_prompt(mem, "Hermes Postgres", thread_id="t", cache=cache, total_budget_tokens=1, now=_NOW)
+        fresh = recall_for_prompt(mem, "Hermes Postgres", thread_id="t", total_budget_tokens=1, now=_NOW)
+        assert not fresh.snippets
+        assert limited.snippets == fresh.snippets
+
     def test_second_call_hits_cache(self, seeded: tuple[Memory, dict[str, str]]) -> None:
         mem, _ = seeded
         cache = RecallCache(ttl_seconds=60.0)
