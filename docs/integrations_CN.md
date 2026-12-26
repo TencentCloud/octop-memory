@@ -296,7 +296,7 @@ Codex 安装器还会通过 Streamable HTTP MCP 开放 `memory_get` 和 `memory_
 
 记忆概览显示最近一轮 Codex 复核的进度，包括原文已上报、复核续轮结束时未收到候选，以及实际提交的候选数量。旧版 hook 上报的原文和候选也能显示。确认一轮结束且没有候选，需要新版 hook 的完成回执。服务端提取保留独立的时间和结果。
 
-各终端目录、`config.json` 形状，以及可以整页交给助手的说明，见 [plugins/harness/README.md](../plugins/harness/README.md) 和 [AI-SETUP.md](../plugins/harness/AI-SETUP.md)。
+各终端目录、`config.json` 形状，以及可以整页交给助手的说明，见 [plugins/harness/README_CN.md](../plugins/harness/README_CN.md) 和 [AI-SETUP.md](../plugins/harness/AI-SETUP.md)。
 
 ## OpenClaw
 
