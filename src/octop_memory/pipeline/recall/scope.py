@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.pipeline.recall.names import project_hint
@@ -214,6 +216,55 @@ def _conflict(query: str) -> tuple[re.Pattern[str], re.Pattern[str]] | None:
 
 def _environments(text: str) -> set[int]:
     return {i for i, pattern in enumerate(_ENVIRONMENTS) if pattern.search(text)}
+
+
+# Relative vector scores cannot distinguish two appointments with different
+# doctors. Require a competing value in the same slot, not a missing word.
+_MULTI = re.compile(
+    r"[,;\uff1b，、/]|\b(?:and|or|both|than|either|versus|vs|between|compare[ds]?|with|including|alongside)\b"
+    r"|和|或|以及|比较|对比|同时|分别",
+    re.I,
+)
+_TITLED = re.compile(
+    r"(?<!\w)(?i:(dr|mr|ms|mrs|prof|doctor|professor|at|as))\.?\s+(?:(?i:an?)\s+)?"
+    r"([A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+){0,3})\b"
+)
+_MEASURED = re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\u2010\u2013]\s*([a-z]+)\s+([a-z]+)\b", re.I)
+
+
+def competing_target(query: str, assertions: Sequence[str]) -> bool:
+    """Abstain on a single unresolved target contradicted by the displayed set."""
+    if not assertions or len(query) > 512 or _MULTI.search(query):
+        return False
+    measurements = _MEASURED.findall(query.casefold())
+    names = _TITLED.findall(query)
+    if len(measurements) + len(names) != 1:
+        return False
+    # Do not reject a transliteration or a translated qualifier.
+    if any(re.search(r"[^\W\d_a-zA-Z\u00c0-\u024f]", a) for a in assertions):
+        return False
+    if measurements:
+        number, unit, noun = measurements[0]
+        # Another expression of the requested quantity could be a match.
+        requested = Decimal(number)
+        if any(Decimal(n) == requested for a in assertions for n in re.findall(r"\d+(?:\.\d+)?", a)):
+            return False
+        return any((u, obj) == (unit, noun) for a in assertions for _, u, obj in _MEASURED.findall(a.casefold()))
+    slot, name = names[0]
+    slot, parts = slot.casefold(), name.casefold().split()
+    if slot in {"at", "as"} and not re.search(r"\b(?:i|my|we|our)\b", query, re.I):
+        return False
+    if slot == "as":
+        if len(parts) < 2:
+            return False
+        parts = parts[-1:]
+    if _CALENDAR_WORDS.intersection(parts) or any(part in a.casefold() for a in assertions for part in parts):
+        return False
+    return any(
+        slot == other.casefold() and not _CALENDAR_WORDS.intersection(value.casefold().split())
+        for a in assertions
+        for other, value in _TITLED.findall(a)
+    )
 
 
 @dataclass(frozen=True)

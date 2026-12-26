@@ -18,6 +18,7 @@ from octop_memory.storage.driver_errors import vector_errors
 if TYPE_CHECKING:
     from octop_memory.storage.vector import EmbeddingProvider
     from octop_memory.storage.vector.chroma import ChromaVectorIndex
+    from octop_memory.storage.vector.onnx import OnnxReranker
     from octop_memory.types import AtomCard
 
 _log = logging.getLogger(__name__)
@@ -41,6 +42,8 @@ class ManagedEmbedding:
     provider: EmbeddingProvider
     min_similarity: float
     query_budget_ms: int
+    contextual_query: bool = False
+    reranker: OnnxReranker | None = None
 
     @classmethod
     def open(cls, source: object, config: dict[str, Any]) -> ManagedEmbedding:
@@ -62,6 +65,11 @@ class ManagedEmbedding:
             raise ValueError("embedding.timeout_seconds must be finite and positive")
         provider: EmbeddingProvider
         kind = config.get("provider", "openai")
+        if "pooling" in config and kind != "onnx":
+            raise ValueError("embedding.pooling requires local ONNX")
+        contextual = config.get("contextual_query", False)
+        if type(contextual) is not bool or (contextual and kind != "onnx"):
+            raise ValueError("embedding.contextual_query must be boolean and requires local ONNX when enabled")
         endpoint: object
         if kind == "onnx":
             from octop_memory.storage.vector.onnx import OnnxEmbeddingProvider
@@ -75,6 +83,7 @@ class ManagedEmbedding:
                 revision=str(config.get("revision", "1")),
                 query_prefix=config.get("query_prefix", ""),
                 document_prefix=config.get("document_prefix", ""),
+                pooling=config.get("pooling", "mean"),
             )
             provider = local
             endpoint = local.identity
@@ -90,6 +99,16 @@ class ManagedEmbedding:
             endpoint = base_url
         else:
             raise ValueError("embedding.provider must be openai or onnx")
+        reranker = None
+        if (settings := config.get("reranker")) is not None:
+            from octop_memory.storage.vector.onnx import OnnxReranker
+
+            if not isinstance(settings, dict) or set(settings) - {"model", "threads"}:
+                raise ValueError("embedding.reranker requires a local model and optional threads")
+            path = settings.get("model")
+            if not isinstance(path, str) or not path.strip():
+                raise ValueError("embedding.reranker.model must be a local ONNX model directory")
+            reranker = OnnxReranker(path, threads=settings.get("threads", 2))
         store = source.embedding_store_id(uuid.uuid4().hex)
         identity = json.dumps([store, endpoint, model, size, config.get("revision", "1")])
         index = ChromaVectorIndex(
@@ -100,7 +119,7 @@ class ManagedEmbedding:
         except BaseException:
             index.close()
             raise
-        return cls(source, index, provider, minimum, budget)
+        return cls(source, index, provider, minimum, budget, contextual, reranker)
 
     def publish(self, atom: AtomCard, vector: list[float]) -> bool:
         """Recheck the immutable Atom after inference and after publishing a derived record."""

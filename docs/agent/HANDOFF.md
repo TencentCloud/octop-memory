@@ -6,7 +6,22 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**Person roles and independent Topic links in [#139](https://github.com/TencentCloud/octop-memory/pull/139) (review, unreleased).**
+**Embedding recall and complementary facts (proposed on develop after [#139](https://github.com/TencentCloud/octop-memory/pull/139)).** ⚠️ Recall/write path change.
+A person or project hit can omit a requested second fact. Topic similarity can also
+supply an unrelated object. Recheck eligibility, use independent support after
+the first two results and fill free slots only for an unambiguous owner. Keep
+automatic evidence limited to eligible facts. Contextual ONNX queries and local
+reranking are opt-in. No schema, extraction or promotion policy change.
+
+For the standalone proposal, fixed-score replay against the prior local hybrid
+profile (Jina at 0.32, five results) covered all sources on 838 vs 835 of 1,527
+archived LoCoMo questions and 317 vs 314 of 470 answerable LongMemEval-S
+questions. Nonempty unanswerables fell from 28 to 25 of 30. Gains in full
+coverage were on development examples only. Verify held-out answer quality,
+latency and abstention before rollout. See TEST_MATRIX for both backends and
+the real Harness consumer. The proposal is independent of #140.
+
+**Person roles and independent Topic links in [#139](https://github.com/TencentCloud/octop-memory/pull/139) (merged into develop).**
 ⚠️ Recall/write path change. See ADR-064 and `TestPersonAndTopic`. Use `is_owner` to distinguish
 namesakes and filter participant-only rosters. Schema v4 adds per-Atom links and keeps v3 IDs.
 A disposable v3 database built by the previous PR head passed v4 read, edit, unlink, reopen and old

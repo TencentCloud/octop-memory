@@ -125,6 +125,12 @@ class _ReadPool:
 # Slow embedding connections must not consume the SQL reader slots.
 _READS = _ReadPool(16, "memory-lookup")
 _VECTORS = _ReadPool(4, "memory-vector")
+_RERANK = _ReadPool(2, "memory-rerank")
+
+
+def rerank_with_deadline[T](fn: Callable[[], T], budget_ms: int) -> T:
+    """Skip optional local scoring instead of queuing behind another request."""
+    return _RERANK.run(fn, "rerank", budget_ms, wait=False)
 
 
 def with_deadline[T](fn: Callable[[], T], *, stage: str, budget_ms: int) -> T:
@@ -185,5 +191,6 @@ __all__ = [
     "Stopwatch",
     "TimeoutExceededError",
     "collect_raw",
+    "rerank_with_deadline",
     "with_deadline",
 ]
