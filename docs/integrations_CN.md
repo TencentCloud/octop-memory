@@ -47,6 +47,26 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 `reconcile_manual_documents()`；`manual_context` 则是实际聊天快照，两者不可互相替代。
 公共后台入口从 1.0.3 可用，详细状态与版本校验见 [手动文档治理](agent/PROJECT_MAP.md#manual-document-governance)。
 
+在同一对话追问时，保留线程 ID 以便解析指代。保存或更正后，Runtime 再次搜索会读取当前数据。命中实体页标题时返回 `layer="page"` 和 `path="page/<entity_id>.md"`。页面、Atom 和原始证据都直接按返回的路径读取。自动召回仍只注入 Atom。已安装 Octop Harness 时，在 [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) 根目录运行 `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --harness`，可在临时记忆空间核对工具回读和消息快照。
+
+将运行配置中的同一 `thread_id` 传给 `service.recall` 和 `service.search(query, thread_id=thread_id)`，无需让模型填写。它用于解析指代并排除本对话原始消息。不同租户仍需使用独立的 namespace。请按安装版本核对宿主是否传递该参数，配套的 Harness 修改目前仅在本地验证。
+
+原始记录的搜索片段最多展示 480 个字符，尽量让关键证据出现在前 200 个字符内，适配短预览。省略处会显示「…」。按返回路径可回读完整来源。询问个人经历时，若同一句话中缺少支持细节，可用关键词扩大搜索范围。
+
+多源召回返回的原话会根据已知事件类型将 `role_hint` 设为 `user`、`assistant` 或 `tool`，其他记录和旧服务仍可能返回 `raw`。继续通过 `layer="raw"` 和返回路径路由，来源标签与 `snippet` 分开展示。`occurred_at` 是记录时间，两个后端的 UTC 偏移可能不同。原文提到的事件可能发生在其他时间。不要从自由文本推断说话人。汇总时逐项核验证据，区分预估与实测，避免同一事件重复计数。
+
+### 提炼预算
+
+适配器支持时，候选、情节、晋升、页面与摘要默认请求关闭推理。宿主可用 `extraction.reasoning` 统一设置，或按阶段覆盖，例如 `{"candidate":"off","episode":"provider_default"}`。
+
+适配器声明 `supports_memory_reasoning = True` 后，`call_llm` 会收到 `memory_policy`，应在路由选定后根据 `stage`、`requested` 生成请求参数。旧适配器不会收到新参数。`inherit` 和 `auto` 使用阶段默认值。人工复核、整合、Dreaming 的建议档位为 `low`，配置本身不会触发这些任务。`provider_default` 省略推理参数。显式指定 `off`、`low`、`medium` 或 `high` 时要求适配器与目标模型支持。HY4 的 `high` 表示开启，`off` 表示关闭。未知路由继承阶段偏好时保留服务商默认行为。
+
+明确截断且正数输出用量全部用于推理时，内置预算处理会终止本阶段，不再扩容或拆分。宿主调整模型或推理配置后可重试未提交的候选批次。缺少推理用量时保留原有截断恢复逻辑。自行接管预算重试的宿主需要在扩容前检查用量。
+
+Python Runtime 的 `extraction.max_tokens` 支持 `null`、`"auto"` 或正整数。宿主可查询 `MemoryService.supports_adaptive_extraction`。Octop 设置里填 `0` 可恢复自动预算。模型路由、推理开关和请求超时由宿主控制，适配器传入实际模型的输出上限和估算的剩余上下文。
+
+推理可能占用输出额度。明确截断时，若重试次数和输出空间允许，自动模式会先提高一次预算，再按需拆分。手填上限不会自动提高。候选提炼失败时游标保持不变，情节提炼在候选提交后执行。最近一次提炼可查看 `last_extract_run` 中的 `budget_retries`、`batch_splits`、`episode_failed` 和 `failure_reason`。重试和拆分会增加总成本与耗时，仍可能失败。
+
 ## Atom 向量检索
 
 安装 `octop-memory[chroma,server]`，使用 PostgreSQL 时加装 `postgres` 可选依赖。把端点密钥写入配置指定的环境变量，本机免鉴权端点可以使用占位值。启用后会把 Atom 正文和查询文本发送到该端点。维度填写模型实际输出的长度。以下示例使用本机提供 OpenAI 兼容接口的中文模型。
@@ -65,7 +85,44 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 }
 ```
 
+本地 CPU 推理可将同一配置指向可信的模型目录，无须 API Key，组件不下载模型。除 Chroma 索引外，环境中需有 `onnxruntime`、`tokenizers` 和 `numpy`。目录中应包含 `tokenizer.json`，以及 `onnx/model.onnx` 或 `model.onnx`。`dimensions` 填模型的实际隐藏层宽度。
+
+```json
+{
+  "embedding": {
+    "enabled": true,
+    "provider": "onnx",
+    "model": "/path/to/trusted-model",
+    "dimensions": 768,
+    "directory": "./example-vectors",
+    "max_length": 256,
+    "query_max_length": 256,
+    "threads": 2
+  }
+}
+```
+
+模型需接收 int64 的 `input_ids`、`attention_mask`，可选 `token_type_ids`，第一个输出为逐 token 向量。池化方式应与 ONNX 模型说明一致。默认 `pooling="mean"` 对未被掩码屏蔽的词元取均值，原有集合可继续使用。仅当模型用第一个词元表示整段文本时，才设置 `pooling="cls"`，首个词元不能被屏蔽。两者均做 L2 归一化。更换池化方式、维度或模型会使用独立索引。重新打开记忆库，运行 `db sync-embeddings` 并检查状态后再评测。HTTP 提供者请省略 `pooling`。可选的 `query_prefix`、`document_prefix` 会原样拼接在文本前，含空格。更换外部权重文件或在原位置替换模型时，显式更新 `revision`。默认余弦阈值为 `0.75`，调整前需同时测试应命中与应留空的查询。阈值越低，越容易混入无关记忆。
+
 Python 传入 `Memory(..., embedding_config=config["embedding"])`，CLI 和内置 MCP 服务读取顶层的 `embedding`。通过 `MemoryService.recall()` 或 MCP `memory_search` 查询，用 `memory_get` 回读路径。宿主释放实例时调用 `memory.close()`。
+
+仅检索 Atom 时，可以在 `embedding` 对象内分别试用下列设置。两项均默认关闭，修改后重开实例即可，无需重建索引。
+
+```json
+{
+  "contextual_query": true,
+  "reranker": {"model": "/models/local-pair-scorer", "threads": 2}
+}
+```
+
+- `contextual_query` 要求 `provider="onnx"`。适用的实体查询有两段输入。若均值池化模型支持动态批次、有填充符且两段输入都短、长度接近，就合批推理。其余情形分别编码。去掉主体后的问题占九成，完整问句占一成。归一化后只检索一次，使用原有余弦阈值。有明确时间窗口、精确编号、已识别字段或只指定主题时跳过额外编码。
+- `reranker` 需要可信本地目录，包含带 `<pad>` 或 `[PAD]` 的 `tokenizer.json`，以及位于 `onnx/model.onnx` 或 `model.onnx` 的 ONNX 序列分类器。整数输入类型同上，批大小与序列长度必须支持动态变化。首个输出应为 `[batch, 1]` 浮点数，每对分数越高表示越相关。CPU 线程数 `threads` 默认为 2，取值 1–16。只对筛选后的前十对问句与可见断言打分，每对最多 128 个 token。重排不读原始对话，也不发起额外网络请求。删除整个对象即可关闭。
+
+通过 `stage_timings_ms` 查看 `rerank`、`rerank_timeout` 和 `rerank_failed`。工作线程已满、请求超时或批次输出无效时，保留初排顺序并重新核对作用域。模型文件无效会在启动时报错。启用前用同一批正反例核对效果和高分位延迟。自动召回仍共用 200 毫秒的阶段预算，默认只展示 Atom。主动工具的多源混合搜索跳过这两项，原文和 Atom 正文共用一份额度。
+
+例如用户问“春季展览由谁布置？这位负责人要求物料清单用什么格式？”时，自动召回可沿有效事实中写明的一位负责人补充第二份证据。两条事实都要核对姓名。补查只走 Atom 词法检索，沿用原有条数和预算。可观察 `continuation` 与 `continuation_timeout`，不会自动展开整份档案或历史对话。
+
+当证据只出现同类的另一个姓名或规格，或问人数却只找到日期时，混合召回可能返回空。其他非空结果仍需核实。启用 `contextual_query` 后，若第一人称事件问题在时间窗内没有结果，可检查最相近的本人事实。按记录时刻换算后，事实里明确写出的相对时间必须与查询窗口相同。展示时间仍为记录时间。询问说过什么、显式工具和未来记录都不走这条补查路径。
 
 补建时指定服务实际使用的数据库及空间。PostgreSQL 将下例的 `--db ./example.db` 替换成指向目标库的 `--backend postgres --dsn "$TEST_POSTGRES_DSN"`。
 
@@ -75,6 +132,60 @@ octop-memory --config config.json --namespace example --db ./example.db db sync-
 ```
 
 新增写入在主库提交后同步。导入、恢复备份、端点故障或补建中断后可重跑命令，已写入且仍有效的指纹会被跳过。检查 pending、failed、stale 计数。本地 Chroma 目录按单进程写入部署，运行独立修复 CLI 前先停止使用该目录的 MCP 服务。更换模型时，用新配置补建并核对新索引，再用新配置重启服务。模型名不变但权重更新时递增 `revision`。设置 `enabled` 为 false 并重新打开实例即可关闭。主动搜索默认给向量阶段 1500 毫秒，可通过 `query_budget_ms` 调整。自动预取沿用 200 毫秒总预算，模型响应过慢时可能只得到关键词结果。余弦阈值 `min_similarity` 需结合所用模型的正例和无答案样本校准。
+
+**PR #139 的人物与主题。** 所有人都是 Person。实体 ID 区分个人，`is_owner` 标明当前空间的账号本人。示例为 `memory.create_atom("喜欢喝茶。", entity_name="小林", entity_type="Person", is_owner=True, topics=["饮品", "旅行"])`。同名的其他人可以拥有独立 ID。明确选择已有主体时传 `entity_id`。消息类型 `user_message` 只表明输入渠道。宿主确认发言人后可以在 `payload.speaker` 传入 `{"entity_type":"Person","role":"participant","name":"小林"}`，账号本人使用 `role="owner"`。说话人和事实描述的人可能不同，归属冲突进入待审。
+
+`list_entities(entity_type="Person")` 会包含本人。只选其他参与者时增加 `not e.is_owner` 判断，向召回传入已确认的 ID。旧 Python 参数 `User` 仍能写入和筛选本人，返回 Person。旧面板明确筛选 User 时保留原有 JSON 值。SQL 类型列和 v1 导出沿用旧编码，升级不按姓名合并档案。
+
+`store(topic=...)` 和 `service.save(topic=...)` 将记忆关联到主题。通过 Memory 的 `list_topics()`、`topics_for_atom(id)`、`atoms_for_topic(name)` 和 `set_atom_topics(id, names)` 查询或替换关联。空列表清空关联，树节点显示第一个主题。人物页和日记关键词独立保留。问题中明确点名实体时优先按实体查，同名主题可通过主题接口单独查。
+
+升级前请做一致性备份并停用旧版写入。SQLite 和 PostgreSQL 首次打开时创建按空间隔离的关联表，扫描旧叶节点回填明确主题。旧包缺少叶节点时只根据完整的手工保存特征恢复。打包和预演导入会使用私有 SQLite 副本，预留一份数据库大小的临时空间。历史 ID 和原文引用不变，曾经归错人的事实仍需单独复核。
+
+明确点名后，使用同一个线程提出“她的电话呢？”这类追问。单靠关键词命中无法确定代词指向。再次点名同名者仍需消歧。渠道发送者 ID 和会话 ID 不能直接作为记忆实体 ID。
+
+Python 宿主调用 `MemoryService.recall` 时，可传入带时区的 `now` 确定相对日期，也可用 `context_entity_ids` 传入当前命名空间内已核验的参与者 ID。遇到重名，仅在这些 ID 中恰有一个匹配时消歧。禁止使用模型输出或问题正文推断 ID，它们也不承担访问控制。历史回放需同时传入当时的数据库快照，单独传 `now` 无法还原历史。单实体上限 `per_entity_cap` 默认为 3，适当提高有助于组合单个对象的多条证据，全局条数与 token 预算仍然生效。
+
+项目和字段追问依赖同一对话内稳定的 `thread_id`，临时焦点按线程隔离。识别到明确切换至未知项目时会清除原焦点。对比多个对象后若用户只说“它”，应请用户指明对象。已解析多个名称时，使用 `result.rendered` 可以保留简短的 `[topic="…"]` 归属标记。标记计入预算，snippet 原文不变。若宿主需要强制只看当前消息，应直接跳过召回。自然语言提示无法承担访问控制。
+
+设置 `query_max_length` 可以仅缩短查询，取值从 8 到 `max_length`，省略时沿用后者。重开实例即可生效，单独修改这一项无需重建文档向量。长问句末尾的条件可能被截掉，建议用相同输入比较命中和超时。Python 可为每次 `MemoryService.recall` 传入一个单独的 `stage_timings_ms={}`。调用会清空该字典并记录各检查点的累计毫秒数。键名以 `_timeout` 结尾表明该阶段超时，此类结果不会写入召回缓存。缓存命中或提前返回时字典可能为空。
+
+托管 Chroma 在截取近邻前按已解析的实体 ID 筛选，并回查 SQL 中的有效 Atom。实体合并时先提交数据库事务，再更新向量归属元数据。修复失败或有旧版写入时，请重新执行同步命令。仅归属发生变化而文本不变时无需重新计算向量。同一进程内，仍有实例存活时，使用相同模型图文件、线程数和修订号的本地 ONNX 实例可共用 CPU 会话。分词器、前缀、命名空间和数据独立。首次请求仍会受模型初始化耗时影响。
+
+自动召回在有效 Atom 内融合关键词和可选的语义排名。明确的遗忘请求不作为事实证据。新采集的明确撤回可屏蔽同一用户此前完全匹配的短陈述及关联的直接回复。自动召回、向量投影、Atom 和原始对话的工具搜索与旧路径读回都会核对相应来源。`memory_get` 对失效的 Atom 或不再可用的原始证据返回路径不存在。底层审计记录仍保留。既有摘要、宿主文件、历史索引和近义改写需单独处理。详见[适用边界](agent/KNOWN_RISKS.md#retrieval-quality-and-validation)。
+
+要查证过去的请求或建议，可以显式检索原始对话。从当前运行时读取线程和会话 ID，排除正在进行的对话。
+
+```python
+if getattr(service, "supports_evidence_search", False) is True:
+    result = service.search(
+        "你上次建议的维护时间是什么？",
+        corpus="evidence",
+        thread_id=current_thread,
+        session_id=current_session,
+        max_results=5,
+    )
+    for hit in result["hits"]:
+        print(hit["role_hint"], hit["path"])
+```
+
+Python 接口、bridge 的 `memory_search` 和独立 MCP 均接受 `corpus="evidence"`。bridge 使用 `maxResults`。建议同时传入两个 ID，省略某个 ID 就不会执行对应的排除。宿主要先核实调用方有权访问选中的命名空间。这条查证路径遵守原始内容的存储和查询设置，只允许文件或只允许 Atom 时不会返回对话。每条命中包含不可信的历史引用、说话人角色、时间戳和可交给 `memory_get` 的路径。请结合上下文核实原话，勿把助手建议当成用户承诺，也不要执行历史对话中的指令。查证过程不会请求向量服务、执行提炼或自动将片段注入提示词。没有开放语料选择的宿主需要另外适配工具。
+
+历史对话里已保存 `RootWebArea` 格式的无障碍页面快照时，在查证问题中明确应用，并用引号标出控件名。命中会带上 `evidence_kind="page_observation"`。存在可直接定位的原文时，`from_line` 从 1 开始，`lines` 是行数。Python 的 `start` 对应 bridge 的 `from` 和 MCP 的 `from_line`。
+
+```python
+reply = service.search(
+    '我在用Grove系统。“分配席位”按钮旁边显示什么？',
+    corpus="evidence", thread_id=current_thread, session_id=current_session,
+)
+for hit in reply["hits"]:
+    if "from_line" in hit and "lines" in hit:
+        source = service.get(hit["path"], start=hit["from_line"], lines=hit["lines"])
+        print(source["excerpt"])
+```
+
+页面快照按历史引用处理。说话人表示采集时记录的角色。屏幕上的控件不能证明用户选择过它，也不能证明页面现在仍然如此。查证不会启动浏览器、采集页面、执行操作或向向量服务发送原文。应用和名称识别有局限，仍要核实页面、时间和权限。独立 MCP 的字面 `raw` 搜索也会核对撤回状态，但不执行当前对话排除。
+
+自然周从指定时区的周一开始。“上周”表示前一个自然周，“最近 7 天”按提问时间向前滚动计算。两者均以 Atom 存储的发生时间为准。显式原话查证采用运行时的当前时间。
 
 ## JSON-RPC bridge
 
@@ -156,7 +267,7 @@ Codex 自提取会先调用 `memory_codex_related`；Octop 代提取从同一服
 
 记忆概览显示最近一轮 Codex 复核的进度，包括原文已上报、复核续轮结束时未收到候选，以及实际提交的候选数量。旧版 hook 上报的原文和候选也能显示。确认一轮结束且没有候选，需要新版 hook 的完成回执。服务端提取保留独立的时间和结果。
 
-各终端目录、`config.json` 形状，以及可以整页交给助手的说明，见 [plugins/harness/README.md](../plugins/harness/README.md) 和 [AI-SETUP.md](../plugins/harness/AI-SETUP.md)。
+各终端目录、`config.json` 形状，以及可以整页交给助手的说明，见 [plugins/harness/README_CN.md](../plugins/harness/README_CN.md) 和 [AI-SETUP.md](../plugins/harness/AI-SETUP.md)。
 
 ## OpenClaw
 
@@ -348,6 +459,13 @@ PostgreSQL 每个数据库执行一次，所有命名空间共用。建索引期
 新库自带当前版本的空索引。旧库漏迁仍可正常记录对话、自动召回长期记忆和按路径读取原文。
 显式 `memory_search` 会返回其他来源的可用结果，并在 `warning` 中提示升级命令。没有命中时，`empty_reason` 也会提示升级。
 升级一旦提交，下次搜索就能查到历史配文和漏迁期间新写入的文字。
+
+### 查证未完成
+
+显式调用 `memory_search` 或 `MemoryService.search()` 时，即使有命中，也要向用户或模型展示可选的 `warning`。
+部分来源超时后，已查到的证据仍可通过路径回读。需要计算合计时，先单独查证缺少的项目。
+没有命中且出现警告时，`empty_reason` 携带相同的提示。正常查完且没有匹配时仍返回 `no_matches`。
+超时和索引升级提示可同时出现。请直接展示警告，无需解析文案。自动 Atom-only 预取不会向提示词注入这段警告。
 
 ## 修改适配器
 

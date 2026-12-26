@@ -23,9 +23,13 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Literal
 
-from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.identity import GENERIC_USER_NAMES, transcript_speaker
+from octop_memory.domain.retention import extraction_evidence
+from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
 from octop_memory.pipeline.extractor.parser import (
     ExtractorParseError,
     ParseResult,
@@ -37,10 +41,11 @@ from octop_memory.pipeline.extractor.prompts import (
     render_retry_prompt,
 )
 from octop_memory.ports.llm import (
-    DEFAULT_EXTRACT_MAX_TOKENS,
     LLMClient,
     LLMClientError,
 )
+from octop_memory.ports.llm._protocol import is_output_limit
+from octop_memory.ports.llm.budget import ExtractionBudget, InputLimitError
 from octop_memory.types import Candidate, RawEvent
 
 logger = logging.getLogger(__name__)
@@ -83,23 +88,57 @@ class ExtractionResult:
     llm_calls: int = 0
 
 
+def _speaker_type(candidate: Candidate, evidence: dict[str, RawEvent]) -> Candidate:
+    """Correct a named participant mislabeled as the account owner.
+
+    A colon in message text or a model-suggested ID cannot establish a role.
+    Limit correction to a literal quote from the named Person. Never rename
+    the account, merge existing profiles or change generic "User".
+    """
+    if not candidate.subject_is_owner or candidate.quote_event_id not in candidate.raw_event_ids:
+        return candidate
+    quote = evidence.get(candidate.quote_event_id)
+    if not quote or not candidate.verbatim_quote.strip() or candidate.verbatim_quote not in quote.content:
+        return candidate
+    name = normalize_alias(candidate.subject_name)
+    if not name or name in GENERIC_USER_NAMES:
+        return candidate
+    speaker = transcript_speaker(quote)
+    if not speaker or speaker["role"] != "participant" or normalize_alias(speaker["name"]) != name:
+        return candidate
+    for ref in candidate.raw_event_ids:
+        event = evidence.get(ref)
+        if not event:
+            continue
+        other = event.payload.get("speaker")
+        if (
+            isinstance(other, dict)
+            and isinstance(other.get("name"), str)
+            and normalize_alias(other["name"]) == name
+            and (not (other_speaker := transcript_speaker(event)) or other_speaker["role"] != "participant")
+        ):
+            return candidate
+    return replace(candidate, subject_is_owner=False)
+
+
 def _serialize_events_for_prompt(events: list[RawEvent]) -> str:
     """Render raw events as compact JSON for prompt embedding.
 
-    We deliberately pick the small subset of fields the prompt cares about
-    (event_id / event_type / content / timestamp / session_id). Including
-    the full payload would burn tokens on data the LLM doesn't need.
+    Project only verified speaker fields. Keep the rest of the host's
+    payload, including external identifiers, outside the model prompt.
     """
-    payload = [
-        {
+    payload: list[dict[str, object]] = []
+    for e in events:
+        row: dict[str, object] = {
             "event_id": e.id,
             "event_type": e.event_type,
             "content": e.content,
             "timestamp": e.timestamp.isoformat(),
             "session_id": e.session_id,
         }
-        for e in events
-    ]
+        if speaker := transcript_speaker(e):
+            row["speaker"] = speaker
+        payload.append(row)
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -120,6 +159,8 @@ def _chunk_events(
     current_chars = 0
     for event in events:
         cost = len(event.content) + _EVENT_OVERHEAD_CHARS
+        if speaker := transcript_speaker(event):
+            cost += len(json.dumps({"speaker": speaker}, ensure_ascii=False, indent=2))
         if current and (len(current) >= max_events or current_chars + cost > max_chars):
             batches.append(current)
             current = []
@@ -171,7 +212,7 @@ class CandidateExtractor:
         extractor_version: str = EXTRACTOR_VERSION,
         max_retries: int = 1,
         temperature: float = 0.0,
-        max_tokens: int | None = DEFAULT_EXTRACT_MAX_TOKENS,
+        max_tokens: int | Literal["auto"] | None = None,
         max_events_per_batch: int = DEFAULT_MAX_EVENTS_PER_BATCH,
         max_chars_per_batch: int = DEFAULT_MAX_CHARS_PER_BATCH,
         keep_rules: str | None = None,
@@ -182,10 +223,9 @@ class CandidateExtractor:
         self._extractor_version = extractor_version
         self._max_retries = max_retries
         self._temperature = temperature
-        # ``None`` = caller left it unset (e.g. host config key absent) — fall
-        # back to the built-in budget so the default cap cannot be erased by
-        # an explicit ``None`` threaded down from a config layer.
-        self._max_tokens = DEFAULT_EXTRACT_MAX_TOKENS if max_tokens is None else max_tokens
+        self._max_tokens = None if max_tokens == "auto" else max_tokens
+        if self._max_tokens is not None and (isinstance(self._max_tokens, bool) or self._max_tokens <= 0):
+            raise ValueError("max_tokens must be a positive integer or auto")
         if max_events_per_batch < 1:
             raise ValueError("max_events_per_batch must be >= 1")
         if max_chars_per_batch < 1:
@@ -212,11 +252,7 @@ class CandidateExtractor:
         the batch crosses sessions (heavy-cadence extraction in M4) or
         when you want to override.
         """
-        events = [
-            event
-            for event in events
-            if not is_runtime_error(event) and not event.payload.get("manual_document_evidence")
-        ]
+        events = extraction_evidence(events)
         if not events:
             return ExtractionResult(candidates=[])
 
@@ -231,8 +267,8 @@ class CandidateExtractor:
             max_events=self._max_events_per_batch,
             max_chars=self._max_chars_per_batch,
         )
-        results: list[ExtractionResult] = []
-        for batch in batches:
+
+        def attempt(batch: list[RawEvent], depth: int) -> ExtractionResult | Truncated[ExtractionResult]:
             events_json = _serialize_events_for_prompt(batch)
             prompt = render_prompt(
                 events_json,
@@ -241,26 +277,39 @@ class CandidateExtractor:
                 skip_rules=self._skip_rules,
             )
             raw_event_ids = {e.id for e in batch}
-            result = self._call_with_retry(
+            return self._call_with_retry(
                 prompt=prompt,
+                chars=sum(len(event.content) for event in batch),
+                depth=depth,
                 session_id=session_id,
                 raw_event_ids=raw_event_ids,
             )
+
+        recovery = LengthRecovery() if self._max_retries > 0 else LengthRecovery(splits_left=0)
+        results: list[ExtractionResult] = []
+        for batch in batches:
+            result = recovery.run(batch, attempt, _merge_results)
             results.append(result)
             if result.failure_reason is not None:
                 # Fail fast: a failed batch leaves its events unmarked so the
                 # caller retries them. Processing the remaining batches now
                 # would only burn calls the retry discards anyway.
                 break
-        return _merge_results(results)
+        combined = _merge_results(results)
+        if any("speaker" in event.payload for event in events):
+            evidence = {event.id: event for event in events}
+            combined.candidates = [_speaker_type(c, evidence) for c in combined.candidates]
+        return combined
 
     def _call_with_retry(
         self,
         *,
         prompt: str,
+        chars: int,
+        depth: int,
         session_id: str | None,
         raw_event_ids: set[str],
-    ) -> ExtractionResult:
+    ) -> ExtractionResult | Truncated[ExtractionResult]:
         attempts = 0
         last_output: str | None = None
         last_parse_error: str | None = None
@@ -272,17 +321,41 @@ class CandidateExtractor:
             current_prompt = (
                 prompt if attempts == 1 or last_output is None else render_retry_prompt(prompt, last_output)
             )
+            budget = ExtractionBudget(
+                self._llm,
+                "candidate",
+                chars,
+                self._max_tokens,
+                retry=depth == 0 and attempts < max_attempts,
+                split=self._max_retries > 0,
+            )
             try:
-                raw_output = self._llm.call_llm(
-                    current_prompt,
-                    tier="light",
-                    temperature=self._temperature,
-                    max_tokens=self._max_tokens,
-                    response_format="json",
-                )
+                try:
+                    raw_output = budget.call(current_prompt, self._temperature)
+                finally:
+                    attempts += budget.extra_calls
+                    warnings.extend(budget.warnings)
             except (LLMClientError, OSError, TimeoutError) as e:
                 # Contract failures and leaked socket/timeout errors degrade.
                 # Other exceptions are bugs and propagate.
+                if isinstance(e, InputLimitError):
+                    return Truncated(
+                        ExtractionResult(
+                            candidates=[], warnings=warnings, failure_reason=str(e), llm_calls=attempts - 1
+                        ),
+                        budget.split,
+                        "input context limit",
+                    )
+                if is_output_limit(e):
+                    return Truncated(
+                        ExtractionResult(
+                            candidates=[],
+                            warnings=warnings,
+                            failure_reason="LLM call failed: finish_reason=length",
+                            llm_calls=attempts,
+                        ),
+                        budget.split,
+                    )
                 logger.warning("candidate extraction LLM call failed", exc_info=True)
                 return ExtractionResult(
                     candidates=[],
@@ -350,8 +423,8 @@ def extract_session(
 
     1. Pull raw events for that session from ``memory.list_raw``
     2. Run ``extractor.extract`` on them
-    3. If ``persist`` is True, save the resulting candidates via
-       ``memory.add_candidates``
+    3. Return no candidates if any batch failed. Otherwise save the
+       candidates via ``memory.add_candidates`` when ``persist`` is True.
 
     The function intentionally takes ``memory: object`` (not the concrete
     ``Memory`` class) to avoid a circular import; we duck-type the two
@@ -368,6 +441,9 @@ def extract_session(
 
     result = extractor.extract(raw_events, session_id=session_id)
 
+    if result.failure_reason is not None:
+        # A partial write would cause backfill to skip this session on retry.
+        return replace(result, candidates=[])
     if persist and result.candidates:
         memory.add_candidates(result.candidates)  # type: ignore[attr-defined]
 

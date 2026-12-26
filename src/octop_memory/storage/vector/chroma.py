@@ -26,6 +26,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+from collections.abc import Sequence
 from typing import Any
 
 try:
@@ -145,15 +146,22 @@ class ChromaVectorIndex:
         ids = result.get("ids", [[]])[0]
         return list(ids)
 
-    def semantic_hits(self, embedding: list[float], limit: int, minimum: float) -> list[tuple[str, str]]:
+    def semantic_hits(
+        self, embedding: list[float], limit: int, minimum: float, *, entity_ids: Sequence[str] = ()
+    ) -> list[tuple[str, str]]:
+        # Apply resolved owners before the ANN limit. The caller still checks
+        # the live SQL owner's identity, eligibility and assertion revision.
+        filters = {"where": {"entity_id": {"$in": list(entity_ids)}}} if entity_ids else {}
         result = self._collection.query(
-            query_embeddings=[embedding], n_results=limit, include=["distances", "metadatas"]
+            query_embeddings=[embedding], n_results=limit, include=["distances", "metadatas"], **filters
         )
+        # Two entities can legitimately cite the same assertion. The ANN
+        # index can return tied neighbors in insertion-dependent order.
+        # Make their independent rank votes stable on rebuild and reopen.
+        hits = zip(result["ids"][0], result["distances"][0], result["metadatas"][0], strict=True)
         return [
             (atom_id, metadata["revision"])
-            for atom_id, distance, metadata in zip(
-                result["ids"][0], result["distances"][0], result["metadatas"][0], strict=True
-            )
+            for atom_id, distance, metadata in sorted(hits, key=lambda h: (h[1], h[0]))
             if 1.0 - distance >= minimum and metadata and "revision" in metadata
         ]
 
@@ -162,14 +170,24 @@ class ChromaVectorIndex:
         if close is not None:
             close()
 
-    def revisions(self, ids: list[str]) -> dict[str, str]:
+    def projection_state(self, ids: list[str]) -> dict[str, tuple[str, str]]:
         result = self._collection.get(ids=ids, include=["metadatas"])
         return {
-            key: (meta or {}).get("revision", "") for key, meta in zip(result["ids"], result["metadatas"], strict=True)
+            key: ((meta or {}).get("revision", ""), (meta or {}).get("entity_id", ""))
+            for key, meta in zip(result["ids"], result["metadatas"], strict=True)
         }
 
-    def indexed_ids(self, offset: int, limit: int) -> list[str]:
-        return list(self._collection.get(offset=offset, limit=limit, include=[])["ids"])
+    def revisions(self, ids: list[str]) -> dict[str, str]:
+        return {key: digest for key, (digest, _) in self.projection_state(ids).items()}
+
+    def set_owners(self, owners: dict[str, str]) -> None:
+        """Update routing metadata without resending text or replacing an embedding."""
+        if owners:
+            self._collection.update(ids=list(owners), metadatas=[{"entity_id": eid} for eid in owners.values()])
+
+    def indexed_ids(self, offset: int, limit: int, *, entity_id: str | None = None) -> list[str]:
+        filters = {"where": {"entity_id": entity_id}} if entity_id is not None else {}
+        return list(self._collection.get(offset=offset, limit=limit, include=[], **filters)["ids"])
 
     def remove(self, atom_id: str) -> None:
         """Strict deletion for maintenance, which must report a failed operation."""

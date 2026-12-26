@@ -57,6 +57,7 @@ def _candidate_to_dict(c: Candidate) -> dict[str, Any]:
         "quote_event_id": c.quote_event_id,
         "subject_name": c.subject_name,
         "subject_entity_type": c.subject_entity_type,
+        "subject_is_owner": c.subject_is_owner,
         "target_entity_id": c.target_entity_id,
         "confidence": c.confidence,
         "importance": c.importance,
@@ -564,7 +565,8 @@ def review_cmd(
         click.echo(f"  status        : {cand.status}")
         click.echo(f"  type          : {cand.candidate_type}")
         click.echo(f"  importance    : {cand.importance}  confidence: {cand.confidence}")
-        click.echo(f"  subject       : {cand.subject_name} ({cand.subject_entity_type})")
+        role = " owner" if cand.subject_is_owner else ""
+        click.echo(f"  subject       : {cand.subject_name} ({cand.subject_entity_type}{role})")
         click.echo(f"  title         : {cand.title}")
         click.echo(f"  assertion     : {cand.assertion}")
         click.echo(f"  verbatim_quote: {cand.verbatim_quote}")
@@ -594,7 +596,9 @@ def review_cmd(
 
             name = normalize_alias(cand.subject_name)
             owners = [
-                e for e in memory.match_entity_names([name]).get(name, []) if e.entity_type == cand.subject_entity_type
+                e
+                for e in memory.match_entity_names([name]).get(name, [])
+                if e.entity_type == cand.subject_entity_type and e.is_owner == cand.subject_is_owner
             ]
             selected = None
             if len(owners) > 1:

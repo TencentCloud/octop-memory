@@ -29,10 +29,12 @@ import json
 import logging
 import os
 import time
+from threading import local
 from typing import Any, Literal
 from urllib import error, request
 
-from octop_memory.ports.llm._protocol import LLMClientError, LLMTier
+from octop_memory.ports.llm._protocol import LLMClientError, LLMOutputLimitError, LLMTier
+from octop_memory.ports.llm.reasoning import MemoryPolicy, request_options
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +72,8 @@ class OpenAICompatClient:
             ``base * 2**n``. Set to 0 in tests.
     """
 
+    supports_memory_reasoning = True
+
     def __init__(
         self,
         *,
@@ -91,6 +95,7 @@ class OpenAICompatClient:
             "light": model,
             "heavy": model_heavy or model,
         }
+        self._usage = local()
         self._timeout = timeout_seconds
         self._max_retries = max(0, int(max_retries))
         self._backoff = retry_backoff_seconds
@@ -99,6 +104,11 @@ class OpenAICompatClient:
             self._api_key: str | None = api_key
         else:
             self._api_key = os.environ.get(api_key_env) or None
+
+    @property
+    def last_usage(self) -> dict[str, int]:
+        """Numeric usage for the latest synchronous call on this thread."""
+        return getattr(self._usage, "tokens", {})
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> OpenAICompatClient:
@@ -137,7 +147,9 @@ class OpenAICompatClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
         response_format: Literal["text", "json"] = "text",
+        memory_policy: MemoryPolicy | None = None,
     ) -> str:
+        self._usage.tokens = {}
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
@@ -148,6 +160,14 @@ class OpenAICompatClient:
             "messages": messages,
             "stream": False,
         }
+        if memory_policy is not None:
+            options = request_options(str(body["model"]), memory_policy.requested)
+            if options is None:
+                if memory_policy.override not in ("inherit", "auto"):
+                    raise LLMClientError("requested reasoning mode is unsupported by the configured model")
+                logger.info("No reasoning control for %s, leaving provider default", memory_policy.stage)
+            else:
+                body.update(options)
         if temperature is not None:
             body["temperature"] = float(temperature)
         if max_tokens is not None:
@@ -175,6 +195,8 @@ class OpenAICompatClient:
                     body_excerpt = e.read().decode("utf-8", errors="replace")[:500]
                 except (OSError, TimeoutError, UnicodeError, ValueError):
                     logger.warning("failed to read LLM error response body", exc_info=True)
+                if LLMOutputLimitError.matches_gateway_response(e.code, body_excerpt):
+                    raise LLMOutputLimitError("OpenAICompatClient: finish_reason=length") from e
                 last_error = LLMClientError(
                     f"OpenAICompatClient: HTTP {e.code} from {url}: {e.reason}. Response body excerpt: {body_excerpt!r}"
                 )
@@ -191,21 +213,36 @@ class OpenAICompatClient:
                 logger.warning("LLM network error (attempt %d/%d): %s", attempt + 1, 1 + self._max_retries, e)
                 continue
 
-            return _parse_chat_completion(payload_bytes)
+            return _parse_chat_completion(payload_bytes, self._usage.tokens)
 
         assert last_error is not None
         raise last_error
 
 
-def _parse_chat_completion(payload_bytes: bytes) -> str:
+def _parse_chat_completion(payload_bytes: bytes, usage: dict[str, int] | None = None) -> str:
     try:
         payload = json.loads(payload_bytes.decode("utf-8"))
     except json.JSONDecodeError as e:
         raise LLMClientError(f"OpenAICompatClient: non-JSON response: {payload_bytes[:300]!r}") from e
 
+    if usage is not None and isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
+        tokens = payload["usage"].get("completion_tokens")
+        if type(tokens) is int and tokens >= 0:
+            usage["completion_tokens"] = tokens
+        raw = payload["usage"]
+        details = raw.get("completion_tokens_details") or raw.get("output_tokens_details") or {}
+        thinking = details.get("reasoning_tokens") if isinstance(details, dict) else None
+        if thinking is None:
+            thinking = raw.get("reasoning_tokens")
+        if type(thinking) is int and thinking >= 0:
+            usage["reasoning_tokens"] = thinking
+
     # OpenAI shape: {"choices": [{"message": {"role": "...", "content": "..."}}], ...}
     try:
-        content = payload["choices"][0]["message"]["content"]
+        choice = payload["choices"][0]
+        if isinstance(choice, dict) and choice.get("finish_reason") == "length":
+            raise LLMOutputLimitError("OpenAICompatClient: finish_reason=length")
+        content = choice["message"]["content"]
     except (KeyError, IndexError, TypeError) as e:
         raise LLMClientError(f"OpenAICompatClient: unexpected response shape: {payload!r}") from e
 

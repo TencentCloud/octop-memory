@@ -65,7 +65,8 @@ The review prompt asks the model to end with an empty final response for both su
 The continued Stop sends a completion receipt through `memory_capture`. Overview reads
 `last_codex_review` from eligible user events, the matching receipt and submitted quote candidates.
 `last_extract_run` continues to describe server extraction.
-`tests/` contains behavior tests, `evals/recall/` synthetic evaluation, and `examples/basic_usage.py` a public-API
+[octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval) owns the reusable recall benchmarks, competitor evidence comparisons, reports and local reader trial.
+In this repository, `tests/` contains behavior tests, `evals/recall/` the bilingual regression fixture, and `examples/basic_usage.py` a public-API
 example of temporary-database writes, trees, and prompt recall. The [decision walkthrough](../../examples/decision_conflict_walkthrough.py)
 traces an explicit `replace_atom()` correction through recall, the original RawEvent, and the edit Journal. `scripts/` contains builds, deployments,
 real-host E2E, and maintenance launchers; deployments are not substitutes for unit tests.
@@ -107,6 +108,31 @@ Reopen instances to apply settings. Inspect or reconcile with `db sync-embedding
 provide keyset scans and defer projection I/O until the outer transaction commits.
 [Setup and maintenance](../integrations.md#atom-embeddings)
 
+The same optional section accepts `provider` (default `openai`, also `openai-compatible`, `openai_compatible`, or `onnx`).
+For `onnx`, `model` is a trusted directory with `tokenizer.json` and `onnx/model.onnx` or `model.onnx`.
+`storage/vector/onnx.py` uses a CPU session. ONNX-only `pooling` selects the masked mean (default
+`mean`, existing identity) or the unmasked first token (`cls`). Both paths L2-normalize. A change
+selects a different collection and requires a new sync. HTTP providers reject this key. The graph must emit
+token-level embeddings. `threads` controls intra-op threads (integer 1–16, default 2), `max_length`
+limits input tokens including prefixes (integer 8–8192, default 256). For managed ONNX, the Python
+embedding configuration and the CLI/MCP embedding section pass optional `query_max_length`
+(integer 8 through `max_length`, default the document limit) through `storage/vector/managed.py` to
+`embed_query` only. Reopen the provider, check a long query with and without the cap and inspect
+`db sync-embeddings --status`. This query-only control leaves the document index unchanged.
+It can drop a constraint near the end of a long query. Both `query_prefix` and
+`document_prefix` default to empty strings. No HTTP key is needed. Local graph and tokenizer paths,
+sizes and mtimes, prefixes, document length and explicit revision participate in projection identity.
+Restart and resync when changing generations. Bump `revision` for changes to external weights.
+
+With managed embeddings, `embedding.contextual_query` (boolean, default false) allows a second
+local ONNX encoding on eligible entity-scoped Atom requests. `embedding.reranker` (object,
+absent by default) takes `model` (a trusted local ONNX pair classifier directory) and optional
+`threads` (integer 1–16, default 2). The classifier runs locally even when the primary encoder
+uses HTTP. Both options apply on reopen through the same Python, CLI and standalone MCP
+section. Neither changes document embeddings or the collection key. A host must forward
+the section explicitly. Check `stage_timings_ms` for a rerank stage and compare latency
+and injected sources on the target hardware. See [ADR-067](DECISIONS.md#adr-067-verify-neighbors-before-ranking-visible-claims-local-implementation).
+
 ### Recall threshold and result limits
 
 `recall.min_token_coverage` sets the minimum fraction of distinct query terms a candidate must cover.
@@ -116,7 +142,7 @@ qualifies. Numbers count as terms, including a port written beside Han text. At 
 satisfy the name or alias. Coverage for those candidates uses the remaining query terms. Searching only
 the project name can therefore return its facts even when their text omits the name.
 
-Coverage is checked during gathering. Only eligible hits can use an entity slot, suppress a similar
+Coverage is checked during gathering. Managed semantic hits use the configured cosine floor in place of lexical coverage. Only eligible hits can use an entity slot, suppress a similar
 candidate, or block explicit raw fallback. A rejected atom leaves its cited raw evidence eligible for
 explicit search under the usual session and manual-document exclusions. Results can be empty, and a
 higher threshold can discard useful paraphrases.
@@ -124,8 +150,10 @@ higher threshold can discard useful paraphrases.
 | Entry point | Where the threshold or limit comes from | When it takes effect |
 |---|---|---|
 | Standalone MCP `memory_search` | Set `recall.min_token_coverage` in the server JSON. The registry shares it across served spaces. Accepted range is `0.0`–`1.0` inclusive. Missing, invalid, or out-of-range runtime values use `0.0`. | Restart the memory service. The default `atom` search uses the floor. Explicit `raw` searches use a separate raw-event lookup. |
-| Python `MemoryService.search()` / bridge `memory_search` | Set `recall.min_token_coverage` in the configuration passed to the service or runtime. | Applies to that instance's recall pipeline. The thread cache distinguishes the effective threshold and result limit. |
+| Python `MemoryService.search()` / bridge `memory_search` | Set `recall.min_token_coverage` in the configuration passed to the service or runtime. | Applies to that instance's recall pipeline. Runtime evaluates each search against current memory, including repeated queries in the same thread. |
 | Python `MemoryService.recall()` | Pass `min_token_coverage=0.05` on the call. Omitting it uses `0.0` even when a service search threshold is configured. | That call only. |
+| Python `MemoryService.recall()` context | Optional `now` (default current UTC, naive treated as UTC), `context_entity_ids` (default empty tuple, verified participants in this namespace), `per_entity_cap` (positive integer, default 3). | Per request. The caller supplies the history visible to this clock. Hosts must explicitly forward these options. |
+| Explicit dialogue evidence | Use `MemoryService.search(..., corpus="evidence")`, bridge `memory_search` or standalone MCP. `supports_evidence_search` is the service capability flag. Caller-provided `thread_id` and `session_id` exclude the active conversation. | Exclusions apply to this lookup only. Namespace access must already be authorized. |
 | Result count | Standalone MCP defaults to `max_results=8`. The Codex prompt hook requests `corpus="atom"` and reads `OCTOP_RECALL_MAX_RESULTS` from its environment, default `5`. Both counts are positive integers. | Per request. A higher cap allows more hits that qualify. |
 
 For standalone MCP, merge this field into the existing server configuration (by default
@@ -155,7 +183,8 @@ LLM settings. The other rows below describe the embedded runtime. Consult the
 | `capture.include_roles`, `capture.min_message_chars`, `capture.skip_memory_echo` | `["user", "assistant"]`, `12`, `true` | Select eligible roles, set a minimum visible length (CJK-weighted), and skip messages containing recall-injection markers. |
 | `capture.include_tool_calls`, `capture.include_tool_results`, `privacy.store_tool_payloads` | All `false` | Keep tool-call fields, admit tool results, and retain tool payloads respectively. The standalone MCP loads the server capture/privacy sections at startup. Structured `tool_result` takes precedence over legacy payload roles. Capturing tool results also requires `tool` in `include_roles`. |
 | `privacy.redact_secrets`, `privacy.redact_patterns`, `privacy.store_raw_content` | `true`, `[]`, `true` | Apply built-in secret redaction, add regex patterns, and choose whether captured events retain raw text. These affect subsequent captures. |
-| `extraction.max_candidates`, `extraction.max_tokens` | `20`, `null` | Candidate budget and completion-token cap for the runtime extractor. A positive token cap overrides its built-in budget of 2,048 tokens. |
+| `extraction.reasoning` | `inherit` | Stage preferences or explicit adapter-supported controls. See [host configuration](../integrations.md#extraction-budgets). |
+| `extraction.max_candidates`, `extraction.max_tokens` | `20`, `null` | Candidate count and completion budget. Omit the key or use `null` or `"auto"` for adaptive planning. Positive integers set a ceiling. |
 | `extraction.keep_rules`, `extraction.skip_rules` | Both `null` | Optional text for the extractor describing what to retain or skip. Each rule is trimmed to 2,000 characters. |
 | `extraction.promote`, `extraction.regen_pages`, `extraction.page_regen_limit` | `true`, `true`, `5` | Run candidate promotion and regenerate up to five dirty pages by default. Explicit extract arguments override the two switches. Python `MemoryService.extract()` supplies both switches. |
 
@@ -214,7 +243,7 @@ Octop Python paths are relative to `src/octop/`; `dashboard/` starts at the Octo
 | Management protocol/results and virtual paths | memory | `application/dashboard_data.py`, `application/path_projection.py`, `adapters/bridge/handlers.py`; Octop owns HTTP/frontend consumption |
 | Agent switches, field serialization, Runtime assembly/reuse | Harness | `config/__init__.py`, `memory/runtime.py`, `memory/store.py` |
 | Turn capture, recall injection/replay, extraction timers, background maintenance | Harness | `middleware/memory.py`, `middleware/memory_recall.py`; graph/session-end/checkpointer assembly in `agent.py` |
-| Model-visible memory_search/get/save tools and result adaptation | Harness | `builtin/tools/memory_tools.py`; delegates to Service, not another memory algorithm |
+| Model-visible memory_search/get/save tools and result adaptation | Harness | `builtin/tools/memory_tools.py` delegates to Service and formats citations and coverage notes. The evaluation repository’s optional `evals/recall/tool_answers.py` exercises only the read-only search tool through a temporary agent graph. |
 | Octop auxiliary models, provider calls, retries, timeouts | Harness | `memory/llm_client.py`; generic protocol and standalone bridge client belong to memory |
 | USER.md/MEMORY.md session snapshots, runtime instructions, agent write protection | Harness | `agent.py`, `memory/policy.py`, `middleware/filesystem_guard.py`, `backends/workspace.py` |
 | Product settings, capability detection, namespace/DB paths, Harness configuration mapping | Octop | `_memory_extract_settings` / `_build_harness_config` in `infra/agents/manager.py`, plus `infra/agents/memory/backend.py` |
@@ -277,13 +306,41 @@ Absolute event times use aware UTC.
 
 ### Extraction and durable progress
 
-Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.6 and Episode v2 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
+Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v2.8 and Episode v2.1 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
 
 `CandidateExtractor` in `pipeline/extractor/__init__.py` has no persistence side effects.
 Defaults split at **100 events** and **20,000 estimated characters**: body length plus 200 characters per event,
 not a strict serialized-prompt character/token limit. A single oversized event gets its own batch and is not truncated/dropped.
 Constructor arguments can override the limits; they are not currently host JSON settings.
-Merge candidates, warnings, cap_warning, and llm_calls across batches; the first failed batch stops the pass with `failure_reason`.
+`ports/llm/budget.py` selects the completion budget for each Candidate and Episode batch.
+Automatic mode starts at 2,048 for up to 2,048 event characters, adding 1,024 for each doubling
+of the input range up to 6,144. Each live client holds at most 64 route/stage/size/reasoning buckets with
+32 numeric observations per bucket. Four measured completions enable P95 × 1.25 with a floor
+of 1,024. An explicit truncation in the last eight observations raises the target to at least
+twice that attempted limit. Client disposal or process restart discards the samples. No text is stored.
+A configured positive limit bypasses training and growth. Automatic requests are capped at 8,192
+when output capacity is unknown, or 16,384 with known capacity. A model's smaller limit and the
+estimated remaining context always take precedence when supplied. These bounds apply per request.
+
+When all reported output tokens went to reasoning, the built-in handler stops without splitting. On other explicit length stops, a root batch can double its limit once if its retry budget allows.
+Candidate JSON repair and growth share the same retry allowance. A host opting into
+`supports_extraction_budget` receives the plan via `extraction_budget`, resolves each actual route,
+calls `plan` with its constraints, reports `success` or `truncated` and charges growth against
+its transport retry limit. Legacy clients receive ordinary integer `max_tokens`. Generic clients
+may expose `last_usage.completion_tokens` for calibrated samples.
+`pipeline/_length_recovery.py` splits after unresolved truncation or an input preflight failure.
+The OpenAI-compatible transport raises `LLMOutputLimitError` before parsing a partial completion or retrying
+a gateway length error. Adapters can raise this `LLMClientError` subclass directly. Legacy explicit length
+signals are recognized, but a parse error alone does not identify truncation.
+Regenerate inputs from ordered RawEvents, splitting on event boundaries first, then within a single text
+of at least 256 characters. Keep the original ID and timestamp, and validate each response against its own inputs.
+Each stage shares 15 split operations per extraction pass, up to depth four per initial batch. Each split
+adds at most two child attempts, each with its usual parse policy. `CandidateExtractor(max_retries=0)` also
+disables candidate growth and splitting. The Octop adapter disables both when host retries are zero.
+Merge successful children in order, retaining warnings and call counts (including failed parents).
+The Episode count cap also applies to the merged result of the original call. An
+unresolved child discards that subtree and stops the pass with `failure_reason`. A valid `__cap_warning__`
+is a model-reported candidate count cap and does not trigger recovery.
 
 Runtime reads at most 10,000 session raw events per call, then excludes extracted IDs.
 Backend meta persists `extracted_ids/v1/<session>`; the in-memory LRU holds at most 16 sessions.
@@ -293,10 +350,14 @@ Candidate/strict-cursor write failures roll back together. Model failures do not
 a later retry reruns this pass's input rather than persisting successful batches individually.
 
 These cursor/transaction guarantees belong to Runtime/Service/Bridge `extract`.
-Low-level `extract_session(..., persist=True)` stores returned candidates without an incremental cursor
-or rejecting partial candidates carrying `failure_reason`; its failure semantics differ.
+Low-level `extract_session` returns no candidates and persists nothing on a failed pass. Backfill
+counts actual extraction attempts and skips promotion of a failed session, leaving it eligible for a retry.
+This helper has no incremental cursor. Backfill throttles session starts, not individual model calls.
 
 Promotion, page regeneration, and Episode extraction follow the candidate/cursor commit, outside that transaction.
+Promotion `llm_calls` counts attempted entity lookups, including abstentions, invalid answers and
+handled client errors. Rule-only resolutions count zero. The extract total includes those attempts.
+A hook invocation can wrap provider retries, so use provider records for billing.
 The cursor certifies candidate extraction, not every downstream stage. Pending candidates can resume through promote.
 Episodes use the same raw input and an independent prompt; their failures are nonfatal enrichment failures.
 `extract_run` overwrites `last_extract_run` meta only; it does not append journal rows, and the old heartbeat setting no longer controls writes.
@@ -322,6 +383,49 @@ next reconciliation performs a bounded re-audit and writes the resumable new for
 An explicit empty dictionary is valid resolved state and does not restart review.
 Recall deduplicates against the actual session's `manual_context` and suppresses conflicting old-atom raw fallback and stale pages awaiting regeneration.
 Adoption checks the last reconciliation version; hosts should supply current `manual_documents` to catch changes not yet reconciled.
+
+### Withdrawal and speaker provenance
+
+Both backends persist a cutoff in namespace metadata with the raw append for recognized direct user
+withdrawals of up to 512 target characters. `domain/retention.py` uses an opaque key derived from the
+host, author (or anonymous session and thread), and case-folded statement with outer punctuation trimmed.
+A later restatement is eligible. The batch origin read inspects at most 513 characters of each already
+cited user message. It exposes a session ID and a withdrawal flag. It performs no raw search.
+`MemoryRuntime` checks delayed extractions against stored receipts and adjacent turns before filtering
+the pending batch. An incremental assistant reply also rechecks its preceding user turn in the same
+host, session and thread. An already processed parent can be withdrawn in another session before a
+late reply arrives. Cursors still cover skipped turns. The extractor and episode pipeline also screen direct
+controls in their input. No destructive erase or historic receipt backfill occurs.
+
+`eligible_origins` and `eligible_history` also resolve the parent of each cited assistant reply.
+The built-in SQL stores restrict these links to one host, thread and session. Automatic recall,
+explicit Atom/raw results, vector projection and `memory_get` on old Atom/raw paths recheck
+applicable source policy. Path rendering rejects inactive Atoms and excluded raw events before
+producing the excerpt or metadata, using the existing missing-path error. This is an agent read
+boundary. Direct archive methods, unrelated pages, host files and backups do not acquire redaction.
+
+Candidate v2.8 and `domain/identity.py` separate the speaker, fact subject and namespace account.
+A host can provide `payload.speaker` with a verified name, Person type and owner or participant role.
+Capture applies privacy filters before prompt projection. `Candidate.subject_is_owner`, `Entity.is_owner`
+and `Alias.is_owner` decode legacy User. The SQL and v1 boundary encodes owner Person as User for older
+readers. Person queries include owners. Promotion, fallback, manual review, Codex preference reconciliation,
+duplicate detection and merges check the role. Episode v2.1 omits known participants from the personal
+diary. Page v1.2 describes the role. Historical event attribution is unchanged.
+
+`domain/topics.py` normalizes names. `storage/backends/topics.py` and the SQL backends project
+`atom_topics` with one initial backfill per namespace. Candidate tags seed links at Atom creation.
+Topic edits keep the tree's first label synchronized. Runtime promotes only rows returned by
+`Memory.add_candidates`. Rescanning already promoted evidence cannot restore cleared tags or retired facts. Only active facts count. The reserved unassigned
+Fact anchor provides the required FK for subjectless saves. Automatic page, merge and naming flows
+exclude it. Pure old manual topic anchors remain readable. `resolve_topics` scopes non-personal
+queries after entity resolution. A thread can store a topic key separately from a person ID.
+Lexical selection filters membership before limiting. Vector candidates recheck current links.
+Version 1 backups include explicit Atom tags so an empty list survives a round trip. See ADR-064.
+
+On automatic recall a singular personal pronoun requires a unique, explicit human focus in the same
+thread. Topical hits cannot set that focus. Contact checks treat both roles as people, retaining
+disambiguated names only on their own facts. Explicit memory search can still consult historical quotes
+under raw policy. If a shared name is unresolved the displayed passage must mention it. See ADR-063.
 
 ### Runtime error isolation
 
@@ -355,23 +459,133 @@ Ordinary page apply retains legacy backend signatures; explicit version conditio
 
 ## Recall and reads
 
-`pipeline/recall/names.py` resolves the longest known name or alias at each mention using one batched lookup. An ambiguous mention suppresses automatic atom injection. With a unique anchor, `multi_source._gather_atoms` searches both the owner's atoms and the global topic index. A global hit owned elsewhere must explicitly mention the requested entity in its assertion or quotation. Reciprocal rank fusion combines both lists before existing reranking and budgeting. A topic without an anchor searches globally. Date restrictions apply before the backend candidate limit.
+`multi_source._admit_atoms` checks live revisions, scope, manual exclusions and evidence
+eligibility before assigning compact vector ranks. At the default limit of five, a managed
+search can inspect up to 60 neighbors and admit up to 20 semantic votes. A lexical match
+keeps its own rank when its semantic vote falls outside this window. For eligible local
+queries the optional contextual encoding mixes the focused topic and original request 9:1,
+normalizes once and uses the same single nearest-neighbor search and cosine floor.
+`OnnxEmbeddingProvider.embed_query_pair` batches compatible short inputs using right
+padding and separate masks. Otherwise the encoder retains the two independent calls.
+The pair classifier requires dynamic batch and sequence dimensions. A failed checkpoint
+setup releases the managed projection and any backend opened by `Memory`.
+
+With default weights and at least one eligible vector match, `rerank.refine_atoms` can score
+the first ten Atom candidates against the query. It skips explicit identifiers, mixed tool
+results and singleton lists. The router records explicit mentions before waiting on a model.
+After inference it rechecks live evidence and subject resolution. If identity changed,
+it can revoke its own pinned mention without overwriting a newer selection.
+`diversify.select_for_prompt` favors independent citations. For non-aggregate questions,
+a reranked lexical and vector match among the first
+two visible items may support a different message from the same resolved owner and session.
+On aggregate queries without named owners, repeated sessions incur a 0.30 penalty when
+they add no visible query terms and 0.18 otherwise. If the owner cap allows one named
+subject to fill the list, the final slot favors a second requested subject when eligible.
+Mixed tool search uses independent lexical and
+semantic ranks, refreshes eligible history and charges Atom and raw bodies to one allowance.
+
+From slot three, a title can connect independent sessions of one subject. A highly ranked
+lexical and semantic match for a named owner can reduce the repeat-session penalty, or a
+distinct citation can earn a vote if it also survived the pre-model shortlist.
+`scope.competing_target` and `fields.dates_instead_of_count` can suppress conflicting
+hybrid results before topical focus changes. A cache hit revalidates field ownership.
+
+`pipeline/recall/continuation.py` follows a visible link from an explicit subject to one
+person. It can restore a missing link and read a detail with lexical Atom probes, each
+limited to 15 ms within the shared budget. Additional facts need visible subject and topic
+support, active sources, space under the owner cap and enough remaining tokens. Check
+`continuation` and `continuation_timeout`. On empty first-person event lookups,
+`multi_source._reported_event` can admit the first managed contextual neighbor for the
+unique account owner if its relative date at record time matches the requested period.
+Explicit history and tool searches retain their timestamp filters.
+
+`pipeline/recall/names.py` resolves the longest known name or alias at each mention using one batched lookup. An ambiguous mention suppresses automatic atom injection unless the caller supplies exactly one matching participant ID. A contextual match restricts candidates to resolved owners. With a unique anchor, `multi_source._gather_atoms` searches the owner's atoms and normally also the global topic index. A full local window matching the scope can end a compact Han query early outside typed field lookups. A global hit owned elsewhere must explicitly mention the requested entity in its assertion or quotation. Reciprocal rank fusion combines both lists before existing reranking and budgeting. A topic without an anchor searches globally. Date restrictions apply before the backend candidate limit.
 
 `pipeline/recall/fields.py` identifies supported combinations of subject and requested value from the residual query. It expands the existing lexical searches and requires a matching value in the assertion. Scoped cross-owner field hits require a reference to the target in the evidence for that value. Extractor v2.5 accepts optional `search_phrases` in the candidate payload. Promotion copies bounded phrases into the atom index. Replacing an assertion discards its generated phrases.
 
+For automatic recall, `scope.py` checks identifiers, named projects, explicit environment conflicts,
+requested properties and cross-application conflicts in the displayed assertion. `multi_source.py`
+tries literal identifiers first and can search an unresolved project name if common words filled the
+window with unrelated hits. It removes redundant Han phrases from the index OR expression. The reranker
+keeps full lexical terms. `relevance.py` shares bounded English variants across candidate retrieval and
+scoring, including searches from `watch` to `watches` and back. Mixed identifiers stay literal.
+SQLite removes absent expansions in the same FTS read. PostgreSQL evaluates
+the Latin query once and scores Han substrings before discarding zero-score rows. Both retain the
+active, time and namespace restrictions. No index migration is required.
+
+The thread stack stores transient focus. `names.project_hint` and `parser` identify project switches,
+local-only wording and field follow-ups. Ambiguity or an unknown switch clears focus. A timestamp
+tie after a comparison cannot resolve a bare pronoun. `router` also carries normalized labels
+for resolved names. `diversify` charges label tokens for multi-owner prompts. The prefix is added
+only when rendering. These requests bypass the result cache. Single-owner cache hits recheck
+live membership. `fields` checks supported attributes including ports, image tags, branches,
+titles, roles and ownership. PostgreSQL retries missed digit-bearing identifiers next to
+multibyte characters with a bounded literal pattern. `scope` checks marked workplace owners,
+physical fields and address lookups across both prompt channels. A verb such as "address"
+alone does not establish an address request.
+
+`core.Memory.merge_entity` checks the destination before moving facts. The move, counts, dirty
+markers and journal use the same SQL transaction. The managed Chroma callback runs after commit.
+`storage/vector/managed.py` reconciles assertion fingerprints and owners, including rows from older
+writers. Owner-only changes use metadata updates. Managed neighbor search now applies resolved
+owner IDs before taking the nearest hits. SQL filtering remains authoritative. See
+[ADR-060](DECISIONS.md#adr-060-preserve-owner-identity-through-follow-ups-and-derived-indexes-local-implementation).
+
+For the explicit evidence corpus, `application/runtime.py` applies policy before calling
+`pipeline/recall/evidence.py`. Up to 14 terms retrieve at most 32 raw hits each. A Han miss can inspect
+a recent tail of 128 records once. Only eligible dialogue is ranked. Excerpts are at most 360 characters
+with the source path, timestamp and speaker. The shared raw path projection accepts colon-separated
+transcript keys. Other opaque external keys use one tilde-prefixed UTF-8 hex segment for round-trip
+lookup by ID. These virtual paths never become host file reads. The tool performs no writes, model calls or prompt injection.
+For explicit app lookups, `pipeline/recall/observations.py` detects an app introduction,
+limits index probes to the first seven discriminating terms with at most 16 hits per term,
+and checks visible product and navigation cues. It ranks accessibility excerpts only if there are
+eligible `RootWebArea` observations. Historical speaker questions still use dialogue ranking.
+`evidence_kind="page_observation"` identifies this source. Optional 1-based `from_line` and
+`lines` apply to the rendered Markdown document. An image-free projection may lack an exact range.
+`server/mcp.py` also screens its literal raw hits with `eligible_history` before returning paths.
+See [ADR-059](DECISIONS.md#adr-059-separate-quotation-lookup-from-automatic-recall-local-implementation).
+
 `pipeline/lifecycle/dreaming.py` audits a cursor-bounded page of active atoms. The idle worker, background `review_new_memory`, and CLI `entity dream` reuse it. Journal entries under `entity_review` identify the source atom, quote, owner and suggested matches. Inspect them with `journal list --action entity_review`. Name-only evidence cannot change ownership. Candidate approval accepts an explicit entity ID for reviewed ambiguities.
 
-Main pipeline: cache → parse → route → atom-only source restriction → gather with coverage check → raw policy → rerank → diversify → suppress → budget → render.
+For optional tracing, pass a fresh `stage_timings_ms` dictionary to `MemoryService.recall`
+(default `None`). The call clears it and records cumulative milliseconds from the stage timer
+at checkpoints reached. Empty can indicate an early return or cache hit. A key ending in
+`_timeout` identifies partial work. Partial results skip cache publication. The timer does
+not replace end-to-end latency measurement. Callers should feature-detect
+`supports_recall_stage_timings` when supporting older libraries.
+
+Prompt recall follows parse → resolve → scoped cache check → source restrictions → gather → provenance and scope checks → rerank → select within budget → render.
+`relevance.py` bounds lexical expansion, combines local concept coverage with independent lexical and vector votes,
+and adds soft date and value cues. A single month supports ranking. Recognized day windows are half-open, based
+on caller-local boundaries then converted to UTC. `scope.py` checks visible handles, product names and
+environment conflicts. Duplicate or over-budget candidates consume no owner quota. Comparison and total
+questions can favor complementary quote sessions. Generic overviews and explicit ranking weights preserve their priors.
+Automatic recall rechecks active candidates after a vector read. The optional thread cache checks live sources
+on hits and is bypassed for vector stores. SQL reads and vector reads use separate bounded workers.
+Tool searches keep their multi-layer rules.
 `recall_for_prompt(atom_only=True)` is the automatic-injection default, gathering atom and optional vector atom hits only.
 No atom match returns empty; raw, page_headline, and episode cannot fill the prompt. Service, Hermes prefetch, and CLI use this default.
 Runtime `memory_search` explicitly passes `atom_only=False` for ordinary tools and preserves configurable raw fallback and host Markdown.
 OpenClaw hybrid prefetch sends `atomOnly: true`; Runtime then skips non-atom sources and host files. The plugin also filters
 host-prefetched/returned results and prompt rendering to canonical atom paths. Explicit tools keep existing sources.
-Cache scope includes the result limit, coverage floor, atom-only mode, raw policy, current session, and manual-document snapshots.
+The optional caller-owned pipeline cache distinguishes resolved entity IDs, the result limit, coverage floor, atom-only mode, raw policy, current session, and manual-document snapshots.
+Runtime does not reuse complete results across calls. A leading local-only instruction bypasses new Atom-only recall.
+Explicit mentions override pronouns. Strong dependent questions such as `its deployment port` need one most recent entity for automatic recall. Ties abstain. An unresolved explicit project or ambiguous alias invalidates only the current thread's active-entity stack via backend eviction with `keep=0`. An unfamiliar project hint needs visible name evidence and a journal citing it cannot take over as the thread subject.
+For anchored questions, lexical and vector Atom candidates must support the requested project properties, including a labelled port number, a branch or merge target, an image tag, a title language, a budget or an owner. A compound question can admit separate facts for each requested property.
+For automatic Atom evidence owned by an explicitly named entity, prefix the rendered fact with `[topic="…"]` using its normalized query spelling. Only word characters, spaces, periods and hyphens up to 64 characters qualify. Charge the prefix to the Atom budget, preserve matching facts for separate labelled owners during duplicate suppression, and leave stored assertions, snippets and tool paths intact. Explicit raw search with a resolved pronoun needs the name or alias in the evidence.
+`parser.py` preserves an unspecified last-time window for bare follow-ups but removes the one-day cutoff when a subject is supplied. Explicit dates still apply.
+`multi_source.py` probes ticket and release IDs before generic terms. Candidates including vector hits must contain a requested ID in the displayed text. A named project's raw evidence needs an explicit owner name or alias. Page headlines must match a residual topic or reference. They render as `page/<entity_id>.md` with layer `page` and keep the headline budget.
+Ordinary raw search probes at most 16 terms, with spare slots for lower-weight English variants on sparse multiword queries. Han questions use up to 24 probes, covering short words across the input before overlapping long phrases. Identifier search probes up to 16 references including both version spellings. Each probe takes at most 32 events. Fuse by event ID using reciprocal rank weighted by the size of each returned list before the usual rerank. Each raw source pass compiles one weighted term pattern for all passages, with exact references still using their own spans. Duplicate suppression reuses token sets within one request. It skips intersections only when even a subset would fall below the threshold. Budgeting counts contiguous U+4E00–U+9FFF runs with the original two independently rounded buckets.
+`multi_source.py` applies a soft speaker preference for first-person questions or references to previous assistant advice and discounts long turns before selection. `passage.py` chooses a contiguous window of up to 480 projected characters before admission, reranking, deduplication and budgeting. It favors nearby distinct terms, exact reference spans and a scoped name. A narrow class of personal questions requires related terms near one another in a sentence. These checks affect raw hits only. Source paths, automatic Atom-only injection and durable writes are unchanged.
+`aggregate.py` detects explicit count, sum and comparison requests without overriding exact references. Exclude current-conversation and hidden raw records before computing coverage for these queries. Split Han subjects at count words and conjunctions. Discount generic terms and estimates, favor matching units and direct statements, and group spelling variants under one term. Greedily discount repeated terms within the first eight raw selections, with an extra discount for a repeated session. Different subjects can share a session. Standard reranking, suppression, budgets and fallback policy still follow. A port or version by itself does not support a measured total, including on automatic Atom lookup. Multi-source raw snippets expose a speaker derived from the event type only. Unknown roles retain `raw`.
+Execution order is separate from fusion order. On aggregate queries, literal subjects precede common measurement terms. Long Han questions visit different clauses early so a preamble cannot monopolize the lookup. Explicit references keep their existing order. Spelling expansion and fusion use the original order to preserve completed reads.
+`timeout.collect_raw` runs term probes sequentially in one bounded worker per request. Up to eight raw reads may be outstanding per process, independently of vector workers. Slot acquisition, owner lookup and probes share the 30 ms raw deadline clamped by the remaining total budget. Each finished term publishes one batch. A late read retains its slot until it exits and cannot change a returned snapshot. `multi_source.py` ranks the resulting batches on the caller thread before admission, clipping and reranking. Partial and complete results use the same visibility, filtering and evidence rules.
+`recall_with_status` keeps a request-local stopwatch. A timed-out stage or exhausted budget before a source marks the lookup incomplete and prevents cache insertion. Explicit `MemoryRuntime.memory_search` forwards the incomplete status via `warning`, preserving an existing index hint. An empty result repeats that text in `empty_reason`. Automatic Atom-only requests and the public `RecallResult` structure do not expose diagnostic text.
 With multi-source retrieval, raw fallback excludes raw when durable results exist rather than topping up the count;
 current session/thread scope excludes that conversation's raw.
 Both recall pipelines use the raw text projection for candidates and snippets. SQLite FTS5 and PostgreSQL GIN index
-that projection before matching, ranking, and limiting. Image-only events contribute no search text, and SQLite excludes
+that projection before matching, ranking, and limiting. For contiguous Han literals of at least two characters, PostgreSQL checks the projected substring within the namespace and orders by newest timestamp then ID. Its simple dictionary can index an entire sentence as one lexeme. Image-only events contribute no search text, and SQLite excludes
 them from BM25 statistics. Fresh stores install empty current indexes. `db upgrade-index` calls `Memory.upgrade_search_index()` for historical
 rows. Explicit tool search checks SQLite version markers or the versioned PostgreSQL index's validity, skips
 pending raw search and reports an upgrade hint alongside other hits. Low-level raw search raises
@@ -381,7 +595,7 @@ original records for matching captions. `memory_get` reads the original evidence
 ## Storage and connections
 
 SQLite isolates namespaces with table prefixes; PostgreSQL uses shared `octop_memory` schema and namespace-first keys.
-Chroma/Qdrant are optional indexes, not replacements for relational data/transactions; real vector-backend validation is still missing.
+Chroma and Qdrant are optional indexes. SQL owns facts and transactions. Managed Chroma has real integration coverage. Qdrant tests use a mock.
 LangGraph checkpoints optionally persist execution state; `checkpoint_ns` differs from the memory namespace.
 SQLite and PostgreSQL retention select checkpoints by count or age, then keep the ancestry and writes needed by each survivor.
 The saver serializes planning and deletion in a single transaction per thread. Only a survivor that can restore

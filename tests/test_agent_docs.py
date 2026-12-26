@@ -77,6 +77,17 @@ def test_user_docs_link_to_their_translation(english: Path, chinese: Path) -> No
         assert f"]({target.name})" in text or f'href="{target.name}"' in text
 
 
+@pytest.mark.parametrize("filename", ["README.md", "README_CN.md"])
+def test_harness_guides_cover_each_terminal_once(filename: str) -> None:
+    guide = (ROOT / "plugins" / "harness" / filename).read_text(encoding="utf-8")
+    for terminal in ("Claude Code", "Kiro", "DSH", "Codex", "Cursor", "Antigravity"):
+        assert guide.count(f"| {terminal} |") == 1, terminal
+    assert "## Antigravity MCP" in guide
+    assert "octop-memory-harness install --terminals antigravity" in guide
+    assert "OCTOP_MEMORY_TOKEN" in guide
+    assert f"](plugins/harness/{filename}#antigravity-mcp)" in (ROOT / filename).read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("path", PUBLIC_FILES, ids=lambda path: path.name)
 def test_public_docs_have_no_calendar_log_or_personal_paths(path: Path) -> None:
     text = path.read_text(encoding="utf-8")

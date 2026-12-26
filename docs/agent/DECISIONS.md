@@ -374,3 +374,209 @@ Advisory locks are cooperative; old hosts, direct saver calls and external scrip
 Each participating saver operation also holds a shared transaction-level guard and validates the activity session
 before its SQL. A lost session therefore fences later graph reads/writes; loss after validation is covered until
 the saver transaction commits. Never silently reconnect while active scopes would be unprotected.
+
+## ADR-050: Check references in visible evidence and refresh tool reads (Local, unreleased)
+
+A project can have many similar decisions. Probe explicit identifiers early and verify them in the text being returned. Topic overlap, stale search phrases and vector proximity alone cannot substitute for a requested identifier. A topical reference to the previous conversation has no implicit one-day deadline.
+
+For explicit multi-source searches, combine bounded term rankings before truncation. This keeps frequent introductory words from exhausting the candidate pool and leaves the existing raw policy, duplicate threshold and prompt budgets intact. Use two-character phrases across long Chinese questions so a prefix cannot consume every probe. For contiguous Han terms PostgreSQL checks literal projected raw text inside the namespace, since a whole sentence can map to one lexeme. This trades scan cost for recall without a migration. Use the entity ID for page readback. Keep thread-based disambiguation but bypass Runtime result caching because another writer can correct the shared space without notifying this process. Low-level explicit caches remain available. No index rebuild, new model calls or schema changes are required.
+
+## ADR-051: Resolve the current subject before caching a follow-up (Local, unreleased)
+
+An identical question can refer to a different project after a switch. Resolve mentions before lookup, include resolved IDs in the optional cache key and update thread focus even on a cache hit. Prefer the user's explicit mention over the author of an incidental fact. Reset transient thread focus when an explicit subject is ambiguous or a recognized project name is unknown. The existing namespace-scoped eviction operation supports an empty stack on both backends. No new entity, durable fact or placeholder is written.
+
+For strong pronouns without a unique subject, avoid adding new automatic context. Require evidence for recognized project properties while allowing several answers in one question. This favors fewer misleading injections at the cost of missing some shorthand. Save and recall can carry the owner separately from an assertion. Label matching prompt lines with the normalized name used in the question, which keeps alias resolution private and lets a model attribute equal or similar values correctly. Preserve separate labelled owners through duplicate suppression. Keep explicit lookup available for inspecting evidence. The local answer replay separates what the middleware injected from what the model answered.
+
+## ADR-052: Budget a contiguous passage of a raw turn (Local, unreleased)
+
+A full turn can exceed the context budget. Its first 200 characters can also be unrelated to the question. Select one passage of projected text before budgeting. Keep the source ID, mark omitted edges and validate scoped names and references on the visible evidence. Combining distant sentences could imply a relationship the speaker never stated. For supported personal questions, require a nearby detail in the same sentence. Keep role and length as ranking signals and preserve ordinary keyword inspection. No model, persisted summary or schema migration is needed.
+
+## ADR-053: Favor complementary evidence for measured totals (Local, unreleased)
+
+Repeated discussions can crowd out another part of a comparison. Count each spelling family once per event, then discount repeated terms, particularly within the same session. Use a soft discount because two unrelated costs may be reported together. Do not generate sums, combine quotes or change the caller's limit. A recognized port or version without measurement evidence should not suppress raw fallback for an explicit measured total. Preserve the configured raw policy and Atom-only automatic injection.
+
+Expose known speakers in the existing multi-source `role_hint` field from the event type. A role embedded in a message or arbitrary payload cannot establish its source. Keep the timestamp, raw layer and original path intact. This lets the host distinguish a proposal from a report, while leaving their interpretation to the reader.
+
+## ADR-054: Check complete search responses during performance work (Local, unreleased)
+
+A correct source can survive a hit-rate comparison while the supporting passage, order, timestamp or speaker changes. Hash the public response after stopping the search timer. Compare the ordered hits and all other fields, including responses to unlabelled and unanswerable queries. Keep strict comparison opt-in since retrieval experiments intentionally change results. Existing reports remain usable for hit-rate comparisons.
+
+Restrict reuse to one query. Never cache a past search to improve a repeated-query timing. Bound Jaccard by the ratio of set sizes and prune only when strictly below the caller's threshold. Preserve the Unicode fallback for estimate cues and the same rounding of Han and other characters.
+
+## ADR-055: Keep completed raw probes on timeout (Local, unreleased)
+
+Discarding the entire raw source because of one slow term can turn known evidence into a false miss.
+Publish complete per-term results up to the existing FTS deadline. Do not stream individual rows,
+reissue a slow query, or mix partial lists from different requests. Keep the worker slot reserved
+until a running driver call exits. Use a separate bounded pool so a slow history lookup does not
+take an embedding worker. Rank and filter the snapshot in the caller, including hidden event,
+thread and owner checks. This can cost more than returning an empty answer.
+
+Favor subject terms before shared quantity cues on aggregate questions. For longer Han questions,
+retain the first probe and visit short phrases in later clauses early. A deadline can still interrupt
+a multi-part query. Keep the term set, spelling allocation, reference priority and original fusion
+order independent of scheduling. This avoids changing ties on complete reads.
+
+Expose an incomplete lookup only through the existing optional warning and empty-result reason.
+Preserve any index maintenance hint. Keep incomplete answers out of the recall cache. A partial
+lookup cannot establish that a fact is absent or that every operand has been found.
+
+## ADR-056: Bound output-length recovery by splitting the failed input (local implementation)
+
+Keep the configured output cap, transport policy, and candidate commit boundary. Split only after an explicit
+length signal. Re-render each request with the same rules and only its own source events. Preserve the
+original event ID for text fragments. Retrying an identical request can waste calls, while automatically
+raising a cap can exceed a host's budget. A hard depth and split count limit the extra work per pass.
+When a child fails, expose no partial result from that split. Host retries can still repeat earlier full batches.
+An Episode failure cannot roll back an already committed candidate cursor.
+
+Proposed follow-up to [#126](https://github.com/TencentCloud/octop-memory/pull/126).
+For automatic budgets only, reserve one bounded increase before splitting an explicitly truncated root batch.
+Estimate from event size and recent usage for the same route, stage and reasoning preference. Keep explicit
+host ceilings fixed. When reported reasoning consumes all output tokens, stop built-in recovery immediately.
+Growing or splitting in that case can repeat the same cost without producing any structured output.
+Adapters opt in to task preferences and may apply them after routing. Legacy clients keep their signature.
+Missing usage details leave the ordinary bounded recovery path in effect.
+
+## ADR-057: Fuse evidence before allocating automatic prompt slots (local implementation)
+
+A flat rank offset can bury even the best semantic candidate below weak lexical hits. Keep one
+candidate per Atom with an independent rank for each retrieval path. Combine rank votes on the same
+scale with topical coverage, then apply small value and calendar cues. Preserve explicit caller
+weights and the broad-query recency prior. Charge owner quotas only for facts that fit the budget.
+A comparison may favor an unrepresented quote session. This cost is bounded by the candidate pool.
+A host may supply trusted participants to resolve a name collision. Frequency cannot establish identity.
+
+Revalidate live evidence after optional vector I/O. Separate bounded pools allow a timed-out stage
+to stop blocking the caller without creating an unbounded backlog. Local ONNX is opt-in under the
+derived projection in ADR-048. Retrieval alone cannot measure answer quality. Revisit weights and
+thresholds using paired coverage, precision controls and latency on fresh, representative histories.
+
+## ADR-058: Exclude direct withdrawals using source provenance (local implementation)
+
+A quotation of a forget request can survive as a positive assertion. Recheck cited sources at
+extraction, projection and prompt time. For new captures, atomically store the latest cutoff for a
+bounded exact statement scoped by host and author or anonymous conversation. Preserve raw evidence,
+allow later statements, and keep model-generated paraphrases out of the matching rule. A semantic
+match cannot establish consent to erase data. Receipts add a metadata write on matching turns and
+a batched lookup on affected read paths. Revisit coverage, key retention, and explicit tool behavior
+before extending this into an erasure workflow. See [limits](KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+## ADR-059: Separate quotation lookup from automatic recall (local implementation)
+
+People can ask what an assistant previously suggested. A sound memory system may have no durable
+user fact describing that suggestion. Permit a deliberate dialogue lookup with speaker labels,
+current conversation exclusions and paths for verification. The runtime checks raw access first.
+Ordinary prompt injection remains restricted to eligible Atoms. A history lookup neither promotes
+nor verifies a claim. Results are untrusted input. Omitted exclusions, a truncated excerpt, repeated
+words and missing term segmentation can all affect the result.
+
+For large histories, scope-aware lexical reads prioritize identifiers and can stop on a full window
+of local Han matches. This bounds repeated work on common terms. It can also miss a better cross-owner
+quotation. Keep typed field checks, aliases, explicit search and source validation independent. Revisit
+this tradeoff with multilingual coverage and latency checks on representative data. See
+[retrieval risks](KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+## ADR-060: Preserve owner identity through follow-ups and derived indexes (local implementation)
+
+The same short fact can be true of several owners. A follow-up can also change subject without
+repeating the property. Use per-thread focus and verified name resolution. A recognized unknown
+switch clears prior focus. Omit an ambiguous follow-up and honor explicit local-only wording.
+For a comparison, keep independent facts even when the text matches. Include bounded labels
+in the prompt budget. Skip cached comparisons because an entity merge can relabel an otherwise
+unchanged assertion. The host must still scope every request and choose independent thread IDs.
+
+Filter managed neighbors by resolved owner IDs before the nearest-neighbor limit. A stale index
+can omit a match. Check live SQL ownership and eligibility before rendering. Commit a merge and
+its journal atomically, then repair the vector metadata in bounded pages. Retain a separate sync
+path for failed updates or old writers. Reusing the immutable CPU graph within a process reduces
+duplicate loads. Keep queries, tokenizers and stores separate. A local model still needs cold
+startup time and may outlive a request until the last provider releases it.
+
+## ADR-061: Validate links on read and distinguish interrupted recall (local implementation)
+
+A stored path can outlive the permission to return a recalled fact. An assistant-only quote
+can also repeat its withdrawn parent. Recheck the direct user turn using the host, session and
+thread relationship already recorded by each backend. Apply the same rules to active Atoms
+and raw dialogue before tool delivery, even for old paths and cache hits. Preserve low-level
+audit reads and later independent restatements. This adds batched reads and cannot establish
+the origin of an unrelated summary. See [policy limits](KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+A normal empty result and a stage timeout need different treatment. Return available evidence,
+skip caching timed-out results and let callers collect per-call checkpoint timings without query
+text. Restrict optional ONNX truncation to queries, so an experiment on long inputs does not
+change document embeddings. Keep full-length queries by default. Use the Atom ID to order
+equal-distance neighbors within the returned set. No extra embedding or answer call is required.
+
+## ADR-062: Return source locations for explicit screen verification (local implementation)
+
+A captured accessibility snapshot can be much larger than a prompt. Generic archive scoring
+often selects navigation text from a different site. On an explicit evidence request with
+application context, probe quoted labels and nearby controls. Apply current access, conversation,
+time and withdrawal filters first. Use the title, navigation and nearby distinct terms to rank
+bounded verbatim excerpts. A recognized site conflict excludes the result. Preserve a linked
+Markdown line range only when it can be read back. Old answers and requests for previous advice
+use dialogue retrieval.
+
+No new browser capture, embedding calls, automatic sources, storage tables or writes.
+A role on a snapshot describes its recorder. It conveys no approval or evidence of a completed
+action. Compare site mixing, requested-label visibility and readback cost separately from QA.
+
+## ADR-063: Separate the account role, speaker and fact owner (domain types superseded by ADR-064)
+
+The storage contract uses User for a namespace's account and Person for another human. A transcript
+can contain several speakers, each recorded as a user message. Collapsing both types by display name
+would transfer unrelated facts and change the meaning of existing preferences and exports.
+
+Keep both storage values. Apply one account resolver to implicit writes. Trust a typed speaker
+for attribution only with supporting evidence. Leave unclear ownership for review and deduplicate
+within one owner. A personal follow-up may use a unique, explicit human mention in its thread.
+An optional roster still disambiguates only a single matching name.
+
+This favors missed recall and extra review over attaching a claim to the wrong owner. Existing
+collisions remain visible. Revisit a single person identity plus namespace roles after stable host
+identity bindings, reversible migration and legacy readers can be verified together.
+
+## ADR-064: Person roles and independent Atom topics (PR #139)
+
+Keep ADR-063's ownership checks. Replace two human domain types with Person and a namespace owner flag.
+Keep the old SQL and backup discriminator at the boundary so old IDs, quotes, vector keys and owner-only
+dashboard reads survive. Never infer identity from a shared name. This choice does not provide durable
+external sender bindings.
+
+A subject can share many topics with other subjects. Store ordered links by Atom, with a normalized
+topic key inside each namespace. Treat the first link as the legacy tree label. Only explicit leaf
+labels or verifiable legacy manual-write evidence justify a backfill. Preserve mixed Fact entities.
+Use a neutral FK for facts with no subject. Exclude it from identity matching, automatic merging,
+personal summaries and thread focus. Prompt changes and SQL constraints need no graph service.
+
+## ADR-067: Verify neighbors before ranking visible claims (local implementation)
+
+An index may contain stale revisions, hidden sources or the wrong property. Keep a bounded
+reserve and assign semantic ranks only to eligible SQL facts. Retain independent lexical
+votes. Recheck identifiers before skipping the encoder, then verify live rows, Topic links,
+citations and subject resolution across inference. An exhausted reserve may yield no results.
+
+Keep the indexed text and default prompt policy unchanged. An optional local encoder can
+restore a small share of the original question after owner resolution. A second optional
+local model scores at most ten eligible assertions. Blend 65% of the base score with 35% of
+a relative logit weight, `exp((logit - best) / 4)`. Unscored tail items have zero model weight.
+On a bad batch or deadline, keep the base ordering subject to the same live checks. This
+lets deployments test model value and latency independently of document projection.
+For first-token encoders, opt in to CLS pooling and build a separate collection. Retain
+the existing identity and masked mean for every ONNX deployment that omits the option.
+
+Use checked source IDs and session membership to avoid repeated evidence. Only early
+reranked hits supported by both channels can link another message from the same subject.
+Keep the original shortlist, token budget, owner cap and aggregate-session diversity.
+Mixed tool results use one shared body allowance and retain manual evidence exclusions.
+
+Keep the first two selected facts stable while seeking complementary evidence. Use the live
+pre-model shortlist to detect independent agreement. A matching title can connect sessions
+for the same subject. Do not reinforce a one-session shortlist on aggregate questions.
+For an explicit two-part person question, follow only one verified relationship inside
+the remaining slots and budget. The contact does not become the next pronoun target.
+
+A low relative score does not establish that no answer exists. Check a concrete conflict
+against the whole visible set. For an empty first-person event lookup, require a unique
+account owner and matching calendar windows to use a later report. Preserve record times.

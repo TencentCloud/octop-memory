@@ -311,3 +311,34 @@ class TestCapWarning:
         assert result.cap_warning is not None
         assert "47" in result.cap_warning
         assert result.raw_count == 2
+
+
+def test_roles_are_explicit_and_legacy_people_remain_distinct() -> None:
+    inputs = [
+        {"name": "Riley", "entity_type": "Person", "role": "owner"},
+        {"name": "Riley", "entity_type": "Person", "role": "participant"},
+        {"name": "Riley", "entity_type": "User"},
+        {"name": "Riley", "entity_type": "Person"},
+        {"name": "Riley", "entity_type": "User", "role": "participant"},
+        {"name": "Riley", "entity_type": "Person", "role": "admin"},
+        {"name": "Riley", "entity_type": "Project", "role": "owner"},
+    ]
+    result = parse_extractor_output(_wrap_payload(*(_make_candidate_dict(subject=s) for s in inputs)), session_id=None)
+    assert [(c.subject_entity_type, c.subject_is_owner) for c in result.candidates] == [
+        ("Person", True),
+        ("Person", False),
+        ("Person", True),
+        ("Person", False),
+    ]
+    assert len(result.warnings) == 3
+    assert all("subject.role" in warning for warning in result.warnings)
+
+
+def test_topics_are_optional_bounded_labels_separate_from_aliases_and_search_phrases() -> None:
+    good = _make_candidate_dict(topics=[" API ", "", 4, "api", {"id": 1}, "x" * 49, "开发", "Docs", "Extra"])
+    invalid = _make_candidate_dict(topics="API")
+    result = parse_extractor_output(_wrap_payload(good, invalid), session_id=None)
+    first, second = result.candidates
+    assert first.payload == {"topics": ["API", "开发", "Docs"]}
+    assert first.subject_name == second.subject_name == "Octop Memory"
+    assert second.payload == {}

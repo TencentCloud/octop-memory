@@ -129,7 +129,8 @@ jobs:
 
             const assoc = pr.author_association || 'NONE';
             const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc);
-            const hasChinese = /[\u4e00-\u9fff]/.test(`${pr.title || ''} ${pr.body || ''}`);
+            // The bilingual template always contains Chinese, even for an English PR.
+            const hasChinese = /[\u4e00-\u9fff]/.test(pr.title?.trim() || pr.body || '');
 
             if (action === 'closed') {
               if (!pr.merged || isMaintainer) return;

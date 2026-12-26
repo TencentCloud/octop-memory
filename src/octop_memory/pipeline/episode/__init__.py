@@ -25,16 +25,19 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from octop_memory.domain.datetime import as_utc
-from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.identity import transcript_speaker
+from octop_memory.domain.retention import extraction_evidence
+from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
 from octop_memory.pipeline.episode.prompts import (
     EPISODE_EXTRACTOR_VERSION,
     render_episode_prompt,
 )
-from octop_memory.ports.llm import DEFAULT_EXTRACT_MAX_TOKENS, LLMClient
-from octop_memory.ports.llm._protocol import LLMClientError
+from octop_memory.ports.llm import LLMClient
+from octop_memory.ports.llm._protocol import LLMClientError, is_output_limit
+from octop_memory.ports.llm.budget import ExtractionBudget, InputLimitError
 from octop_memory.types import Episode, EpisodeEmotion, RawEvent
 
 logger = logging.getLogger("octop_memory.pipeline.episode")
@@ -63,6 +66,16 @@ class EpisodeExtractionResult:
     warnings: list[str] = field(default_factory=list)
     failure_reason: str | None = None
     llm_calls: int = 0
+
+
+def _diary_evidence(event: RawEvent) -> bool:
+    """A user_message may come from another participant in a transcript."""
+    if event.event_type != "user_message":
+        return False
+    if event.payload.get("speaker") is None:
+        return True  # ordinary single-account messages, including old captures
+    speaker = transcript_speaker(event)
+    return speaker is not None and speaker["role"] == "owner"
 
 
 def _serialize_events_for_prompt(events: list[RawEvent]) -> str:
@@ -97,7 +110,7 @@ class EpisodeExtractor:
         max_episodes: int = DEFAULT_MAX_EPISODES,
         extractor_version: str = EPISODE_EXTRACTOR_VERSION,
         temperature: float = 0.0,
-        max_tokens: int | None = DEFAULT_EXTRACT_MAX_TOKENS,
+        max_tokens: int | Literal["auto"] | None = None,
         keep_rules: str | None = None,
         skip_rules: str | None = None,
     ) -> None:
@@ -105,8 +118,9 @@ class EpisodeExtractor:
         self._max_episodes = max_episodes
         self._extractor_version = extractor_version
         self._temperature = temperature
-        # ``None`` = unset by the caller — keep the built-in budget.
-        self._max_tokens = DEFAULT_EXTRACT_MAX_TOKENS if max_tokens is None else max_tokens
+        self._max_tokens = None if max_tokens == "auto" else max_tokens
+        if self._max_tokens is not None and (isinstance(self._max_tokens, bool) or self._max_tokens <= 0):
+            raise ValueError("max_tokens must be a positive integer or auto")
         self._keep_rules = keep_rules
         self._skip_rules = skip_rules
 
@@ -121,11 +135,7 @@ class EpisodeExtractor:
         session_id: str | None = None,
     ) -> EpisodeExtractionResult:
         """Run extraction on a batch of raw events."""
-        events = [
-            event
-            for event in events
-            if not is_runtime_error(event) and not event.payload.get("manual_document_evidence")
-        ]
+        events = extraction_evidence(events)
         if not events:
             return EpisodeExtractionResult(episodes=[])
 
@@ -135,36 +145,65 @@ class EpisodeExtractor:
             if len(sids) == 1:
                 session_id = sids.pop()
 
-        events_json = _serialize_events_for_prompt(events)
-        # If filtering left no usable events, bail early.
-        try:
-            parsed_input = json.loads(events_json)
-        except json.JSONDecodeError:
-            parsed_input = []
-        if not parsed_input:
+        events = [event for event in events if _diary_evidence(event) or event.event_type == "assistant_message"]
+        if not events:
             return EpisodeExtractionResult(episodes=[])
 
+        def merge(parts: list[EpisodeExtractionResult]) -> EpisodeExtractionResult:
+            return EpisodeExtractionResult(
+                episodes=[episode for part in parts for episode in part.episodes],
+                warnings=[warning for part in parts for warning in part.warnings],
+                llm_calls=sum(part.llm_calls for part in parts),
+            )
+
+        result = LengthRecovery().run(events, lambda batch, depth: self._attempt(batch, session_id, depth), merge)
+        # A retry must not multiply the public limit for one extract() call.
+        if len(result.episodes) > self._max_episodes:
+            result.warnings.append(f"episode list truncated: {len(result.episodes)} > cap {self._max_episodes}")
+            result.episodes = result.episodes[: self._max_episodes]
+        return result
+
+    def _attempt(
+        self, events: list[RawEvent], session_id: str | None, depth: int
+    ) -> EpisodeExtractionResult | Truncated[EpisodeExtractionResult]:
+        # Assistant messages can give context, but cannot be cited as the
+        # owner's words. This also guards assistant-only retries after a split.
+        raw_event_index = {e.id: e for e in events if _diary_evidence(e)}
+        if not raw_event_index:
+            return EpisodeExtractionResult(episodes=[])
+        events_json = _serialize_events_for_prompt(events)
         prompt = render_episode_prompt(
             events_json,
             max_episodes=self._max_episodes,
             keep_rules=self._keep_rules,
             skip_rules=self._skip_rules,
         )
-        raw_event_index: dict[str, RawEvent] = {e.id: e for e in events}
 
+        budget = ExtractionBudget(
+            self._llm, "episode", sum(len(event.content) for event in events), self._max_tokens, retry=depth == 0
+        )
         try:
-            raw_output = self._llm.call_llm(
-                prompt,
-                tier="light",
-                temperature=self._temperature,
-                max_tokens=self._max_tokens,
-                response_format="json",
+            raw_output = budget.call(prompt, self._temperature)
+        except InputLimitError as e:
+            return Truncated(
+                EpisodeExtractionResult(episodes=[], failure_reason=str(e)), budget.split, "input context limit"
             )
         except LLMClientError as e:
+            if is_output_limit(e):
+                return Truncated(
+                    EpisodeExtractionResult(
+                        episodes=[],
+                        warnings=budget.warnings,
+                        failure_reason="LLM call failed: finish_reason=length",
+                        llm_calls=1 + budget.extra_calls,
+                    ),
+                    budget.split,
+                )
             return EpisodeExtractionResult(
                 episodes=[],
+                warnings=budget.warnings,
                 failure_reason=f"LLM call failed: {e}",
-                llm_calls=1,
+                llm_calls=1 + budget.extra_calls,
             )
 
         try:
@@ -178,14 +217,15 @@ class EpisodeExtractor:
         except _EpisodeParseError as e:
             return EpisodeExtractionResult(
                 episodes=[],
+                warnings=budget.warnings,
                 failure_reason=f"parse failed: {e}",
-                llm_calls=1,
+                llm_calls=1 + budget.extra_calls,
             )
 
         return EpisodeExtractionResult(
             episodes=episodes,
-            warnings=warnings,
-            llm_calls=1,
+            warnings=budget.warnings + warnings,
+            llm_calls=1 + budget.extra_calls,
         )
 
 
@@ -270,6 +310,8 @@ def _coerce_episode(
     if not isinstance(quote_event_id, str) or quote_event_id not in raw_event_index:
         raise _EpisodeParseError(f"quote_event_id {quote_event_id!r} not in batch")
     quote_event = raw_event_index[quote_event_id]
+    if quote_event.payload.get("speaker") is not None and verbatim not in quote_event.content:
+        raise _EpisodeParseError("owner quote does not match the cited message")
 
     source_refs = item.get("source_refs") or [quote_event_id]
     if not isinstance(source_refs, list):
@@ -278,8 +320,8 @@ def _coerce_episode(
     for ref in source_refs:
         if isinstance(ref, str) and ref in raw_event_index:
             valid_refs.append(ref)
-    if not valid_refs:
-        valid_refs = [quote_event_id]
+    if quote_event_id not in valid_refs:
+        valid_refs.append(quote_event_id)
 
     emotion_raw = item.get("emotion", "neutral")
     emotion: EpisodeEmotion = "neutral"

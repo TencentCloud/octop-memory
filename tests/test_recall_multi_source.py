@@ -10,6 +10,7 @@ import pytest
 
 from octop_memory.core import Memory
 from octop_memory.pipeline.recall import RecallSnippet, recall_multi_source
+from octop_memory.pipeline.recall.aggregate import aggregate_query
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 from octop_memory.types import AtomCard, Entity, RawEvent
 
@@ -229,3 +230,24 @@ class TestLayerField:
             text="hi",
         )
         assert s.layer == "raw"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("underestimated $3", 2.0),
+        ("MIGHT cost $3", 0.6),
+        ("he \u017fuggested $3", 0.6),
+        ("她预估 12 元", 0.6),
+        ("计费 十二元", 1.35),
+        ("人民币 ３元", 2.0),
+        ("Set aside $4", 0.6),
+        ("I was estimating $4", 0.6),
+        ("一" * 10000 + "？", 0.5),
+        ("nothing recorded", 1.0),
+    ],
+)
+def test_aggregate_preserves_boundaries_and_unicode(text: str, expected: float) -> None:
+    aggregate = aggregate_query("How much did I pay?")
+    assert aggregate is not None
+    assert aggregate.evidence_weight(text) == expected

@@ -1,11 +1,10 @@
 # octop-memory-harness
 
 **English** · [中文](README_CN.md)
-把本机终端接到 octop-memory MCP 的**客户端侧**安装器与 hooks。独立记忆服务提供
-MCP 接口和 token；这个包负责在 Claude Code / Codex / Cursor / Kiro / DSH 里自动召回、
-会话上报和 MCP 条目注册。Antigravity 支持通过 MCP 主动搜索和回读。
 
-Client-side installer and hooks that connect local coding terminals to the **Octop Memory** standalone HTTP MCP service. The server provides the MCP endpoint and per-client tokens; this package installs automatic recall, session capture hooks, and MCP server entries for **Claude Code**, **Codex**, **Cursor**, **Kiro**, and **DSH**.
+Use the installer to connect a coding terminal to the standalone Octop Memory HTTP MCP service.
+The server issues a separate token for each client. Claude Code, Codex, Cursor, Kiro, and DSH support
+automatic recall and session capture. Antigravity supports explicit search and readback through MCP.
 
 ## One-line quick install
 
@@ -47,7 +46,7 @@ octop-memory-harness install \
 - `--project /path/to/repo`: register MCP/hooks only for a single repository (hook scripts and token `config.json` still live under your user directory).
 - Uninstall: `octop-memory-harness uninstall [--terminals …] [--project …]`
 
-No credentials are baked into the installer: runtime tokens are written to per-terminal `config.json` files with mode `0600` outside any repository.
+The installer stores credentials in your home directory. Terminals with hooks use a private `config.json` file.
 
 ## Supported terminals
 
@@ -55,28 +54,24 @@ No credentials are baked into the installer: runtime tokens are written to per-t
 |---|---|---|---|
 | Claude Code | `~/.claude/hooks-events/` | `~/.claude/settings.json` | `UserPromptSubmit` recall + `Stop` capture |
 | Kiro | `~/.kiro/hooks/` | `~/.kiro/hooks/*.json` | Same as above |
-| DSH | — | `~/.dsh/bundles/dsh-octop-memory/` + profile | Native plugin `dsh-octop-memory` (npm-installed, in-process recall/capture; no hook bridge) |
-| Codex | `~/.codex/hooks/` | `~/.codex/config.toml` (hooks can reuse existing `hooks.json`) | `UserPromptSubmit` recall + `Stop` capture; MCP exposes `memory_get` and `memory_save` |
+| DSH | — | `~/.dsh/bundles/dsh-octop-memory/` + profile | Native plugin `dsh-octop-memory` (npm-installed, in-process recall and capture without a hook bridge) |
+| Codex | `~/.codex/hooks/` | `~/.codex/config.toml` (hooks can reuse existing `hooks.json`) | `UserPromptSubmit` recall + `Stop` capture. MCP exposes `memory_get` and `memory_save` |
 | Cursor | `~/.cursor/hooks/` | `~/.cursor/hooks.json` | Same as above |
-安装器不内置任何凭据：token 由你在运行时传入，按接入方式保存在用户目录。带 hook 的终端将凭据保存在本机私有的 `config.json` 中。
+| Antigravity | — | Global or project MCP configuration | Explicit search and readback |
 
-## 支持的终端
+The DSH native plugin is published in its own repository at <https://github.com/ArvinQi/dsh-octop-memory>.
 
-| 终端 | hooks 目录 | 注册位置 | 说明 |
-|------|-----------|---------|------|
-| Claude Code | `~/.claude/hooks-events/` | `~/.claude/settings.json` | UserPromptSubmit 召回 + Stop 上报 |
-| Kiro | `~/.kiro/hooks/` | `~/.kiro/hooks/*.json` | 同上 |
-| DSH | — | `~/.dsh/bundles/dsh-octop-memory/` + profile | 原生插件 `dsh-octop-memory`（npm 安装，进程内召回/上报），不装 hook 桥接 |
-| Codex | `~/.codex/hooks/` | `~/.codex/config.toml`，hooks 可沿用现有 `hooks.json` | UserPromptSubmit 召回 + Stop 上报，MCP 开放 `memory_get` 和 `memory_save` |
-| Cursor | `~/.cursor/hooks/` | `~/.cursor/hooks.json` | 同上 |
-| Antigravity | — | 全局或项目 MCP 配置 | 主动搜索与回读 |
-
-The DSH native plugin is published in its own repository: <https://github.com/ArvinQi/dsh-octop-memory>.
-
-## Codex MCP & review modes
 ## Antigravity MCP
 
-使用 `octop-memory-harness install --terminals antigravity --url https://<memory-host>/mcp/`，通过环境变量 `OCTOP_MEMORY_TOKEN` 提供空间 token。全局条目写入 `~/.gemini/config/mcp_config.json`。加上 `--project <dir>` 时，项目的 `.agents/mcp_config.json` 登记本机 Python stdio 转发器。转发器从用户目录读取端点和 token，再访问同一个 HTTP MCP。每台机器分别安装。重新打开项目后，使用 `memory_search` 搜索，再把命中的 `path` 传给 `memory_get`。`octop-memory-harness uninstall --terminals antigravity` 使用同样的项目范围卸载。
+Set `OCTOP_MEMORY_TOKEN` to the token for this client, then run
+`octop-memory-harness install --terminals antigravity --url https://<memory-host>/mcp/`.
+
+- A global installation stores the endpoint and authorization header in `~/.gemini/config/mcp_config.json`.
+- With `--project <dir>`, the project's `.agents/mcp_config.json` registers a local Python stdio relay.
+  The relay reads the endpoint and token from your home directory and connects to the HTTP MCP service.
+
+Install on each machine. Reopen the project, use `memory_search`, then pass a result's `path` to `memory_get`.
+To remove the registration, run `octop-memory-harness uninstall --terminals antigravity` with the same project scope.
 
 ## Codex MCP
 
@@ -84,7 +79,7 @@ The installer registers Streamable HTTP MCP. `http_headers_helper` reads credent
 
 With a read/write token, you can set `OCTOP_CODEX_EXTRACTION=codex` before installing. After the `Stop` hook captures the turn, if there are citable user messages, the current Codex conversation model runs one review follow-up (using Codex model quota) and either skips or submits 1–3 evidence-backed facts via `memory_propose(facts=[...])`. Each fact states a single independently updatable fact, preference, or decision with the source message ID and verbatim quote. Explicit `memory_save` remains available. Set `OCTOP_CODEX_EXTRACTION=server` and reinstall to switch back to server-side extraction. Both installer and server must support candidate proposals.
 
-Codex self-extraction first calls `memory_codex_related`; Octop-assisted extraction reads rules and related records from the same service. The model evaluates intent and durability sentence by sentence, submitting only long-term facts, preferences, or requirements while skipping transient instructions and pure questions. Repeated statements merge verbatim evidence into the existing memory; explicit reversals replace confirmed facts while preserving history, and uncertain changes enter review.
+Codex self-extraction first calls `memory_codex_related`. Octop-assisted extraction reads rules and related records from the same service. The model evaluates intent and durability sentence by sentence, submitting only long-term facts, preferences, or requirements while skipping transient instructions and pure questions. Repeated statements merge verbatim evidence into the existing memory. Explicit reversals replace confirmed facts while preserving history, and uncertain changes enter review.
 
 For read-only credentials, set `OCTOP_CODEX_READ_ONLY=1` to expose only `memory_get` and disable session capture. After installation, restart the MCP connection under **Settings → MCP Servers** and verify tools with `/mcp`, then review and trust the new hooks under **Settings → Hooks** or `/hooks`.
 
@@ -126,4 +121,4 @@ tail -f ~/.claude/hooks-events/octop-hook.log
 
 ## Sanitization
 
-Installers, hooks, and documentation contain no internal hostnames, personal identifiers, or credentials; tokens are supplied strictly at runtime by the user.
+Installers, hooks, and documentation contain no internal hostnames, personal identifiers, or credentials. You supply tokens at runtime.

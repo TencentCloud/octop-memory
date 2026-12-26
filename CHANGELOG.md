@@ -13,18 +13,61 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Added
 
-- Antigravity can search a memory space and read back the matching Atom through MCP. The terminal installer supports global and project-scoped registration.
-- Python, the CLI, and the standalone MCP server can enable semantic Atom search with OpenAI-compatible embeddings and persistent Chroma. Use `db sync-embeddings` to index existing Atoms stored in SQLite or PostgreSQL.
-- Added a [SQLite walkthrough](examples/decision_conflict_walkthrough.py) showing how to replace a decision, recall its current value, and trace the change through the original evidence and edit history (#82, #98, by @mig-builds).
+- Optional `embedding.contextual_query` and a local ONNX `embedding.reranker` for Atom-only search. Both reuse the existing projection and default to off. Local ONNX models may also use `pooling="cls"` in a separate projection. Masked mean remains the default.
+- Store independent topics across facts. People share one Person model with an account role. Upgrades retain legacy User inputs, IDs, evidence and v1 backups. Explicit participants stay out of owner diaries and ambiguous account writes enter review.
+- Explicit `corpus="evidence"` search on Python, bridge and standalone MCP returns dialogue quotations with speaker roles and source paths.
+- Optional local ONNX mean-pooled embeddings for the managed Chroma projection. Existing embedding providers and the disabled default are preserved.
+- Optional `now`, `context_entity_ids` and `per_entity_cap` keywords on `MemoryService.recall` for local calendar boundaries, verified name disambiguation and per-owner allocation.
 
 ### Changed
 
-- Added cooperative checkpoint guards (`Memory.checkpoint_activity(thread_id)`, `acheckpoint_activity(thread_id)`, and `checkpoint_maintenance(thread_id)`). PostgreSQL uses advisory locks; SQLite uses an in-process shared/exclusive lease plus a sidecar file lock for cooperating processes sharing the database file. Guards span from the first restore read through accepted background saver I/O, and maintenance skips busy threads. `backup_postgres_checkpoints(..., thread_id=...)` exports a single verified thread. Async activity scopes drain accepted saver I/O on cancellation and reject late writes from ended scopes on both backends.
+- Hybrid retrieval checks live scope and provenance before spending the semantic quota and favors independent evidence. Mixed tool results share a single Atom/raw allowance. A late semantic hit no longer repeats an already selected raw citation.
+- Automatic recall can follow a single visible person link for two-part questions. Hybrid selection protects the first pair while adding later supporting facts, rejects selected conflicts and checks field ownership on cache hits. Compatible local query views share one inference.
+- Look up separate subjects early in explicit history searches for totals and long Chinese questions. Preserve complete rankings and flag interrupted results.
+- Include inconclusive alias lookups and handled client errors in promotion and extraction `llm_calls`. This corrects reporting without adding requests or changing promotion decisions.
+- Match regular English `-es` variants such as `switch` and `switches` in both directions.
+- Track project switches and field follow-ups within a thread. Attribute facts from multiple named owners in the prompt, including equal values. Respect explicit current-message-only wording.
+- For explicit history checks, locate nearby controls in archived accessibility snapshots and return a line range when available. Literal MCP raw search also checks withdrawn sources.
+- Recheck withdrawn Atom and raw sources in tool searches and older links, including assistant-only citations. Improve handling of project switches and missing fields.
+- Report optional per-call stage timings and skip caching timed-out results. Allow shorter ONNX queries and break equal-distance ties within returned Chroma hits by ID.
+- Filter managed vector neighbors by resolved owner before truncation. Share the local CPU graph across live providers with the same model file, revision and thread count.
+- Distinguish calendar and rolling dates. Check project scope, environments and requested fields for prompt hits, look up exact identifiers early, and reduce lexical ranking work for common English and Chinese terms on both SQL backends.
+- Combine lexical, temporal and optional semantic evidence for automatic Atom recall. Apply entity limits after duplicate suppression and budget checks. Keep exact identifiers distinct and limit background reads after timeouts.
+- Filter explicit user withdrawals during extraction, prompt recall and indexing. New exact-statement cutoffs use namespace metadata without deleting raw history. Structured speaker metadata can disambiguate a quoted speaker during extraction.
 
 ### Fixed
 
-- SQLite threads with task-scoped subgraphs can now materialize the latest root checkpoint as an independent message snapshot before pruning older root ancestors and completed task subgraphs. Completion checks replay non-list message channels instead of treating `_DeltaSnapshot` or pending deltas as unfinished. Added `read_checkpoint_messages` (raising `CheckpointMessageError` on broken/cyclic ancestry or undecodable payloads) and `CHECKPOINT_RETENTION_CAPABILITY = 2`.
-- PostgreSQL checkpoint forks from retained history points now use native versions instead of sharing integer blob keys across messages and file state. Backup, check, and VACUUM locate checkpoint tables using the saver's connection configuration. SQLite pruning preserves persistent and unrecognized subgraphs, and both backends recognize snapshotted DeltaChannel final replies.
+- Keep account writes and duplicate detection scoped to one owner. Conflicting transcript speakers, ambiguous accounts and unsafe preference changes stay in review. Personal follow-ups and contact lookups check the resolved person.
+- Explicit history lookup keeps evidence from completed terms when another term times out. Search warns about incomplete results, including when there are no hits.
+- Aggregate questions give distinct supporting records priority. A deployment port alone no longer answers a request for elapsed minutes. Explicit raw search identifies known speakers in `role_hint`. Try `/history` and `/open 1` in [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval). The general recall benchmarks and trial now live there.
+
+- Explicit search can return a passage from a long raw turn that would exceed the result budget. It prioritizes the requested speaker and checks nearby evidence for supported personal questions. Read the source by its original path. The interactive trial keeps project focus for `/search`.
+
+- Recall checks ticket numbers and release identifiers in the displayed fact, and topical requests about the last conversation can reach older decisions. PostgreSQL can find Chinese phrases inside longer archived sentences. Tool search combines terms across archived turns, refreshes after edits, and returns readable `page/<entity_id>.md` paths for matching headlines.
+- Preserve externally assigned dialogue IDs when a search hit is opened with `memory_get`.
+- Roll back entity merges on journal failure, update both owner counts and refresh derived owner metadata after commit. Recheck cached ownership before returning a hit.
+
+## [1.0.9] - 2026-12-16
+
+### Added
+
+- Antigravity can search memory over MCP and open matching Atoms by path. The terminal installer supports global and project registration (#112).
+- Python, the CLI, and the standalone MCP server support optional semantic Atom search with OpenAI-compatible embeddings and persistent Chroma. Run `db sync-embeddings` to index existing SQLite or PostgreSQL Atoms (#112).
+- The CLI accepts `--json` before or after `atom list` and `recall` (#84, #94, by @Iamgs05).
+- Try the [HTTP MCP quickstart](examples/mcp_server_quickstart.py) to save, search, and read a fact (#83, #97, by @sofar-3rd). The [SQLite walkthrough](examples/decision_conflict_walkthrough.py) shows how to replace a decision and trace its evidence and edit history (#82, #98, by @mig-builds).
+- Added 18 English and Chinese recall evaluation cases. Two known false recalls remain tracked in #85 (#95, by @Yusyer174).
+
+### Fixed
+
+- The MCP server logs SQLite usage-counter write failures and continues serving authenticated requests. Invalid or revoked tokens still receive HTTP 401 (#105, #106, reported and fixed by @Juanjuanoio).
+- SQLite can snapshot the latest root messages before pruning older ancestors and completed task subgraphs. It keeps persistent and unrecognized subgraphs. Both backends recognize final replies in DeltaChannel snapshots. `read_checkpoint_messages` raises `CheckpointMessageError` on broken or cyclic ancestry or decoding errors. `CHECKPOINT_RETENTION_CAPABILITY` is now 2 (#119).
+- PostgreSQL checkpoint forks use native versions to avoid collisions between message and file data. Backup, checks, and VACUUM use the saver's connection settings to locate tables (#119).
+
+### Changed
+
+- Candidate and Episode extraction adapt output budgets to input size and recent usage when `extraction.max_tokens` is unset or `"auto"`. Explicit caps still apply. Compatible clients support per-stage `extraction.reasoning`. The built-in client stops retrying a truncated batch if reasoning consumed all reported output tokens (#127).
+- Explicitly truncated batches can retry in smaller parts with bounded retries, preserving source IDs and output caps. Failed Candidate batches leave the cursor unchanged. CLI extraction and backfill avoid partial session writes (#126).
+- Hosts can coordinate checkpoint access with `Memory.checkpoint_activity`, `acheckpoint_activity`, and `checkpoint_maintenance`. Maintenance skips busy threads using PostgreSQL advisory locks or SQLite process and file locks. Async cancellation drains accepted writes and rejects late writes. `backup_postgres_checkpoints(..., thread_id=...)` can export one verified thread (#119).
 
 ## [1.0.8] - 2026-12-02
 

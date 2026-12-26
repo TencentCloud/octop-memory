@@ -16,7 +16,7 @@ from octop_memory.pipeline.episode.digest import (
     iso_week_key,
 )
 from octop_memory.pipeline.recall import recall_for_prompt
-from octop_memory.ports.llm import MockLLMClient
+from octop_memory.ports.llm import LLMOutputLimitError, MockLLMClient
 from octop_memory.types import Episode, RawEvent
 
 # ---------------------------------------------------------------------------
@@ -588,3 +588,65 @@ class TestEpisodeRecall:
         # Should not raise; rendered text may or may not reference
         # episodes depending on default source list.
         assert result is not None
+
+
+def test_episode_recovery_preserves_sources_and_never_emits_half_a_batch() -> None:
+    class Client:
+        fail_right = False
+
+        def call_llm(self, prompt: str, **options: object) -> str:
+            assert options["max_tokens"] == 450
+            assert "tool-hidden" not in prompt
+            ids = [eid for eid in ("left-id", "right-id") if eid in prompt]
+            if len(ids) > 1 or (self.fail_right and ids == ["right-id"]):
+                raise LLMOutputLimitError()
+            return _episode_payload(quote_event_id=ids[0])
+
+    events = [
+        _make_event("left-id", "I felt sad."),
+        _make_event("tool-hidden", "tool output", event_type="tool_result"),
+        _make_event("right-id", "I felt better."),
+    ]
+    client = Client()
+    extractor = EpisodeExtractor(llm=client, max_tokens=450)
+    result = extractor.extract(events)
+    assert result.failure_reason is None and result.llm_calls == 3
+    assert [e.quote_event_id for e in result.episodes] == ["left-id", "right-id"]
+    capped = EpisodeExtractor(llm=client, max_tokens=450, max_episodes=1).extract(events)
+    assert [e.quote_event_id for e in capped.episodes] == ["left-id"]
+    assert "episode list truncated: 2 > cap 1" in capped.warnings
+    client.fail_right = True
+    result = extractor.extract(events)
+    assert result.failure_reason and result.llm_calls == 3 and not result.episodes
+
+
+def test_diary_excludes_other_speakers_even_for_shared_names() -> None:
+    owner = _make_event("owner", "我今天升职了")
+    owner.payload["speaker"] = {"entity_type": "Person", "name": "Riley", "role": "owner", "id": "secret-1"}
+    other = _make_event("guest", "我今天搬家了")
+    other.payload["speaker"] = {"entity_type": "Person", "name": "Riley"}
+    invalid = _make_event("invalid", "未经确认的发言人")
+    invalid.payload["speaker"] = {"entity_type": "Person", "name": "Riley", "role": "unknown"}
+    assistant = _make_event("assistant", "恭喜你", event_type="assistant_message")
+    llm = MockLLMClient(default_response=_episode_payload(quote=owner.content, quote_event_id=owner.id))
+    extractor = EpisodeExtractor(llm=llm)
+    assert not extractor.extract([other, assistant, invalid]).episodes
+    assert not llm.calls
+    batch = [owner, other, assistant, invalid]
+    [episode] = extractor.extract(batch).episodes
+    assert episode.raw_event_ids == [owner.id]
+    prompt = llm.calls[0].prompt
+    assert owner.content in prompt and "secret-1" not in prompt
+    assert other.content not in prompt and invalid.content not in prompt
+    for source, quote in [(assistant, assistant.content), (other, other.content), (owner, other.content)]:
+        llm = MockLLMClient(default_response=_episode_payload(quote=quote, quote_event_id=source.id))
+        result = EpisodeExtractor(llm=llm).extract(batch)
+        assert not result.episodes and result.warnings
+
+
+def test_legacy_user_speaker_still_supplies_its_own_diary_evidence() -> None:
+    event = _make_event("owner", "我今天升职了")
+    event.payload["speaker"] = {"entity_type": "User", "name": "Riley"}
+    llm = MockLLMClient(default_response=_episode_payload(quote=event.content, quote_event_id=event.id))
+    [episode] = EpisodeExtractor(llm=llm).extract([event]).episodes
+    assert episode.raw_event_ids == [event.id]
