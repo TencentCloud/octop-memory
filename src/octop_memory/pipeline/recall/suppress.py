@@ -78,8 +78,8 @@ class SuppressionResult:
     dropped: list[tuple[RankedSnippet, RankedSnippet]]
 
 
-_WORD_RE = re.compile(r"[\w\u4e00-\u9fff]+")
-_HAN = re.compile(r"[\u4e00-\u9fff]")
+# One Han character, or a run of other word characters.
+_TOKEN = re.compile(r"[\u4e00-\u9fff]|[^\W\u4e00-\u9fff]+")
 _CONTRAST = re.compile(r"\d+(?:[.:-]\d+)*|\b(?:no|not|never|without|cannot|[a-z]+n't)\b|[不无禁止非未没]", re.I)
 
 
@@ -88,18 +88,9 @@ def _tokenize(text: str) -> set[str]:
 
     Coarse tokeniser for Jaccard. Split on non-word boundaries,
     lowercased, then explode multi-Han runs into single chars so
-    Chinese substring overlap is captured."""
-    pieces = _WORD_RE.findall(text.lower())
-    if text.isascii() or not _HAN.search(text):
-        return set(pieces)
-    tokens: set[str] = set()
-    for piece in pieces:
-        # Preserve the original treatment of mixed words such as "v2项目".
-        if han := _HAN.findall(piece):
-            tokens.update(han)
-        else:
-            tokens.add(piece)
-    return tokens
+    Chinese substring overlap is captured. Names and numbers written
+    next to Han text without a space ("用MySQL") stay separate tokens."""
+    return set(_TOKEN.findall(text.lower()))
 
 
 def jaccard(a: str, b: str) -> float:
