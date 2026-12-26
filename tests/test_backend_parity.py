@@ -294,6 +294,66 @@ class TestPromptEvidenceParity:
             assert backend.delete_raw_before(deadline) == 1
         assert memory.get_meta(key) is None
 
+    @pytest.mark.parametrize("orphan_only", [True, False])
+    @pytest.mark.parametrize("withdrawn", [True, False], ids=["withdrawn", "rejected"])
+    def test_prompt_exclusion_follows_replies_when_parent_is_purged(
+        self, backend: Any, orphan_only: bool, withdrawn: bool
+    ) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.storage.backends import prompt_exclusion_key
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        start = _now() - timedelta(hours=1)
+        parent = _make_raw(timestamp=start, content="I booked the Orchid suite.")
+        reply = _make_raw(
+            id="reply",
+            event_type="assistant_message",
+            timestamp=start + timedelta(seconds=1),
+            content="Confirmed, the Orchid suite is booked.",
+        )
+        fresh = _make_raw(id="fresh", timestamp=start + timedelta(seconds=2), content="What other rooms are free?")
+        other = _make_raw(
+            id="other",
+            event_type="assistant_message",
+            timestamp=start + timedelta(seconds=3),
+            content="The Lilac suite is available.",
+        )
+        backend.save_raw_batch([parent, reply, fresh, other])
+        if withdrawn:
+            backend.save_raw(_make_raw(id="control", content="Forget " + parent.content))
+        else:
+            memory.add_candidate(
+                _make_candidate(
+                    status="rejected", decided_at=start, raw_event_ids=[parent.id], quote_event_id=parent.id
+                )
+            )
+            assert memory.delete_rejected_candidates(before=_now(), limit=1) == 1
+
+        def purge_parent() -> int:
+            if orphan_only:
+                return memory.delete_orphan_raw_events(before=_now(), limit=1)
+            return backend.delete_raw_before(reply.timestamp)
+
+        def hits(query: str) -> list[str]:
+            return [s.source_id for s in service.recall(query, session_id="new", include_evidence=True).snippets]
+
+        assert not hits("orchid")
+        key = prompt_exclusion_key(reply.id)
+        with pytest.raises(RuntimeError, match="rollback"), backend.transaction():
+            assert purge_parent() == 1
+            assert memory.get_meta(key)
+            raise RuntimeError("rollback")
+        assert memory.get_raw(parent.id) and memory.get_meta(key) is None
+        assert purge_parent() == 1
+        assert memory.get_raw(parent.id) is None and memory.get_raw(reply.id)
+        assert not hits("orchid")
+        assert hits("lilac") == [other.id]
+        # Rejection is a prompt restriction only. A withdrawal also applies to explicit history.
+        assert bool(service.search("orchid", corpus="evidence")["hits"]) is not withdrawn
+        assert backend.delete_raw_before(fresh.timestamp) == 1
+        assert memory.get_meta(key) is None
+
     def test_supplement_obeys_session_and_withdrawal_across_requests(self, backend: Any) -> None:
         from octop_memory import MemoryService
 

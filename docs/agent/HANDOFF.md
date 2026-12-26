@@ -6,14 +6,20 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**[Model-guided single-user memory, PR #140](https://github.com/TencentCloud/octop-memory/pull/140) (review, unreleased).** ⚠️ Recall/write path change.
+**[Model-guided single-user memory, PR #140](https://github.com/TencentCloud/octop-memory/pull/140) (unreleased).** ⚠️ Recall/write path change.
 Candidate v3.0 and host-facts/v2 share property labels and repeat checks in `domain/proposals.py`.
 The extractor and one optional relation verdict handle semantics. An unconfirmed match cannot
 retire a fact. Codex changes require approval. Expired drafts use the same transactional writer
 and retain unresolved targets. Recheck withdrawals before disclosure and approval. See ADR-065.
 ADR-066 keeps historical quotations opt-in and prefetch Atom-only. No team support or schema change.
 
-Against 286ea06, 575 targeted SQLite/PostgreSQL checks passed. Frozen-output LoCoMo Top 5
+Integration with #141 passed 856 targeted checks across SQLite and PostgreSQL, including
+withdrawn repeats, obsolete approvals, expiry, surviving replies, retirement during history
+lookup and relation completion. A Python 3.13 subset passed 139 checks.
+The optional vector and Harness suites passed 64 and 8 checks respectively. The Octop parser
+accepted a mixed-turn fixture with a durable fact and an omitted temporary instruction.
+
+Earlier measurements compared a82ffd1 with 286ea06. Frozen-output LoCoMo Top 5
 coverage moved from 815 to 820 of 1,527, with 288/530 unchanged on the held-out split.
 LongMemEval-S default coverage stayed at 278/470. Matched Harness cases retained 129/144
 lexical and 141/144 hybrid. Each still has one unexpected injection in 70 negative cases.
@@ -21,8 +27,32 @@ The fixed 40-case risk suite still holds only 14 drafts. Test fresh model output
 and billing before rollout. Earlier archives without withdrawal receipts require separate
 reconciliation. No live data was migrated. See TEST_MATRIX and KNOWN_RISKS.
 
-**Person roles and Topic links** merged into `develop` in [#139](https://github.com/TencentCloud/octop-memory/pull/139).
-See ADR-064 for the v4 rollout, owner-aware roster filters and the mixed-writer restriction.
+**Embedding recall and complementary facts ([#141](https://github.com/TencentCloud/octop-memory/pull/141), merged into develop).** ⚠️ Recall/write path change.
+A person or project hit can omit a requested second fact. Topic similarity can also
+supply an unrelated object. Recheck eligibility, use independent support after
+the first two results and fill free slots only for an unambiguous owner. Keep
+automatic evidence limited to eligible facts. Contextual ONNX queries and local
+reranking are opt-in. No schema, extraction or promotion policy change.
+
+For the standalone proposal, fixed-score replay against the prior local hybrid
+profile (Jina at 0.32, five results) covered all sources on 838 vs 835 of 1,527
+archived LoCoMo questions and 317 vs 314 of 470 answerable LongMemEval-S
+questions. Nonempty unanswerables fell from 28 to 25 of 30. Gains in full
+coverage were on development examples only. Verify held-out answer quality,
+latency and abstention before rollout. See TEST_MATRIX for both backends and
+the real Harness consumer. The proposal is independent of #140.
+
+**Person roles and independent Topic links in [#139](https://github.com/TencentCloud/octop-memory/pull/139) (merged into develop).**
+⚠️ Recall/write path change. See ADR-064 and `TestPersonAndTopic`. Use `is_owner` to distinguish
+namesakes and filter participant-only rosters. Schema v4 adds per-Atom links and keeps v3 IDs.
+A disposable v3 database built by the previous PR head passed v4 read, edit, unlink, reopen and old
+owner-reader checks. Keep mixed-version writers offline. No production store was modified.
+The full SQLite and PostgreSQL gate passed 2,406 tests with 39 skips before the forced-rescan regression was added. Optional vector tests (36)
+and local Harness tests (8) also ran separately. Hermes and Linux FD accounting remain unverified locally.
+Across 6,081 frozen prompts the ordered evidence IDs and rendered text matched the previous PR head
+with a role-aware participant filter. Keeping the old type-only script reduced LoCoMo full coverage
+from 739 to 692. Replaying 2,661 archived proposals does not validate fresh extraction or answer QA.
+Follow up on same-role namesakes, evidence warnings, host roster forwarding and dashboard topic browsing.
 
 **Combined search candidate (local, unreleased).** ⚠️ Recall/write path change.
 The project recall draft and the Atom ranking changes now share one route. A turn such as

@@ -10,7 +10,7 @@ import os
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -184,26 +184,26 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         else:
             self._backend = backend
 
-        # Vector-search enhancement layer (optional)
-        try:
-            self.managed_embedding = ManagedEmbedding.open(self._backend, settings) if enabled else None
-        except BaseException:
+        # Until the checkpointer is ready the caller has no Memory to close.
+        # Roll back only resources acquired by this constructor.
+        with ExitStack() as opening:
             if isinstance(backend, str):
                 close = getattr(self._backend, "close", None)
                 if close is not None:
-                    close()
-            raise
-        if self.managed_embedding:
-            vector_index = self.managed_embedding.index
-            embedding_provider = self.managed_embedding.provider
-        self._vector_index = vector_index
-        self._embedding_provider = embedding_provider
+                    opening.callback(close)
+            self.managed_embedding = ManagedEmbedding.open(self._backend, settings) if enabled else None
+            if self.managed_embedding:
+                opening.callback(self.managed_embedding.index.close)
+                vector_index = self.managed_embedding.index
+                embedding_provider = self.managed_embedding.provider
+            self._vector_index = vector_index
+            self._embedding_provider = embedding_provider
 
-        self._checkpointer_pool: Any | None = None
-        # Postgres savers are built on first use (see _ensure_checkpointer);
-        # the lock keeps concurrent checkpoint calls from opening two pools.
-        self._checkpointer_lock = threading.Lock()
-        self._checkpointer = self._create_checkpointer()
+            self._checkpointer_pool: Any | None = None
+            # Postgres savers are built on first use. Prevent double opens.
+            self._checkpointer_lock = threading.Lock()
+            self._checkpointer = self._create_checkpointer()
+            opening.pop_all()
 
     def close(self) -> None:
         """Release the configured projection, checkpoint handles and business backend."""
@@ -580,6 +580,23 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     def get_candidate(self, candidate_id: str) -> Candidate | None:
         return self._backend.get_candidate(candidate_id)
 
+    @contextmanager
+    def _review_writer(self, caller: str | None) -> Iterator[None]:
+        """Serialize Codex proposals, expiry and approval for the same caller."""
+        with self._backend.transaction():
+            if caller:
+                # Take the writer lock before reading any mutable proposal or target.
+                self.set_meta("codex.writer." + caller, "1")
+            yield
+
+    def _checked_proposals(self, candidates: list[Candidate]) -> list[Candidate]:
+        """A retry may reference other turns whose evidence has since been withdrawn."""
+        refs = list(dict.fromkeys(ref for c in candidates for ref in (*c.raw_event_ids, c.quote_event_id)))
+        _, withdrawn = citation_controls(self._backend, refs)
+        if not withdrawn.isdisjoint(refs):
+            raise ValueError("user evidence is unavailable")
+        return candidates
+
     def propose_quote(
         self,
         event_id: str,
@@ -591,21 +608,14 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     ) -> Candidate:
         """Queue an exact excerpt from the caller's stored user message for review."""
         fact = CodexFact(event_id, kind, quote.strip(), quote.strip())
-        event = self._proposal_evidence(fact, caller)
-        candidate_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"octop:proposal:{event.id}:{fact.quote}"))
-        existing = self.get_candidate(candidate_id)
-        if existing:
-            return existing
-        proposal = self._quote_candidate(fact, event, candidate_id, "host-quote/v1", review_model)
-        try:
-            with self._backend.transaction():
-                self.add_candidate(proposal)
-        except DRIVER_ERRORS:
-            # Another server process may have committed the same quote first.
+        with self._review_writer(caller):
+            event = self._proposal_evidence(fact, caller)
+            candidate_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"octop:proposal:{event.id}:{fact.quote}"))
             if existing := self.get_candidate(candidate_id):
-                return existing
-            raise
-        return proposal
+                return self._checked_proposals([existing])[0]
+            proposal = self._quote_candidate(fact, event, candidate_id, "host-quote/v1", review_model)
+            self.add_candidate(proposal)
+            return proposal
 
     def _proposal_evidence(self, fact: CodexFact, caller: str) -> RawEvent:
         event = self.get_raw(fact.event_id)
@@ -671,21 +681,19 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             return [first_candidate, *(c for slot in slots[1:] if (c := self.get_candidate(slot)) is not None)]
 
         receipt = "codex.facts." + slots[0]
-        with self._backend.transaction():
-            # Acquire the same writer lock before reading a turn or any of its targets.
-            self.set_meta("codex.writer." + caller, "1")
+        with self._review_writer(caller):
             prior = self.get_meta(receipt)
             if prior is not None:
-                return [c for cid in json.loads(prior) if (c := self.get_candidate(cid))]
+                return self._checked_proposals([c for cid in json.loads(prior) if (c := self.get_candidate(cid))])
             if existing := existing_batch():
-                return existing  # turns captured before reconciliation receipts
+                return self._checked_proposals(existing)  # turns captured before reconciliation receipts
             accepted = []
             for fact, event, slot in zip(facts, events, slots, strict=False):
                 if fact.relation == "exception" or (fact.relation == "change" and not fact.value.strip()):
                     continue
                 accepted.append(self._apply_codex_fact(fact, event, slot, caller, review_model))
             self.set_meta(receipt, json.dumps([c.id for c in accepted]))
-            return accepted
+            return self._checked_proposals(accepted)
 
     def related_codex_facts(self, caller: str, texts: list[str]) -> list[dict[str, Any]]:
         return codex_review.related(self._codex_fact_targets(caller), texts)
@@ -769,7 +777,10 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             if not identical and (risk := evidence_risk(replace(candidate, assertion=target["assertion"]), event)):
                 return queue(EVIDENCE_REVIEW_PREFIX + risk)
             self._backend.append_codex_evidence(original, atom, event.id, fact.quote)
-            return original
+            updated = self.get_candidate(original.id)
+            if updated is None:
+                raise ValueError("candidate was reviewed concurrently")
+            return updated
 
         # A proposal identifies a fact to review. Only approval retires it.
         if fact.relation in ("change", "conflict") and fact.target_id == target["target_id"] and same:
@@ -2690,16 +2701,19 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             # transaction management doesn't conflict with the memory
             # backend's own writes (they may run concurrently from
             # different threads).
-            conn = sqlite3.connect(str(self._backend._db_path), check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
             from octop_memory.storage.backends.sqlite import SQLITE_BUSY_TIMEOUT_MS
 
-            conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            # The switch changes new writes only; both formats remain readable.
-            compact = os.environ.get("OCTOP_MEMORY_CHECKPOINT_DEDUP", "1") != "0"
-            saver = CompactSqliteSaver(conn=conn, compact=compact)
-            saver.setup()
-            return saver
+            with ExitStack() as opening:
+                conn = sqlite3.connect(str(self._backend._db_path), check_same_thread=False)
+                opening.callback(conn.close)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+                # The switch changes new writes only. Both formats remain readable.
+                compact = os.environ.get("OCTOP_MEMORY_CHECKPOINT_DEDUP", "1") != "0"
+                saver = CompactSqliteSaver(conn=conn, compact=compact)
+                saver.setup()
+                opening.pop_all()
+                return saver
 
         return None
 

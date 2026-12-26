@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, Self, runtime_checkable
 
-from octop_memory.domain.retention import OriginReader, ReplyParentReader
+from octop_memory.domain.retention import (
+    PROMPT_EXCLUSION_PREFIX as PROMPT_EXCLUSION_PREFIX,
+)
+from octop_memory.domain.retention import (
+    WITHDRAWN_REPLY,
+    OriginReader,
+    ReplyParentReader,
+)
+from octop_memory.domain.retention import (
+    prompt_exclusion_key as prompt_exclusion_key,
+)
 from octop_memory.types import (
     ActiveEntity,
     Alias,
@@ -31,13 +40,6 @@ from octop_memory.types import (
     RawEventType,
     Topic,
 )
-
-PROMPT_EXCLUSION_PREFIX = "prompt_excluded/v1/"
-
-
-def prompt_exclusion_key(event_id: str) -> str:
-    """Keep only an opaque ID while an archived source outlives its retired fact."""
-    return PROMPT_EXCLUSION_PREFIX + hashlib.sha256(event_id.encode()).hexdigest()
 
 
 def purged_references(rows: Iterable[Any]) -> set[str]:
@@ -60,6 +62,29 @@ class PromptEvidenceReader(OriginReader, ReplyParentReader, Protocol):
     def blocked_evidence_ids(self, event_ids: Sequence[str]) -> set[str]:
         """Return the requested sources cited by retired facts or unapproved drafts."""
         ...
+
+
+def reply_exclusions(
+    source: PromptEvidenceReader, parent_ids: Sequence[str], turns: Callable[[list[str]], Iterable[Any]]
+) -> dict[str, str]:
+    """Carry a suppressed user's policy onto its direct replies before raw GC breaks the link."""
+    if not parent_ids:
+        return {}
+    withdrawn = {key for key, origin in source.recall_origins(parent_ids).items() if origin.withdrawn}
+    held = withdrawn | source.blocked_evidence_ids(parent_ids)
+    if not held:
+        return {}
+    # Scan each affected conversation in order once. Resolving the parent of
+    # every later reply separately would be quadratic in a long session.
+    parents: dict[tuple[str, str | None, str | None], str] = {}
+    exclusions = {}
+    for row in turns(list(held)):
+        scope = (row["host"], row["session_id"], row["thread_id"])
+        if row["event_type"] == "user_message":
+            parents[scope] = row["id"]
+        elif (parent := parents.get(scope)) in held:
+            exclusions[prompt_exclusion_key(row["id"])] = WITHDRAWN_REPLY if parent in withdrawn else "1"
+    return exclusions
 
 
 class SearchIndexUpgradeRequired(RuntimeError):

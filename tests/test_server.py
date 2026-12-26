@@ -1042,7 +1042,13 @@ def test_delegated_codex_review_only_reads_the_credential_and_turns_evidence(bac
 
         local = {**batch, "octop_model_review": False, "session_id": "codex:local"}
         local_ids = _mcp_call(client, writer, "memory_capture", **local)["user_event_ids"]
-        assert "policy" in _mcp_call(client, writer, "memory_codex_related", event_ids=local_ids)
+        policy = _mcp_call(client, writer, "memory_codex_related", event_ids=local_ids)["policy"]
+        delegated = _mcp_call(client, writer, "memory_codex_review_evidence", **args, include_related=True)
+        # Octop validates a whole batch against these four relations. One extra
+        # enum value would discard durable facts alongside a one-off instruction.
+        assert delegated["policy"] == policy
+        assert "Omit temporary overrides" in policy
+        assert "only new, repeat, change or conflict" in policy
         _mcp_call(client, writer, "memory_capture", source="codex", content="Forget " + phrase, extract=False)
         for tool, params in (
             ("memory_codex_related", {"event_ids": local_ids}),

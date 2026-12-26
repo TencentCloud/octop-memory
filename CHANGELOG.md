@@ -13,6 +13,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Added
 
+- Optional `embedding.contextual_query` and a local ONNX `embedding.reranker` for Atom-only search. Both reuse the existing projection and default to off. Local ONNX models may also use `pooling="cls"` in a separate projection. Masked mean remains the default.
 - Store independent topics across facts. People share one Person model with an account role. Upgrades retain legacy User inputs, IDs, evidence and v1 backups. Explicit participants stay out of owner diaries and ambiguous account writes enter review.
 - Explicit `corpus="evidence"` search on Python, bridge and standalone MCP returns dialogue quotations with speaker roles and source paths.
 - Optional local ONNX mean-pooled embeddings for the managed Chroma projection. Existing embedding providers and the disabled default are preserved.
@@ -23,6 +24,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 - Candidate v3.0 uses a shorter prompt for evidence, meaning and duration. Optional scope, aspect, value and relation fields preserve older records. Promotion checks quotations and comparable values, with at most one model comparison per candidate.
 - Codex `host-facts/v2` changes now require human approval before replacement. Similar wording alone cannot select an Atom to retire. MCP review and proposal retries exclude withdrawn sources, including citations added by a repeat.
 - Authorized callers can request a single untrusted historical quote with `MemoryService.recall(include_evidence=True)`. Default prefetch stays Atom-only. SQLite and PostgreSQL retain exclusion markers for surviving sources when rejected drafts and retired facts are purged.
+- Hybrid retrieval checks live scope and provenance before spending the semantic quota and favors independent evidence. Mixed tool results share a single Atom/raw allowance. A late semantic hit no longer repeats an already selected raw citation.
+- Automatic recall can follow a single visible person link for two-part questions. Hybrid selection protects the first pair while adding later supporting facts, rejects selected conflicts and checks field ownership on cache hits. Compatible local query views share one inference.
 - Look up separate subjects early in explicit history searches for totals and long Chinese questions. Preserve complete rankings and flag interrupted results.
 - Include inconclusive alias lookups and handled client errors in promotion and extraction `llm_calls`. This corrects reporting without adding requests or changing promotion decisions.
 - Match regular English `-es` variants such as `switch` and `switches` in both directions.

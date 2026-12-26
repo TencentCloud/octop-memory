@@ -25,6 +25,7 @@ from octop_memory.storage.backends import (
     _Unset,
     prompt_exclusion_key,
     purged_references,
+    reply_exclusions,
 )
 from octop_memory.storage.backends import topics as topic_store
 from octop_memory.storage.backends.fts_text import (
@@ -1195,16 +1196,39 @@ class SqliteMemoryBackend:
     @locked_sqlite_operation
     def delete_raw_before(self, before: datetime) -> int:
         """GC: delete events with ``timestamp < before``. Returns rows deleted."""
-        ns = self._ns
-        return self._delete_raw_rows(
-            f"DELETE FROM {ns}_raw_events WHERE timestamp < ?",
-            (before.isoformat(),),
-        )
+        return self._delete_raw_rows("timestamp < ?", (before.isoformat(),))
 
-    def _delete_raw_rows(self, sql: str, params: Sequence[Any]) -> int:
-        """Prune prompt exclusions in the same transaction as their source events."""
+    def _delete_raw_rows(self, predicate: str, params: Sequence[Any]) -> int:
+        """Keep reply policy, removal and pruning in one snapshot and transaction."""
+        table = f"{self._ns}_raw_events"
+
+        def turns(ids: list[str]) -> Iterator[sqlite3.Row]:
+            # Match reply_parent_ids: the largest user ID wins a timestamp tie.
+            yield from self._conn.execute(
+                f"""WITH scopes AS (
+                        SELECT DISTINCT host, session_id, thread_id FROM {table}
+                        WHERE id IN (SELECT value FROM json_each(?))
+                          AND (coalesce(session_id,'') <> '' OR coalesce(thread_id,'') <> '')
+                    )
+                    SELECT r.id, r.host, r.session_id, r.thread_id, r.event_type FROM scopes p JOIN {table} r
+                      ON p.host=r.host AND p.session_id IS r.session_id AND p.thread_id IS r.thread_id
+                    WHERE r.event_type IN ('user_message','assistant_message')
+                    ORDER BY atom_utc(r.timestamp), r.event_type DESC, r.id""",
+                (json.dumps(ids),),
+            )
+
         with self.transaction():
-            deleted = self._conn.execute(sql + " RETURNING id", params)
+            parents = self._conn.execute(
+                f"SELECT id FROM {table} WHERE ({predicate}) AND event_type='user_message'", params
+            )
+            exclusions = reply_exclusions(self, [r["id"] for r in parents], turns)
+            if exclusions:
+                self._conn.executemany(
+                    f"INSERT INTO {self._ns}_meta(key,value) VALUES (?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE excluded.value <> '1'",
+                    exclusions.items(),
+                )
+            deleted = self._conn.execute(f"DELETE FROM {table} WHERE {predicate} RETURNING id", params)
             while batch := deleted.fetchmany(512):
                 self._conn.execute(
                     f"DELETE FROM {self._ns}_meta WHERE key IN (SELECT value FROM json_each(?))",
@@ -2780,7 +2804,7 @@ class SqliteMemoryBackend:
         params = (cutoff_iso, limit)
         if dry_run:
             return int(self._conn.execute(f"SELECT COUNT(*) FROM ({victims})", params).fetchone()[0])
-        return self._delete_raw_rows(f"DELETE FROM {ns}_raw_events WHERE id IN ({victims})", params)
+        return self._delete_raw_rows(f"id IN ({victims})", params)
 
     @locked_sqlite_operation
     def get_meta(self, key: str) -> str | None:

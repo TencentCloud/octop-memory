@@ -551,7 +551,7 @@ labels or verifiable legacy manual-write evidence justify a backfill. Preserve m
 Use a neutral FK for facts with no subject. Exclude it from identity matching, automatic merging,
 personal summaries and thread focus. Prompt changes and SQL constraints need no graph service.
 
-## ADR-065: Check the cited passage before automatic writes (local implementation)
+## ADR-065: Check the cited passage before automatic writes (PR #140)
 
 A valid event ID can accompany a misquoted decision. Keep an independent assertion and a
 continuous primary quotation. Validate the source and single comparable typed values in code.
@@ -564,7 +564,7 @@ Surface similarity can queue review but cannot designate a replacement. Approval
 existing Atom only when a confirmed target still matches. Codex `host-facts/v2` changes also
 require human approval, even when the model is certain. Direct saves remain separate.
 
-## ADR-066: Bound a requested history quote to one result slot (local implementation)
+## ADR-066: Bound a requested history quote to one result slot (PR #140)
 
 Keep the automatic Atom default from ADR-059. Some questions ask for original words missing
 from a standalone assertion. Allow an authorized host to request one untrusted excerpt per
@@ -572,3 +572,34 @@ call. Reuse history search, check suppression and current conversation exclusion
 the quote budget. Keep the first four Atoms at limit five. A failed lookup leaves all Atoms
 intact. Never cache the mixed result or write it back as a fact. Retain opaque exclusions for
 retired evidence while its RawEvent survives garbage collection.
+
+## ADR-067: Verify neighbors before ranking visible claims (PR #141)
+
+An index may contain stale revisions, hidden sources or the wrong property. Keep a bounded
+reserve and assign semantic ranks only to eligible SQL facts. Retain independent lexical
+votes. Recheck identifiers before skipping the encoder, then verify live rows, Topic links,
+citations and subject resolution across inference. An exhausted reserve may yield no results.
+
+Keep the indexed text and default prompt policy unchanged. An optional local encoder can
+restore a small share of the original question after owner resolution. A second optional
+local model scores at most ten eligible assertions. Blend 65% of the base score with 35% of
+a relative logit weight, `exp((logit - best) / 4)`. Unscored tail items have zero model weight.
+On a bad batch or deadline, keep the base ordering subject to the same live checks. This
+lets deployments test model value and latency independently of document projection.
+For first-token encoders, opt in to CLS pooling and build a separate collection. Retain
+the existing identity and masked mean for every ONNX deployment that omits the option.
+
+Use checked source IDs and session membership to avoid repeated evidence. Only early
+reranked hits supported by both channels can link another message from the same subject.
+Keep the original shortlist, token budget, owner cap and aggregate-session diversity.
+Mixed tool results use one shared body allowance and retain manual evidence exclusions.
+
+Keep the first two selected facts stable while seeking complementary evidence. Use the live
+pre-model shortlist to detect independent agreement. A matching title can connect sessions
+for the same subject. Do not reinforce a one-session shortlist on aggregate questions.
+For an explicit two-part person question, follow only one verified relationship inside
+the remaining slots and budget. The contact does not become the next pronoun target.
+
+A low relative score does not establish that no answer exists. Check a concrete conflict
+against the whole visible set. For an empty first-person event lookup, require a unique
+account owner and matching calendar windows to use a later report. Preserve record times.

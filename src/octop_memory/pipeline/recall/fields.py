@@ -262,6 +262,38 @@ _PROJECT_FIELDS = (
 )
 
 
+_HEADCOUNT = re.compile(
+    r"人数(?:是|有|为)?(?:多少|几)$|(?:几|多少)(?:[名位](?!数|小数|数字|额|片|字|次)|个?人(?!名|员|民|事))"
+)
+_COMPOUND = re.compile(
+    r"[，。？\uff01!?;,\uff1b:：/\d]|以及|还有|另外|分别|和|或|与|跟|及|对比|比较|同时|"
+    r"谁|哪|怎么|如何|是否|能否|什么|几|多少|第|排名|原来|之前|上次|后来|曾经|现在|目前"
+)
+_SCHEDULE = re.compile(
+    r"(?P<event>[㐀-鿿]{1,32}?)(?:定在|定于|将在|将于|安排在|在|(?:日期|时间)[是为]?)"
+    r"(?:\d{4}年)?(?:\d{1,2}月(?:\d{1,2}[日号])?|\d{1,2}[日号])"
+    r"(?:[上下]午|晚上)?(?:\d{1,2}[:：]\d{2})?(?:举办|举行|开始|结束|进行)?[。.]?"
+)
+
+
+def dates_instead_of_count(question: str, assertions: list[str]) -> bool:
+    """A date alone is never a headcount. Keep partial evidence for compound questions."""
+    if not assertions or len(question) > 128:
+        return False
+    q = question.strip().rstrip("。？\uff01?!")
+    match = _HEADCOUNT.search(q)
+    if not match or _COMPOUND.search(q[: match.start()] + q[match.end() :]):
+        return False
+    return all((schedule := _SCHEDULE.fullmatch("".join(a.split()))) and schedule["event"] in q for a in assertions)
+
+
+def supports_requested_format(question: str, assertion: str) -> bool:
+    """A follow-up asking for a file format needs a visible value."""
+    if not _DOCUMENT_FORMAT.ask.search(question):
+        return True
+    return bool(_DOCUMENT_FORMAT.value.search(assertion) or "表格格式" in assertion)
+
+
 def field_lookup(topic: str, *, scoped: bool = False) -> FieldLookup | None:
     """Analyze the residual topic before question scaffolding or units are stripped."""
     for field in (_PHONE_NUMBER, _EMAIL_ADDRESS):

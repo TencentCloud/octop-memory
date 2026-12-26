@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import threading
+from contextlib import closing
 from time import monotonic
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -11,7 +13,22 @@ import pytest
 from octop_memory import Memory, MemoryService
 from octop_memory.pipeline.recall.multi_source import gather_candidates
 from octop_memory.pipeline.recall.parser import ParsedQuery
+from octop_memory.storage.vector import onnx
 from octop_memory.storage.vector.embeddings import OpenAIEmbeddingProvider
+
+
+@pytest.mark.parametrize("own_backend", [True, False])
+def test_partial_startup_closes_only_managed_resources(monkeypatch, own_backend):
+    from octop_memory import core
+
+    backend, projection = Mock(), Mock()
+    monkeypatch.setattr(core, "_resolve_memory_backend", Mock(return_value=backend))
+    monkeypatch.setattr(core.ManagedEmbedding, "open", Mock(return_value=projection))
+    monkeypatch.setattr(Memory, "_create_checkpointer", Mock(side_effect=OSError("cannot open saver")))
+    with pytest.raises(OSError, match="cannot open saver"):
+        Memory("opening", "sqlite" if own_backend else backend, embedding_config={"enabled": True})
+    projection.index.close.assert_called_once_with()
+    assert backend.close.call_count == int(own_backend)
 
 
 @pytest.fixture
@@ -32,6 +49,82 @@ def setup_projection(tmp_path, monkeypatch, request):
     )
     ns = "vec_" + uuid4().hex
     return ns, backend, settings, config
+
+
+@pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
+def test_local_query_views_and_pair_model_reuse_projection(setup_projection, monkeypatch):
+    ns, backend, settings, config = setup_projection
+    for patch in (
+        {"contextual_query": True},  # cannot expand the remote input
+        {"pooling": "cls"},  # remote models own their pooling
+        {"provider": "onnx", "contextual_query": 1},
+        {"reranker": {}},
+        {"reranker": {"model": "local", "url": "remote"}},
+    ):
+        with pytest.raises(ValueError, match=r"contextual_query|pooling|reranker"):
+            Memory(ns, backend, settings, embedding_config={**config, **patch})
+
+    provider = Mock(identity="pinned-local-model", vector_size=2)
+    provider.embed.return_value = [1.0, 0.0]
+    create_encoder = Mock(return_value=provider)
+    monkeypatch.setattr(onnx, "OnnxEmbeddingProvider", create_encoder)
+    scorer = Mock()
+    scorer.score.side_effect = lambda q, texts: [8.0 if "mango" in text else -8.0 for text in texts]
+    monkeypatch.setattr(onnx, "OnnxReranker", Mock(return_value=scorer))
+    config["provider"] = "onnx"
+    config["pooling"] = "cls"
+    with closing(Memory(ns, backend, settings, embedding_config=config)) as memory:
+        initial = memory.managed_embedding
+        assert not initial.contextual_query and initial.reranker is None
+        collection = initial.index.collection_name
+        first, owner, _ = memory.create_atom("An apple at noon.", entity_name="Wren")
+        second, _, _ = memory.create_atom("A mango at dinner.", entity_id=owner.id)
+        memory.create_atom("A pear at breakfast.", entity_name="Osprey")
+        memory.create_atom("Request CAT-310 was declined.", entity_id=owner.id)
+    provider.embed.reset_mock()
+
+    config.update(contextual_query=True, reranker={"model": "local", "threads": 3})
+    with closing(Memory(ns, backend, settings, embedding_config=config)) as memory:
+        managed = memory.managed_embedding
+        assert create_encoder.call_args.kwargs["pooling"] == "cls"
+        assert managed.index.collection_name == collection
+        assert managed.sync(status_only=True)["current"] == 4
+        provider.embed.assert_not_called()
+        service = MemoryService(memory)
+        query = "Wren refreshments"
+        provider.embed_query.side_effect = [[1.0, 0.0], [0.0, 1.0]]
+        lookups = Mock(wraps=managed.index.semantic_hits)
+        monkeypatch.setattr(managed.index, "semantic_hits", lookups)
+        stages = {}
+        result = service.recall(query, stage_timings_ms=stages)
+        assert [args.args[0] for args in provider.embed_query.call_args_list] == ["refreshments", query]
+        lookups.assert_called_once()
+        assert lookups.call_args.args[0] == pytest.approx([9 / 82**0.5, 1 / 82**0.5])
+        assert lookups.call_args.args[2] == 0.75
+        assert lookups.call_args.kwargs["entity_ids"] == (owner.id,)
+        scorer.score.assert_called_once()
+        assert scorer.score.call_args.args[0] == query
+        texts = scorer.score.call_args.args[1]
+        assert first.assertion in texts and second.assertion in texts
+        assert all("pear" not in t for t in texts)
+        assert "rerank" in stages and result.snippets[0].source_id == second.id
+        assert service.recall("Wren CAT-310 status?").snippets
+        assert service.recall("Wren").snippets
+        assert provider.embed_query.call_count == 2 and scorer.score.call_count == 1
+
+        batch = Mock(return_value=([1.0, 0.0], [0.0, 1.0]))
+        monkeypatch.setattr(type(provider), "embed_query_pair", batch, raising=False)
+        assert service.recall(query).snippets
+        batch.assert_called_once_with("refreshments", query)
+        assert provider.embed_query.call_count == 2
+        assert lookups.call_args.args[0] == pytest.approx([9 / 82**0.5, 1 / 82**0.5])
+
+        # A rejected batch and failed second view must not discard the first.
+        batch.side_effect = RuntimeError("unsupported batch")
+        provider.embed_query.side_effect = [[1.0, 0.0], RuntimeError("optional view unavailable")]
+        assert service.recall(query).snippets
+        assert lookups.call_args.args[0] == [1.0, 0.0]
+        assert batch.call_count == 2 and provider.embed_query.call_count == 4
 
 
 @pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)

@@ -23,7 +23,8 @@ about an alternative or a question about capabilities is skipped.
 For repeat/change/conflict provide the matching record's target_id. For change the exact quote must
 include both the changed value and the user's change/standing-rule wording. Copy value from the exact
 quote. A change requires explicit approval before replacing an existing fact.
-Use exception for a temporary override, or omit it. If a proposed value is refused, temporary, conditional
+Omit temporary overrides. Return only new, repeat, change or conflict as relation.
+If a proposed value is refused, temporary, conditional
 or merely under discussion, never label it as a durable change. An example, another person's
 preference, a different project, or a one-time exception does not change an existing default.
 A repeated user assertion IS new evidence: submit it even if the fact was already saved."""

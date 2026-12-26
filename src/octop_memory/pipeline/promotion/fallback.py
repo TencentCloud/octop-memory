@@ -97,7 +97,8 @@ def _promote_stale_needs_review(
     cutoff = when - timedelta(days=stale_days)
     worker = PromotionWorker(memory)
     promoted = []
-    # Keep referenced draft IDs stable until the user resolves the proposal.
+    # Skip known targets cheaply. The worker rechecks after taking the writer
+    # lock because a new proposal may arrive while processing this batch.
     pending: set[str] = getattr(memory.backend, "pending_codex_targets", set)()
     for cand in memory.list_candidates(status="needs_review", limit=limit):
         if cand.id in pending:

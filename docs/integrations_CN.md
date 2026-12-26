@@ -127,9 +127,27 @@ Python Runtime 的 `extraction.max_tokens` 支持 `null`、`"auto"` 或正整数
 }
 ```
 
-模型需接收 int64 的 `input_ids`、`attention_mask`，可选 `token_type_ids`，第一个输出为逐 token 向量。编码器按掩码做均值池化，再做 L2 归一化。请选用适配这种池化方式的模型。可选的 `query_prefix`、`document_prefix` 会原样拼接在文本前，含空格。更换外部权重文件或在原位置替换模型时，显式更新 `revision`。默认余弦阈值为 `0.75`，调整前需同时测试应命中与应留空的查询。阈值越低，越容易混入无关记忆。
+模型需接收 int64 的 `input_ids`、`attention_mask`，可选 `token_type_ids`，第一个输出为逐 token 向量。池化方式应与 ONNX 模型说明一致。默认 `pooling="mean"` 对未被掩码屏蔽的词元取均值，原有集合可继续使用。仅当模型用第一个词元表示整段文本时，才设置 `pooling="cls"`，首个词元不能被屏蔽。两者均做 L2 归一化。更换池化方式、维度或模型会使用独立索引。重新打开记忆库，运行 `db sync-embeddings` 并检查状态后再评测。HTTP 提供者请省略 `pooling`。可选的 `query_prefix`、`document_prefix` 会原样拼接在文本前，含空格。更换外部权重文件或在原位置替换模型时，显式更新 `revision`。默认余弦阈值为 `0.75`，调整前需同时测试应命中与应留空的查询。阈值越低，越容易混入无关记忆。
 
 Python 传入 `Memory(..., embedding_config=config["embedding"])`，CLI 和内置 MCP 服务读取顶层的 `embedding`。通过 `MemoryService.recall()` 或 MCP `memory_search` 查询，用 `memory_get` 回读路径。宿主释放实例时调用 `memory.close()`。
+
+仅检索 Atom 时，可以在 `embedding` 对象内分别试用下列设置。两项均默认关闭，修改后重开实例即可，无需重建索引。
+
+```json
+{
+  "contextual_query": true,
+  "reranker": {"model": "/models/local-pair-scorer", "threads": 2}
+}
+```
+
+- `contextual_query` 要求 `provider="onnx"`。适用的实体查询有两段输入。若均值池化模型支持动态批次、有填充符且两段输入都短、长度接近，就合批推理。其余情形分别编码。去掉主体后的问题占九成，完整问句占一成。归一化后只检索一次，使用原有余弦阈值。有明确时间窗口、精确编号、已识别字段或只指定主题时跳过额外编码。
+- `reranker` 需要可信本地目录，包含带 `<pad>` 或 `[PAD]` 的 `tokenizer.json`，以及位于 `onnx/model.onnx` 或 `model.onnx` 的 ONNX 序列分类器。整数输入类型同上，批大小与序列长度必须支持动态变化。首个输出应为 `[batch, 1]` 浮点数，每对分数越高表示越相关。CPU 线程数 `threads` 默认为 2，取值 1–16。只对筛选后的前十对问句与可见断言打分，每对最多 128 个 token。重排不读原始对话，也不发起额外网络请求。删除整个对象即可关闭。
+
+通过 `stage_timings_ms` 查看 `rerank`、`rerank_timeout` 和 `rerank_failed`。工作线程已满、请求超时或批次输出无效时，保留初排顺序并重新核对作用域。模型文件无效会在启动时报错。启用前用同一批正反例核对效果和高分位延迟。自动召回仍共用 200 毫秒的阶段预算，默认只展示 Atom。主动工具的多源混合搜索跳过这两项，原文和 Atom 正文共用一份额度。
+
+例如用户问“春季展览由谁布置？这位负责人要求物料清单用什么格式？”时，自动召回可沿有效事实中写明的一位负责人补充第二份证据。两条事实都要核对姓名。补查只走 Atom 词法检索，沿用原有条数和预算。可观察 `continuation` 与 `continuation_timeout`，不会自动展开整份档案或历史对话。
+
+当证据只出现同类的另一个姓名或规格，或问人数却只找到日期时，混合召回可能返回空。其他非空结果仍需核实。启用 `contextual_query` 后，若第一人称事件问题在时间窗内没有结果，可检查最相近的本人事实。按记录时刻换算后，事实里明确写出的相对时间必须与查询窗口相同。展示时间仍为记录时间。询问说过什么、显式工具和未来记录都不走这条补查路径。
 
 补建时指定服务实际使用的数据库及空间。PostgreSQL 将下例的 `--db ./example.db` 替换成指向目标库的 `--backend postgres --dsn "$TEST_POSTGRES_DSN"`。
 
@@ -270,7 +288,7 @@ Codex 安装器还会通过 Streamable HTTP MCP 开放 `memory_get` 和 `memory_
 
 使用读写 Token 时，安装前可设置 `OCTOP_CODEX_EXTRACTION=codex`。Stop 上报本轮原文后，如果有可引用的用户消息，就让当前 Codex 对话模型续跑一轮，消耗 Codex 模型额度。每轮可以跳过或一次通过 `memory_propose(facts=[...])` 提交 1–3 条有原话依据的事实。每条正文只写一个可独立更新的事实、偏好或决定，另附对应用户消息的 ID 和原文短引。用户明确要求长期保存时仍可用 `memory_save`。设置 `OCTOP_CODEX_EXTRACTION=server` 并重新安装可恢复服务端提取。安装器和服务端都需要支持候选提议。
 
-两种复核方式都由模型逐句判断意图和适用期限。用疑问句表达的长期要求可以保留，临时指令和纯提问会跳过。Codex 自提取调用 `memory_codex_related`，Octop 代提取调用 `memory_codex_review_evidence`。两者遇到包含已撤回来源的批次都会拒绝。重试提交时会重新核验原话。筛选相关草稿和 Atom 时会检查每条引用，包括后来追加的证据。
+两种复核方式都由模型逐句判断意图和适用期限。用疑问句表达的长期要求可以保留，临时指令和纯提问会跳过。为兼容 Octop，复核只返回 `new`、`repeat`、`change` 或 `conflict`。同一轮里可以跳过临时要求，保留长期事实。Codex 自提取调用 `memory_codex_related`，Octop 代提取调用 `memory_codex_review_evidence`。两者遇到包含已撤回来源的批次都会拒绝。重试提交时会重新核验原话。筛选相关草稿和 Atom 时会检查每条引用，包括后来追加的证据。
 
 `host-facts/v2` 的新事实进入待审。重复提议需与原陈述相同，或在相同范围下指向同一属性，且新引文能支持旧值。已有标签必须一致。措辞不同时，系统还会核对原陈述与新引文。证据存疑的草稿不能成为合并目标。通过证据和归属检查的 `change` 一律进入 `conflict`，即便用户明确改口也一样。若要替换，请提供匹配记录的 `target_id`，并在同一段原话中引用新值和变更要求。审批时系统再次确认关联目标仍可用且唯一。人工批准前保留原 Atom 或草稿，批准替换后保留历史。
 

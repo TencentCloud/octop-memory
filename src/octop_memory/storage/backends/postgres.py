@@ -29,6 +29,7 @@ from octop_memory.storage.backends import (
     _Unset,
     prompt_exclusion_key,
     purged_references,
+    reply_exclusions,
 )
 from octop_memory.storage.backends import topics as topic_store
 from octop_memory.storage.backends.namespace import normalize_namespace
@@ -1443,14 +1444,47 @@ class PostgresMemoryBackend:
 
     def delete_raw_before(self, before: datetime) -> int:
         with self._cursor() as cur:
-            cur.execute(
-                "DELETE FROM raw_events WHERE namespace = %s AND timestamp < %s RETURNING id",
+            return self._delete_raw_rows(
+                cur,
+                "WITH victims AS (SELECT namespace,id,event_type FROM raw_events WHERE namespace=%s AND timestamp<%s)",
                 (self._ns, before),
             )
-            return self._prune_prompt_exclusions(cur)
 
-    def _prune_prompt_exclusions(self, cur: Any) -> int:
-        """Prune prompt exclusions in the same transaction as their source events."""
+    def _delete_raw_rows(self, cur: Any, cte: str, params: Sequence[Any]) -> int:
+        """Preserve reply restrictions before deleting their source user turns."""
+
+        def turns(ids: list[str]) -> Iterator[Any]:
+            # Match reply_parent_ids: the largest user ID wins a timestamp tie.
+            cur.execute(
+                """WITH scopes AS (
+                       SELECT DISTINCT host, session_id, thread_id FROM raw_events WHERE namespace=%s AND id=ANY(%s)
+                         AND (coalesce(session_id,'') <> '' OR coalesce(thread_id,'') <> '')
+                   )
+                   SELECT r.id, r.host, r.session_id, r.thread_id, r.event_type FROM scopes p JOIN raw_events r
+                     ON p.host=r.host AND p.session_id IS NOT DISTINCT FROM r.session_id
+                     AND p.thread_id IS NOT DISTINCT FROM r.thread_id
+                   WHERE r.namespace=%s AND r.event_type IN ('user_message','assistant_message')
+                   ORDER BY r.timestamp, r.event_type DESC, r.id""",
+                (self._ns, ids, self._ns),
+            )
+            yield from cur
+
+        cur.execute(f"{cte} SELECT id FROM victims WHERE event_type='user_message'", params)
+        parents = [r["id"] for r in cur.fetchall()]
+        exclusions = reply_exclusions(self, parents, turns)
+        if exclusions:
+            cur.execute(
+                """INSERT INTO meta(key,value) SELECT * FROM unnest(%s::text[],%s::text[])
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE excluded.value <> '1'""",
+                ([self._meta_key(key) for key in exclusions], list(exclusions.values())),
+            )
+        # Recheck references in the deletion statement. A concurrent writer
+        # may have changed the batch; never delete an unchecked user turn.
+        cur.execute(
+            f"""{cte} DELETE FROM raw_events WHERE (namespace, id) IN
+                (SELECT namespace, id FROM victims WHERE event_type <> 'user_message' OR id=ANY(%s)) RETURNING id""",
+            (*params, parents),
+        )
         deleted = _rowcount(cur.rowcount)
         with cur.connection.cursor() as cleanup:
             while batch := cur.fetchmany(512):
@@ -2963,7 +2997,7 @@ class PostgresMemoryBackend:
                 ) AS elem
             ),
             victims AS (
-                SELECT r.namespace, r.id
+                SELECT r.namespace, r.id, r.event_type
                 FROM raw_events r
                 WHERE r.namespace = %s
                   AND r.timestamp < %s
@@ -2983,12 +3017,7 @@ class PostgresMemoryBackend:
                 cur.execute(f"{cte} SELECT COUNT(*) AS n FROM victims", params)
                 row = cur.fetchone()
                 return int(row["n"]) if row else 0
-            cur.execute(
-                f"{cte} DELETE FROM raw_events WHERE (namespace, id) IN (SELECT namespace, id FROM victims)"
-                " RETURNING id",
-                params,
-            )
-            return self._prune_prompt_exclusions(cur)
+            return self._delete_raw_rows(cur, cte, params)
 
     def _meta_key(self, key: str) -> str:
         return f"{self._ns}:{key}"

@@ -83,9 +83,14 @@ stores exclude drafts held for evidence review. The service checks every citatio
 a draft or active Atom. A valid repeat can append evidence to the draft and its live Atom. Differently
 worded repeats require matching scope, aspect and value, with the prior value supported by the new
 quote. The receiving assertion also passes evidence checks. The turn receipt includes merged IDs.
-Temporary exceptions are skipped. A valid `change` always enters `conflict`. Only a reviewer can
+The shared review prompt requests only `new`, `repeat`, `change` and `conflict` because Octop validates
+the entire batch. Omit temporary exceptions. A valid `change` always enters `conflict`. Only a reviewer can
 supersede a linked Atom or retire a draft. A model-supplied ID alone cannot establish that link.
 Approval rechecks withdrawals and requires the same unique target within the credential and scope.
+`Memory._review_writer` serializes Codex proposals, approvals and expiry for the same caller.
+Re-read the draft and all citations after acquiring the lock. A repeat returns the updated draft.
+After inference, discard any decision based on an obsolete review snapshot. Never wait for the model
+while holding the writer lock.
 
 ### Public API responsibilities
 
@@ -124,7 +129,9 @@ provide keyset scans and defer projection I/O until the outer transaction commit
 
 The same optional section accepts `provider` (default `openai`, also `openai-compatible`, `openai_compatible`, or `onnx`).
 For `onnx`, `model` is a trusted directory with `tokenizer.json` and `onnx/model.onnx` or `model.onnx`.
-`storage/vector/onnx.py` uses a CPU session and normalized, masked mean pooling. The graph must emit
+`storage/vector/onnx.py` uses a CPU session. ONNX-only `pooling` selects the masked mean (default
+`mean`, existing identity) or the unmasked first token (`cls`). Both paths L2-normalize. A change
+selects a different collection and requires a new sync. HTTP providers reject this key. The graph must emit
 token-level embeddings. `threads` controls intra-op threads (integer 1–16, default 2), `max_length`
 limits input tokens including prefixes (integer 8–8192, default 256). For managed ONNX, the Python
 embedding configuration and the CLI/MCP embedding section pass optional `query_max_length`
@@ -135,6 +142,15 @@ It can drop a constraint near the end of a long query. Both `query_prefix` and
 `document_prefix` default to empty strings. No HTTP key is needed. Local graph and tokenizer paths,
 sizes and mtimes, prefixes, document length and explicit revision participate in projection identity.
 Restart and resync when changing generations. Bump `revision` for changes to external weights.
+
+With managed embeddings, `embedding.contextual_query` (boolean, default false) allows a second
+local ONNX encoding on eligible entity-scoped Atom requests. `embedding.reranker` (object,
+absent by default) takes `model` (a trusted local ONNX pair classifier directory) and optional
+`threads` (integer 1–16, default 2). The classifier runs locally even when the primary encoder
+uses HTTP. Both options apply on reopen through the same Python, CLI and standalone MCP
+section. Neither changes document embeddings or the collection key. A host must forward
+the section explicitly. Check `stage_timings_ms` for a rerank stage and compare latency
+and injected sources on the target hardware. See [ADR-067](DECISIONS.md#adr-067-verify-neighbors-before-ranking-visible-claims-local-implementation).
 
 ### Recall threshold and result limits
 
@@ -486,6 +502,46 @@ Ordinary page apply retains legacy backend signatures; explicit version conditio
 
 ## Recall and reads
 
+`multi_source._admit_atoms` checks live revisions, scope, manual exclusions and evidence
+eligibility before assigning compact vector ranks. At the default limit of five, a managed
+search can inspect up to 60 neighbors and admit up to 20 semantic votes. A lexical match
+keeps its own rank when its semantic vote falls outside this window. For eligible local
+queries the optional contextual encoding mixes the focused topic and original request 9:1,
+normalizes once and uses the same single nearest-neighbor search and cosine floor.
+`OnnxEmbeddingProvider.embed_query_pair` batches compatible short inputs using right
+padding and separate masks. Otherwise the encoder retains the two independent calls.
+The pair classifier requires dynamic batch and sequence dimensions. A failed checkpoint
+setup releases the managed projection and any backend opened by `Memory`.
+
+With default weights and at least one eligible vector match, `rerank.refine_atoms` can score
+the first ten Atom candidates against the query. It skips explicit identifiers, mixed tool
+results and singleton lists. The router records explicit mentions before waiting on a model.
+After inference it rechecks live evidence and subject resolution. If identity changed,
+it can revoke its own pinned mention without overwriting a newer selection.
+`diversify.select_for_prompt` favors independent citations. For non-aggregate questions,
+a reranked lexical and vector match among the first
+two visible items may support a different message from the same resolved owner and session.
+On aggregate queries without named owners, repeated sessions incur a 0.30 penalty when
+they add no visible query terms and 0.18 otherwise. If the owner cap allows one named
+subject to fill the list, the final slot favors a second requested subject when eligible.
+Mixed tool search uses independent lexical and
+semantic ranks, refreshes eligible history and charges Atom and raw bodies to one allowance.
+
+From slot three, a title can connect independent sessions of one subject. A highly ranked
+lexical and semantic match for a named owner can reduce the repeat-session penalty, or a
+distinct citation can earn a vote if it also survived the pre-model shortlist.
+`scope.competing_target` and `fields.dates_instead_of_count` can suppress conflicting
+hybrid results before topical focus changes. A cache hit revalidates field ownership.
+
+`pipeline/recall/continuation.py` follows a visible link from an explicit subject to one
+person. It can restore a missing link and read a detail with lexical Atom probes, each
+limited to 15 ms within the shared budget. Additional facts need visible subject and topic
+support, active sources, space under the owner cap and enough remaining tokens. Check
+`continuation` and `continuation_timeout`. On empty first-person event lookups,
+`multi_source._reported_event` can admit the first managed contextual neighbor for the
+unique account owner if its relative date at record time matches the requested period.
+Explicit history and tool searches retain their timestamp filters.
+
 `pipeline/recall/names.py` resolves the longest known name or alias at each mention using one batched lookup. An ambiguous mention suppresses automatic atom injection unless the caller supplies exactly one matching participant ID. A contextual match restricts candidates to resolved owners. With a unique anchor, `multi_source._gather_atoms` searches the owner's atoms and normally also the global topic index. A full local window matching the scope can end a compact Han query early outside typed field lookups. A global hit owned elsewhere must explicitly mention the requested entity in its assertion or quotation. Reciprocal rank fusion combines both lists before existing reranking and budgeting. A topic without an anchor searches globally. Date restrictions apply before the backend candidate limit.
 
 `pipeline/recall/fields.py` identifies supported combinations of subject and requested value from the residual query. It expands the existing lexical searches and requires a matching value in the assertion. Scoped cross-owner field hits require a reference to the target in the evidence for that value. Candidate v3.0 retains optional `search_phrases` in the candidate payload. Promotion copies bounded phrases into the atom index. Replacing an assertion discards its generated phrases.
@@ -556,9 +612,13 @@ By default an Atom miss returns empty. Hermes prefetch and CLI use this default.
 An explicit `MemoryService.recall(include_evidence=True)` can request a single historical
 quote under `MemoryRuntime.prompt_evidence_policy`. `pipeline/recall/evidence.py` applies
 session, role, privacy, provenance, scope, duplicate and budget checks after Atom selection.
-The last slot accepts a raw excerpt only on success. Both built-in backends implement
+The last slot accepts a raw excerpt only on success. After history lookup, revalidate the selected
+Atoms and discard any that cannot be verified within the remaining budget. Both built-in backends implement
 `PromptEvidenceReader`. GC retains only a `prompt_excluded/v1/` key derived from each
 surviving source ID of a retired Atom or rejected Candidate, removed with the source.
+Before deleting a restricted parent turn, both backends transfer its exclusion to surviving direct
+replies in the same conversation. Withdrawal also blocks explicit history reads. A rejected draft
+alone restricts prompt quotation. Removing the reply removes its marker in the same transaction.
 Runtime `memory_search` explicitly passes `atom_only=False` for ordinary tools and preserves configurable raw fallback and host Markdown.
 OpenClaw hybrid prefetch sends `atomOnly: true`; Runtime then skips non-atom sources and host files. The plugin also filters
 host-prefetched/returned results and prompt rendering to canonical atom paths. Explicit tools keep existing sources.
@@ -588,7 +648,7 @@ original records for matching captions. `memory_get` reads the original evidence
 ## Storage and connections
 
 SQLite isolates namespaces with table prefixes; PostgreSQL uses shared `octop_memory` schema and namespace-first keys.
-Chroma/Qdrant are optional indexes, not replacements for relational data/transactions; real vector-backend validation is still missing.
+Chroma and Qdrant are optional indexes. SQL owns facts and transactions. Managed Chroma has real integration coverage. Qdrant tests use a mock.
 LangGraph checkpoints optionally persist execution state; `checkpoint_ns` differs from the memory namespace.
 SQLite and PostgreSQL retention select checkpoints by count or age, then keep the ancestry and writes needed by each survivor.
 The saver serializes planning and deletion in a single transaction per thread. Only a survivor that can restore

@@ -146,9 +146,27 @@ For offline CPU inference, point the same section at a trusted local model direc
 }
 ```
 
-The graph must accept int64 `input_ids` and `attention_mask`, optionally `token_type_ids`, and return per-token embeddings in the first output. The encoder uses masked mean pooling and L2 normalization. Choose a model designed for this pooling. Optional `query_prefix` and `document_prefix` are prepended verbatim, including whitespace. Explicitly bump `revision` for external data files or in-place model changes. Calibrate the cosine floor on both known matches and queries with no relevant facts before changing the default `0.75`. Lower thresholds can admit unrelated facts.
+The graph must accept int64 `input_ids` and `attention_mask`, optionally `token_type_ids`, and return per-token embeddings in the first output. Match the ONNX model’s documented pooling. The default `pooling="mean"` averages the unmasked tokens and retains the existing collection identity. Use `pooling="cls"` only for models that encode the whole text in the first token, which must be unmasked. Both paths L2-normalize. Changing pooling, dimensions or model opens a separate projection. Reopen the store, run `db sync-embeddings` and check its status before measuring recall. Omit `pooling` for HTTP providers. Optional `query_prefix` and `document_prefix` are prepended verbatim, including whitespace. Explicitly bump `revision` for external data files or in-place model changes. Calibrate the cosine floor on both known matches and queries with no relevant facts before changing the default `0.75`. Lower thresholds can admit unrelated facts.
 
 Pass the inner object as `Memory(..., embedding_config=config["embedding"])` in Python. The CLI and built-in MCP read the top-level section. Search through `MemoryService.recall()` or MCP `memory_search`; a returned path opens with `memory_get`. Call `memory.close()` when the host releases its instance.
+
+For Atom-only retrieval, try these settings independently inside the `embedding` section. Both default to off. Reopen the instance after a change. Neither requires a new index.
+
+```json
+{
+  "contextual_query": true,
+  "reranker": {"model": "/models/local-pair-scorer", "threads": 2}
+}
+```
+
+- `contextual_query` requires `provider="onnx"`. Eligible entity questions use two input views. A dynamic mean-pooling graph with a known padding token can process similar short views together. Other models use separate encodings. The focused question has nine parts of the weight and the original question has one. The normalized vector uses one lookup at the original cosine floor. Date windows, exact identifiers, recognized field lookups and topic-only scopes skip this extra view.
+- `reranker` requires a trusted local `tokenizer.json` with `<pad>` or `[PAD]` and an ONNX sequence classifier at `onnx/model.onnx` or `model.onnx`. The integer input types above apply. Both batch size and sequence length must be dynamic. The first output must contain one floating-point logit per pair, shape `[batch, 1]`, with higher values indicating a better match. CPU `threads` defaults to 2 (1–16). It scores at most ten query/visible-assertion pairs truncated to 128 tokens each, after filtering. No raw messages or additional network requests are involved. Leave the object out to disable it.
+
+Inspect `stage_timings_ms` for `rerank`, `rerank_timeout` or `rerank_failed`. A saturated worker, late call or bad batch leaves the original ranking in place, subject to a fresh scope check. Loading invalid model files fails at startup. Compare the same questions, negative controls and tail latency before adoption. Automatic recall keeps its shared 200 ms stage budget and its Atom-only default. Explicit mixed tool search skips both options and counts raw and Atom bodies against the same allowance.
+
+For a two-part question such as “Who coordinates the workshop, and what format do they want for the enrolment form?”, automatic recall may follow one person named by a visible Atom. It checks the name on both facts, uses only lexical Atom reads for the extra step and spends unused slots within the same budgets. Check `continuation` and `continuation_timeout`. There is no automatic profile or history expansion.
+
+Hybrid recall can leave the prompt empty when it finds only a competing name or measurement, or only a date for a headcount. Treat other nonempty results as evidence to check. With `contextual_query` enabled, a first-person event question with no in-window result can use the nearest owner fact when its relative date, resolved at recording time, matches the requested window. The displayed timestamp remains the record time. This fallback excludes questions about what was said, explicit tools and future records.
 
 Use the same database and namespace as the service for maintenance. For PostgreSQL, replace `--db ./example.db` with `--backend postgres --dsn "$TEST_POSTGRES_DSN"` pointing at the intended database.
 
@@ -291,7 +309,7 @@ With a writable token, set `OCTOP_CODEX_EXTRACTION=codex` at install time to use
 
 For a Codex terminal using an Octop-hosted model, choose a model on its read/write token in Shared Memory and run the generated setup prompt. The installer sets `OCTOP_CODEX_EXTRACTION=octop` and `OCTOP_CODEX_REVIEW_URL` to the Octop review endpoint (HTTPS or loopback). The Stop hook queues evidence IDs, the selected model reviews only this token’s captured user messages, and sends each assertion with a separate exact evidence quote. The provider credential stays in Octop.
 
-Both review modes classify intent and duration for each clause. A standing request phrased as a question can qualify. Skip temporary instructions and information requests. Native review calls `memory_codex_related`. Delegated review uses `memory_codex_review_evidence`. Both reject batches with withdrawn sources. Proposal retries recheck the evidence. Related drafts and Atoms are screened against every citation, including later additions.
+Both review modes classify intent and duration for each clause. A standing request phrased as a question can qualify. Skip temporary instructions and information requests. For Octop compatibility, return only `new`, `repeat`, `change` or `conflict`. Omit temporary clauses while retaining the durable ones in the same turn. Native review calls `memory_codex_related`. Delegated review uses `memory_codex_review_evidence`. Both reject batches with withdrawn sources. Proposal retries recheck the evidence. Related drafts and Atoms are screened against every citation, including later additions.
 
 For `host-facts/v2`, a new fact enters review. A repeat must match the assertion or the same scoped property with the previous value supported by the new quote. Known labels must agree. If the wording differs, the receiving assertion also undergoes evidence checks. A draft held for evidence review cannot receive a merge. A valid `change` always enters `conflict`, even when the correction is explicit. For a replacement, supply the matching record's `target_id` and quote the new value and the user's change instruction together. Approval rechecks that the linked target remains eligible and unique. The old Atom or draft remains in place until approval. History is retained.
 

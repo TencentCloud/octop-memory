@@ -15,7 +15,10 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 - Request prompt quotations only for authorized history lookups. An excerpt can be off-topic, stale
   or malicious. Store and display its role. A citation hit is not an answer check. Rejections or
   retirements purged before this version may have left no suppression record. An exclusion query
-  may scan held or retired references. A timeout leaves the Atom selection unchanged.
+  may scan held or retired references. If history times out, keep only Atoms that still pass the
+  final visibility check within the remaining budget.
+  Reply exclusion depends on the parent still being available when cleanup first records the link.
+  An upgrade cannot reconstruct lost links for previously purged turns.
 - An adapter can omit or ignore reasoning controls. Without usage details a length stop still triggers normal bounded recovery. Verify the actual route, usage and elapsed time.
 - The 20,000-character extraction budget estimates content plus overhead; it is not a strict prompt/token limit.
   Context preflight depends on host estimates and declared model limits. Missing or inaccurate hints
@@ -116,6 +119,27 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   `--setup-dry-run` previews configuration steps only. Deployment and real-host E2E require dedicated environments.
 
 ## Retrieval quality and validation
+
+- A vector window can still fill with withdrawn or out-of-scope neighbors. A shared session
+  can contain unrelated topics. Neither lexical agreement nor a high local pair score proves
+  answerability. Test unrelated follow-ups and distinct owners sharing a session. Review lost
+  citations, unsupported injections and latency alongside aggregate evidence gains.
+- Contextual ONNX queries may encode twice. Reranking uses up to ten pairs and truncates each
+  to 128 tokens. Long values and late negations may disappear from the model input. A saturated
+  or late pair scorer preserves base ranking and disallows result caching for the timed-out
+  request. Native work can outlive the deadline. Two scoring workers are shared per process.
+  Check load, thread counts, cold startup and invalid model configuration separately. Rechecks
+  across inference narrow the concurrent-edit window. They do not provide snapshot isolation.
+- A title or session can connect unrelated events. Lexical continuation can miss paraphrases
+  or mistake reported speech for a direct request. Ambiguous links and incomplete checks
+  can suppress the pair. Review both statements in context.
+- The conflict checks cover limited forms of names, measurements and calendar-only results.
+  They may miss aliases and implied counts. A nonempty result can still be unanswerable.
+  Review relative dates in later self-reports against the actual event, especially when one
+  assertion mentions multiple activities.
+- Padding can shift numeric outputs across ONNX exports. Compare both ranks and wall time
+  on the intended hardware. Worker deadlines cannot cancel native work. SQL contention
+  and identity rechecks can extend wall time beyond the shared budget.
 
 - Upgrade with a backup and a single writer version. Schema v4 projects explicit leaf topics once.
   Later writes by older libraries lack the links. A legacy package can only recover topic evidence
