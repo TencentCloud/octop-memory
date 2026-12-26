@@ -617,7 +617,8 @@ Atoms and discard any that cannot be verified within the remaining budget. Both 
 `PromptEvidenceReader`. GC retains only a `prompt_excluded/v1/` key derived from each
 surviving source ID of a retired Atom or rejected Candidate, removed with the source.
 Before deleting a restricted parent turn, both backends transfer its exclusion to surviving direct
-replies in the same conversation. Withdrawal also blocks explicit history reads. A rejected draft
+replies in the same conversation. Only assistant messages require a reply marker lookup.
+Manual facts incur no additional receipt query. Withdrawal also blocks explicit history reads. A rejected draft
 alone restricts prompt quotation. Removing the reply removes its marker in the same transaction.
 Runtime `memory_search` explicitly passes `atom_only=False` for ordinary tools and preserves configurable raw fallback and host Markdown.
 OpenClaw hybrid prefetch sends `atomOnly: true`; Runtime then skips non-atom sources and host files. The plugin also filters

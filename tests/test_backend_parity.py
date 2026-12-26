@@ -233,6 +233,27 @@ class TestAtomOnlyRecall:
 
 
 class TestPromptEvidenceParity:
+    def test_only_assistant_replies_request_parent_exclusions(
+        self, backend: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from octop_memory.domain import retention
+
+        manual = _make_raw(id="fact", event_type="manual", content="My favorite color is blue.")
+        reply = _make_raw(id="reply", event_type="assistant_message", content="Noted.")
+        backend.save_raw_batch([manual, reply])
+        requested = []
+        original = retention.prompt_exclusion_key
+
+        def track(event_id: str) -> str:
+            requested.append(event_id)
+            return original(event_id)
+
+        monkeypatch.setattr(retention, "prompt_exclusion_key", track)
+        assert not backend.recall_origins([manual.id])[manual.id].withdrawn
+        assert requested == []
+        assert not backend.recall_origins([reply.id])[reply.id].withdrawn
+        assert requested == [reply.id]
+
     def test_supplement_skips_unapproved_and_retired_sources_and_replies(self, backend: Any) -> None:
         from octop_memory import MemoryService
 

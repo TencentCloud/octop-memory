@@ -1955,7 +1955,7 @@ class PostgresMemoryBackend:
                 return {names[r["key"]]: r["value"] for r in cur.fetchall()}
 
             cur.execute(
-                'SELECT id,host,"user",session_id,thread_id,timestamp,'
+                'SELECT id,host,"user",session_id,thread_id,timestamp,event_type,'
                 "CASE WHEN event_type='user_message' THEN left(content,513) ELSE '' END AS hint "
                 "FROM raw_events WHERE namespace = %s AND id = ANY(%s)",
                 (self._ns, list(event_ids)),

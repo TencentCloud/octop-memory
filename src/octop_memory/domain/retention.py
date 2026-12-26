@@ -119,6 +119,7 @@ class OriginInput(NamedTuple):
     thread_id: str | None
     timestamp: datetime
     hint: str
+    event_type: str
 
 
 def origin_policy(
@@ -133,7 +134,7 @@ def origin_policy(
         policy[row.id] = RecallOrigin(row.session_id, control)
         if not control and (key := _scope_key(row.host, row.user, row.session_id, row.thread_id, row.hint)):
             prior[row.id] = key, row.timestamp
-        elif not row.hint:
+        elif row.event_type == "assistant_message":
             # A bounded raw GC pass may have removed a withdrawn parent but
             # left its reply. A rejected draft only restricts prompt quotes.
             replies[prompt_exclusion_key(row.id)] = row.id

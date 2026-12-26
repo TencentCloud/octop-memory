@@ -1723,7 +1723,7 @@ class SqliteMemoryBackend:
             )
 
         rows = self._conn.execute(
-            "SELECT id,host,user,session_id,thread_id,timestamp,CASE WHEN event_type='user_message' "
+            "SELECT id,host,user,session_id,thread_id,timestamp,event_type,CASE WHEN event_type='user_message' "
             "THEN substr(content,1,513) ELSE '' END AS hint "
             f"FROM {self._ns}_raw_events WHERE id IN (SELECT value FROM json_each(?))",
             (json.dumps(list(event_ids)),),
@@ -1738,6 +1738,7 @@ class SqliteMemoryBackend:
                     r["thread_id"],
                     parse_datetime_utc(r["timestamp"]),
                     r["hint"],
+                    r["event_type"],
                 )
                 for r in rows
             ),
