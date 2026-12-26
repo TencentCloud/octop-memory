@@ -16,7 +16,7 @@ one of the explicit downgrade conditions fires (low+low / dup / conflict
 LLM escalation (alias disambiguation, semantic dup, semantic conflict)
 is represented by :class:`LLMEscalationHook` from ``checks.py``.
 Current host adapters inject :class:`ModelEscalationHook` for entity
-disambiguation; duplicate/conflict checks remain rule-only in this worker.
+disambiguation or to classify a single pair of assertions.
 """
 
 from __future__ import annotations
@@ -24,12 +24,23 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
 from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX
 from octop_memory.domain.identity import GENERIC_USER_NAMES, UNASSIGNED_ENTITY_ID
+from octop_memory.domain.proposals import property_key
+from octop_memory.domain.retention import (
+    MANUAL_DOCUMENTS_RECALL_KEY,
+    OriginReader,
+    citation_controls,
+    eligible_history,
+    eligible_origins,
+    withdrawal_target,
+)
 from octop_memory.pipeline.promotion.checks import (
     LLMEscalationHook,
     PromotionOutcome,
@@ -144,8 +155,7 @@ class PromotionWorker:
 
         Candidates already in a terminal status (``promoted`` /
         ``rejected``) are skipped — the worker is idempotent w.r.t.
-        status, but DOES re-decide ``pending`` / ``needs_review`` /
-        ``conflict`` rows (so re-running after fixing data is safe).
+        status. Only a reviewer can release a recorded conflict.
         """
         decisions: list[CandidateDecision] = []
         for cand in candidates:
@@ -165,35 +175,97 @@ class PromotionWorker:
         cands = self._memory.list_candidates(status="pending", limit=limit)
         return self.promote(cands)
 
+    def _review_caller(self, candidate: Candidate) -> str | None:
+        # Only the immutable source identifies the writer. The draft may have
+        # changed while waiting for the lock, so check it again inside.
+        event = self._memory.get_raw(candidate.quote_event_id)
+        return event.user if event and event.host == "codex" else None
+
+    def _current_review(self, candidate: Candidate) -> Candidate | None:
+        """Rescheduling alone is harmless. Use the persisted timestamp for legacy decisions."""
+        current = self._memory.get_candidate(candidate.id)
+        if current is None or replace(candidate, decided_at=current.decided_at) != current:
+            return None
+        return current
+
+    def promote_stale(self, candidate: Candidate, *, when: datetime) -> bool:
+        """Expiry may admit an ordinary draft, never authorize an update or a merge."""
+        if candidate.status != "needs_review" or candidate.target_entity_id == UNASSIGNED_ENTITY_ID:
+            return False
+        if candidate.promotion_reason.startswith(
+            ("ambiguous entity name:", "possible entity alias ", "ambiguous account:")
+        ):
+            return False
+        caller = self._review_caller(candidate)
+        with self._memory._review_writer(caller):
+            # A proposal may now reference this draft even if its own row is unchanged.
+            if caller and candidate.id in getattr(self._memory.backend, "pending_codex_targets", set)():
+                return False
+            if self._memory.get_candidate(candidate.id) != candidate or check_evidence(
+                candidate, evidence_store=self._memory
+            ):
+                return False
+            owner = check_entity(candidate, resolver=self._memory)
+            if owner.kind != "promote":
+                return False
+            if owner.entity_id and check_conflict(candidate, entity_id=owner.entity_id, atom_lookup=self._memory):
+                return False
+            entity_id = owner.entity_id or self._create_entity(
+                canonical_name=owner.new_entity_canonical_name or candidate.subject_name,
+                entity_type=owner.new_entity_type or candidate.subject_entity_type,
+                is_owner=candidate.subject_is_owner,
+            )
+            self._apply_promote(
+                replace(candidate, confidence="low"),
+                entity_id=entity_id,
+                actor="rule",
+                when=when,
+                entity_outcome=replace(owner, reason="stale draft, verified before fallback"),
+            )
+            return True
+
     def approve(self, candidate: Candidate, *, entity_id: str | None = None) -> CandidateDecision:
         """User override: write the atom without re-running demotion checks.
 
         Dashboard / CLI "采纳" for ``needs_review`` and ``conflict`` rows.
         The automatic 5-check path would just park a conflict candidate
-        back in ``conflict`` (same polarity-flip still holds), so a human
-        accept has to skip check 5 and, when a live contradictory atom
-        exists, supersede it — "以这条草稿为准".
+        back in ``conflict``. A reviewer can supersede the recorded
+        target when it is still the unique matching live atom.
 
         Exact-match duplicates still merge (no second identical row).
         Terminal rows (``promoted`` / ``rejected``) raise ``ValueError``.
         """
         if candidate.status in ("promoted", "rejected"):
             raise ValueError(f"candidate {candidate.id!r} is already {candidate.status}")
-        if candidate.payload.get("manual_revision"):
-            from octop_memory.domain.retention import MANUAL_DOCUMENTS_META_KEY
+        with self._memory._review_writer(self._review_caller(candidate)):
+            current = self._current_review(candidate)
+            if current is None:
+                raise ValueError("the candidate has since changed; review the current version before approving")
+            candidate = current
+            refs = [*candidate.raw_event_ids, candidate.quote_event_id]
+            _, withdrawn = citation_controls(self._memory.backend, refs)
+            if not withdrawn.isdisjoint(refs):
+                raise ValueError("cannot approve withdrawn evidence")
+            if candidate.payload.get("manual_revision"):
+                from octop_memory.domain.retention import MANUAL_DOCUMENTS_META_KEY
 
-            with self._memory.backend.transaction():
                 record = json.loads(self._memory.get_meta(MANUAL_DOCUMENTS_META_KEY) or "{}")
                 if record.get("revision") != candidate.payload["manual_revision"]:
                     raise ValueError("The manual document changed; review the current version before approving")
-                return self._approve_one(candidate, selected_id=entity_id)
-        return self._approve_one(candidate, selected_id=entity_id)
+            return self._approve_one(candidate, selected_id=entity_id)
 
     # ------------------------------------------------------------------
     # Internal: per-candidate decision
     # ------------------------------------------------------------------
 
     def _promote_one(self, candidate: Candidate) -> CandidateDecision:
+        if candidate.status == "conflict":
+            return CandidateDecision(
+                candidate.id, PromotionOutcome("conflict", candidate.promotion_reason, candidate.target_entity_id)
+            )
+        if candidate.status == "needs_review" and self._current_review(candidate) is None:
+            # Never pass a stale assertion to a model or overwrite a newer decision.
+            return CandidateDecision(candidate.id, PromotionOutcome("needs_review", "the candidate has since changed"))
         # ---- check 1: long-term value -------------------------------
         outcome = check_value(candidate)
         if outcome is not None:
@@ -232,36 +304,65 @@ class PromotionWorker:
                 entity_type=entity_outcome.new_entity_type or candidate.subject_entity_type,
                 is_owner=candidate.subject_is_owner,
             )
-        # ---- check 4: duplicate -------------------------------------
-        outcome = check_duplicate(
-            candidate,
-            entity_id=entity_id,
-            atom_lookup=self._memory,
-            llm_hook=self._llm_hook,
-        )
-        if outcome is not None:
-            return self._apply_merge(candidate, outcome)
-
-        # ---- check 5: conflict --------------------------------------
+        # One read supplies exact duplicates and likely comparison pairs.
         outcome = check_conflict(
             candidate,
             entity_id=entity_id,
             atom_lookup=self._memory,
-            llm_hook=self._llm_hook,
+            llm_hook=None if entity_outcome.llm_calls else self._llm_hook,
+            can_compare=self._can_compare,
         )
         if outcome is not None:
-            return self._apply_conflict(candidate, outcome)
+            outcome = replace(outcome, llm_calls=outcome.llm_calls + entity_outcome.llm_calls)
+        else:
+            outcome = entity_outcome
 
-        # ---- happy path: write a new atom ---------------------------
-        return self._apply_promote(
-            candidate,
-            entity_id=entity_id,
-            entity_outcome=entity_outcome,
+        # Keep model calls outside the writer lock. A repeat or a withdrawal
+        # during inference invalidates every possible decision on the old draft.
+        retry = candidate.status == "needs_review"
+        caller = self._review_caller(candidate) if retry else None
+        with self._memory._review_writer(caller) if retry else nullcontext():
+            if retry and (
+                self._current_review(candidate) is None
+                or check_evidence(candidate, evidence_store=self._memory)
+                or (caller and candidate.id in getattr(self._memory.backend, "pending_codex_targets", set)())
+            ):
+                return CandidateDecision(
+                    candidate.id,
+                    PromotionOutcome("needs_review", "review evidence has changed", llm_calls=outcome.llm_calls),
+                )
+            if outcome.kind == "merge":
+                return self._apply_merge(candidate, outcome)
+            if outcome.kind == "conflict":
+                return self._apply_conflict(candidate, outcome)
+            if outcome.kind == "needs_review":
+                return self._apply_needs_review(candidate, outcome)
+            return self._apply_promote(candidate, entity_id=entity_id, entity_outcome=outcome)
+
+    def _can_compare(self, candidate: Candidate, atom: AtomCard) -> bool:
+        """Check both assertions before disclosing a pair to a model."""
+        source = self._memory.backend
+        if not isinstance(source, OriginReader) or atom.id not in eligible_origins(source, [atom]):
+            return False
+        if withdrawal_target(candidate.assertion) or withdrawal_target(candidate.verbatim_quote):
+            return False
+        refs = set(candidate.raw_event_ids) | set(atom.raw_event_ids) | {candidate.quote_event_id, atom.quote_event_id}
+        policy = json.loads(self._memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY) or "{}")
+        if not refs.isdisjoint(policy.get("demoted_raw_ids", ())):
+            return False
+        events = self._memory.get_raw_events_by_ids(sorted(refs))
+        return len(eligible_history(source, events)) == len(refs) and all(
+            event.event_type in ("user_message", "assistant_message") and not event.payload.get("content_redacted")
+            for event in events
         )
 
     def replace_from_evidence(
         self, candidate: Candidate, target: AtomCard, *, actor: Literal["auto", "user"]
     ) -> CandidateDecision:
+        if actor != "user":
+            return self._apply_needs_review(
+                candidate, PromotionOutcome("needs_review", EVIDENCE_REVIEW_PREFIX + "replacement requires approval")
+            )
         entity = self._memory.get_entity(target.entity_id)
         if entity is None or entity.is_owner != candidate.subject_is_owner:
             raise ValueError("the referenced memory has a different account role")
@@ -325,12 +426,25 @@ class PromotionWorker:
         # again and reject stale suggestions contradicted by a current exact name.
         if candidate.status == "conflict" and (target_id := candidate.payload.get("codex_target")):
             with self._memory.backend.transaction():
+                event = self._memory.get_raw(candidate.quote_event_id)
+                current = self._memory._codex_fact_targets(event.user) if event and event.user else []
+                key = property_key(candidate.payload)
+                targets = [r["target_id"] for r in current if key and property_key(r) == key]
                 target_atom = self._memory.get_atom(target_id)
                 if target_atom and target_atom.deprecated_at is not None:
                     raise ValueError("the referenced memory has since changed")
                 if target_atom and selected_id and selected_id != target_atom.entity_id:
                     raise ValueError("selected entity does not own the referenced memory")
                 previous = self._memory.get_candidate(target_atom.candidate_id if target_atom else target_id)
+                if not targets and previous and previous.extractor_version == "host-quote/v1":
+                    # Old quoted drafts had no labels. An explicit, unchanged target can still be approved.
+                    targets = [
+                        r["target_id"]
+                        for r in current
+                        if r["target_id"] == target_id and r["assertion"] == previous.assertion
+                    ]
+                if targets != [target_id]:
+                    raise ValueError("the referenced memory has since changed")
                 if previous and previous.subject_is_owner != candidate.subject_is_owner:
                     raise ValueError("the referenced fact has a different account role")
                 if candidate.subject_is_owner:
@@ -412,17 +526,23 @@ class PromotionWorker:
                 )
                 return self._apply_merge(candidate, duplicate, actor="user")
 
-        conflict = check_conflict(
-            candidate,
-            entity_id=entity_id,
-            atom_lookup=self._memory,
-            llm_hook=self._llm_hook,
-        )
+        # Approval is a human decision. Do not re-query the model or
+        # silently retarget an ambiguous/stale conflict to another atom.
+        supersede_id = None
+        if candidate.status == "conflict":
+            history = self._memory.list_journal(action="conflict", target_candidate_id=candidate.id, limit=1)
+            conflict = check_conflict(candidate, entity_id=entity_id, atom_lookup=self._memory)
+            # Older hosts could mark a conflict directly without a worker
+            # decision or journal. Preserve their explicit approval path.
+            # A worker decision with a missing log cannot be retargeted.
+            legacy = not history and candidate.decided_at is None
+            if conflict and (legacy or (history and conflict.matched_atom_id == history[0].target_atom_id)):
+                supersede_id = conflict.matched_atom_id
         approved = PromotionOutcome(
             kind="promote",
             reason="user-approved via dashboard",
             entity_id=entity_id,
-            matched_atom_id=conflict.matched_atom_id if conflict is not None else None,
+            matched_atom_id=supersede_id,
             llm_calls=entity_outcome.llm_calls,
         )
         return self._apply_promote(
@@ -430,7 +550,7 @@ class PromotionWorker:
             entity_id=entity_id,
             entity_outcome=approved,
             actor="user",
-            supersede_atom_id=conflict.matched_atom_id if conflict is not None else None,
+            supersede_atom_id=supersede_id,
         )
 
     # ------------------------------------------------------------------
@@ -533,7 +653,7 @@ class PromotionWorker:
                 action="conflict",
                 actor="rule",
                 target_entity_id=outcome.entity_id,
-                target_atom_id=outcome.matched_atom_id,
+                target_atom_id=outcome.matched_atom_id if outcome.confirmed_target else None,
                 target_candidate_id=candidate.id,
                 note=outcome.reason,
             )
@@ -548,8 +668,9 @@ class PromotionWorker:
         entity_outcome: PromotionOutcome,
         actor: Literal["user", "auto", "rule"] = "auto",
         supersede_atom_id: str | None = None,
+        when: datetime | None = None,
     ) -> CandidateDecision:
-        now = self._clock.now(UTC)
+        now = when or self._clock.now(UTC)
         # Use the earliest timestamp among raw_event_ids as occurred_at, so
         # it reflects when the event actually happened rather than when the
         # candidate was extracted (fixes wrong timestamps on re-extraction).
@@ -568,7 +689,7 @@ class PromotionWorker:
         # Wrap all writes in a single transaction so that a mid-flight
         # exception leaves no partial rows (RISK-013). SQLite and Postgres
         # both no-op nested ``_commit()`` while ``_in_transaction`` is set.
-        with self._memory._backend.transaction():
+        with self._memory.backend.transaction():
             # Ensure the entity has a branch node in the tree, then link the
             # new atom leaf under it so promoted facts are organized by entity.
             parent_id = (

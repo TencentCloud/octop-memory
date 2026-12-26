@@ -16,11 +16,21 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from octop_memory.domain.datetime import as_utc
+from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX
 from octop_memory.domain.identity import legacy_type
 from octop_memory.domain.raw_search import IMAGE_BLOCK_TYPES, IMAGE_PAYLOAD_FIELDS, IMAGE_PLACEHOLDERS
 from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
 from octop_memory.domain.topics import topic_id
-from octop_memory.storage.backends import _UNSET, CodexReviewEvidence, SearchIndexUpgradeRequired, _Unset
+from octop_memory.storage.backends import (
+    _UNSET,
+    PROMPT_EXCLUSION_PREFIX,
+    CodexReviewEvidence,
+    SearchIndexUpgradeRequired,
+    _Unset,
+    prompt_exclusion_key,
+    purged_references,
+    reply_exclusions,
+)
 from octop_memory.storage.backends import topics as topic_store
 from octop_memory.storage.backends.namespace import normalize_namespace
 from octop_memory.storage.backends.postgres_pool import acquire_pool
@@ -1042,6 +1052,8 @@ class PostgresMemoryBackend:
             # see that schema, since access may be granted later.
             postgres_legacy.lock_namespace(cur, self._ns)
             postgres_legacy.mark_purged(cur, self._ns)
+            cur.execute("DELETE FROM meta WHERE starts_with(key, %s)", (self._meta_key(PROMPT_EXCLUSION_PREFIX),))
+            total += _rowcount(cur.rowcount)
             # Delete children first so the return value also counts cascaded links.
             cur.execute("SET CONSTRAINTS ALL DEFERRED")
             for table in ("raw_capture_keys", *reversed(_TABLES)):
@@ -1432,12 +1444,53 @@ class PostgresMemoryBackend:
 
     def delete_raw_before(self, before: datetime) -> int:
         with self._cursor() as cur:
-            cur.execute(
-                "DELETE FROM raw_events WHERE namespace = %s AND timestamp < %s",
+            return self._delete_raw_rows(
+                cur,
+                "WITH victims AS (SELECT namespace,id,event_type FROM raw_events WHERE namespace=%s AND timestamp<%s)",
                 (self._ns, before),
             )
-            count = _rowcount(cur.rowcount)
-        return count
+
+    def _delete_raw_rows(self, cur: Any, cte: str, params: Sequence[Any]) -> int:
+        """Preserve reply restrictions before deleting their source user turns."""
+
+        def turns(ids: list[str]) -> Iterator[Any]:
+            # Match reply_parent_ids: the largest user ID wins a timestamp tie.
+            cur.execute(
+                """WITH scopes AS (
+                       SELECT DISTINCT host, session_id, thread_id FROM raw_events WHERE namespace=%s AND id=ANY(%s)
+                         AND (coalesce(session_id,'') <> '' OR coalesce(thread_id,'') <> '')
+                   )
+                   SELECT r.id, r.host, r.session_id, r.thread_id, r.event_type FROM scopes p JOIN raw_events r
+                     ON p.host=r.host AND p.session_id IS NOT DISTINCT FROM r.session_id
+                     AND p.thread_id IS NOT DISTINCT FROM r.thread_id
+                   WHERE r.namespace=%s AND r.event_type IN ('user_message','assistant_message')
+                   ORDER BY r.timestamp, r.event_type DESC, r.id""",
+                (self._ns, ids, self._ns),
+            )
+            yield from cur
+
+        cur.execute(f"{cte} SELECT id FROM victims WHERE event_type='user_message'", params)
+        parents = [r["id"] for r in cur.fetchall()]
+        exclusions = reply_exclusions(self, parents, turns)
+        if exclusions:
+            cur.execute(
+                """INSERT INTO meta(key,value) SELECT * FROM unnest(%s::text[],%s::text[])
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE excluded.value <> '1'""",
+                ([self._meta_key(key) for key in exclusions], list(exclusions.values())),
+            )
+        # Recheck references in the deletion statement. A concurrent writer
+        # may have changed the batch; never delete an unchecked user turn.
+        cur.execute(
+            f"""{cte} DELETE FROM raw_events WHERE (namespace, id) IN
+                (SELECT namespace, id FROM victims WHERE event_type <> 'user_message' OR id=ANY(%s)) RETURNING id""",
+            (*params, parents),
+        )
+        deleted = _rowcount(cur.rowcount)
+        with cur.connection.cursor() as cleanup:
+            while batch := cur.fetchmany(512):
+                keys = [self._meta_key(prompt_exclusion_key(r["id"])) for r in batch]
+                cleanup.execute("DELETE FROM meta WHERE key=ANY(%s)", (keys,))
+        return deleted
 
     def get_raw_events_by_ids(self, event_ids: list[str]) -> list[RawEvent]:
         """Batch-fetch raw events by a list of IDs (used to obtain occurred_at)."""
@@ -1493,16 +1546,19 @@ class PostgresMemoryBackend:
             cur.execute(
                 """SELECT c.id AS candidate_id, coalesce(a.id,c.id) AS target_id,
                    c.assertion AS candidate_assertion, coalesce(a.assertion,c.assertion) AS assertion,
+                   coalesce(a.raw_event_ids,c.raw_event_ids) AS raw_event_ids,
+                   coalesce(a.quote_event_id,c.quote_event_id) AS quote_event_id,
+                   coalesce(a.verbatim_quote,c.verbatim_quote) AS verbatim_quote,
                c.payload->>'scope' AS scope,
                    c.payload->>'aspect' AS aspect, c.payload->>'value' AS value, c.status, a.id AS atom_id
             FROM candidates c JOIN raw_events r ON r.id=c.quote_event_id AND r.namespace=c.namespace
             LEFT JOIN atoms a ON a.candidate_id=c.id AND a.namespace=c.namespace
             WHERE c.namespace = %s AND ((r."user"=%s AND r.host='codex') OR (r.host='manual'
                  AND r."user" IS NULL AND r.event_type='manual' AND r.payload->'metadata'->>'caller'=%s))
-              AND ((a.id IS NULL AND c.status IN ('pending','needs_review'))
+              AND ((a.id IS NULL AND c.status IN ('pending','needs_review') AND c.promotion_reason NOT LIKE %s)
                 OR (a.id IS NOT NULL AND a.deprecated_at IS NULL))
             ORDER BY c.created_at DESC""",
-                (self._ns, caller, caller),
+                (self._ns, caller, caller, EVIDENCE_REVIEW_PREFIX + "%"),
             )
             return [dict(row) for row in cur.fetchall()]
 
@@ -1529,6 +1585,15 @@ class PostgresMemoryBackend:
                 )
                 if cur.rowcount != 1:
                     raise ValueError("memory was updated concurrently")
+
+    def pending_codex_targets(self) -> set[str]:
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT payload->>'codex_target' AS target FROM candidates
+                   WHERE namespace=%s AND status='conflict' AND payload->>'codex_target' IS NOT NULL""",
+                (self._ns,),
+            )
+            return {row["target"] for row in cur.fetchall()}
 
     def retire_codex_draft(self, candidate_id: str, successor: str) -> bool:
         with self._cursor() as cur:
@@ -1816,6 +1881,17 @@ class PostgresMemoryBackend:
             )
             return [self._row_to_atom(row) for row in cur]
 
+    def property_atoms(self, entity_id: str) -> list[tuple[AtomCard, dict[str, Any]]]:
+        with self._cursor() as cur:
+            cur.execute(
+                """SELECT a.*, c.payload AS labels FROM atoms a
+                   JOIN candidates c ON c.namespace=a.namespace AND c.id=a.candidate_id AND a.assertion=c.assertion
+                   WHERE a.namespace=%s AND a.entity_id=%s AND a.deprecated_at IS NULL
+                     AND c.payload->>'scope' IS NOT NULL""",
+                (self._ns, entity_id),
+            )
+            return [(self._row_to_atom(row), row["labels"]) for row in cur.fetchall()]
+
     def get_atom(self, atom_id: str) -> AtomCard | None:
         with self._cursor() as cur:
             cur.execute(
@@ -1832,6 +1908,24 @@ class PostgresMemoryBackend:
                 (self._ns, list(atom_ids)),
             )
             return {row["id"]: self._row_to_atom(row) for row in cur.fetchall()}
+
+    def blocked_evidence_ids(self, event_ids: Sequence[str]) -> set[str]:
+        """Return only matching source IDs, including non-primary references."""
+        with self._cursor() as cur:
+            keys = [self._meta_key(prompt_exclusion_key(eid)) for eid in event_ids]
+            cur.execute(
+                """SELECT DISTINCT ref.id FROM (
+                       SELECT raw_event_ids, quote_event_id FROM atoms WHERE namespace=%s AND deprecated_at IS NOT NULL
+                       UNION ALL
+                       SELECT raw_event_ids, quote_event_id FROM candidates WHERE namespace=%s AND status <> 'promoted'
+                   ) AS held CROSS JOIN LATERAL
+                       jsonb_array_elements_text(held.raw_event_ids || jsonb_build_array(held.quote_event_id)) ref(id)
+                   WHERE ref.id=ANY(%s)
+                   UNION SELECT req.id FROM unnest(%s::text[],%s::text[]) req(key,id)
+                   JOIN meta m ON m.key=req.key""",
+                (self._ns, self._ns, list(event_ids), keys, list(event_ids)),
+            )
+            return {row["id"] for row in cur.fetchall()}
 
     def reply_parent_ids(self, reply_ids: Sequence[str]) -> dict[str, str]:
         """Resolve the preceding user turn in the same conversation without retrieving text."""
@@ -1861,7 +1955,7 @@ class PostgresMemoryBackend:
                 return {names[r["key"]]: r["value"] for r in cur.fetchall()}
 
             cur.execute(
-                'SELECT id,host,"user",session_id,thread_id,timestamp,'
+                'SELECT id,host,"user",session_id,thread_id,timestamp,event_type,'
                 "CASE WHEN event_type='user_message' THEN left(content,513) ELSE '' END AS hint "
                 "FROM raw_events WHERE namespace = %s AND id = ANY(%s)",
                 (self._ns, list(event_ids)),
@@ -2809,10 +2903,23 @@ class PostgresMemoryBackend:
                 row = cur.fetchone()
                 return int(row["n"]) if row else 0
             cur.execute(
-                f"DELETE FROM candidates WHERE (namespace, id) IN ({subquery})",
+                f"DELETE FROM candidates WHERE (namespace, id) IN ({subquery}) RETURNING raw_event_ids, quote_event_id",
                 params,
             )
-            deleted = int(cur.rowcount)
+            return self._preserve_prompt_exclusions(cur)
+
+    def _preserve_prompt_exclusions(self, cur: Any) -> int:
+        """A purged rejection or retirement must not accidentally enable a raw quotation."""
+        deleted = _rowcount(cur.rowcount)
+        refs = sorted(purged_references(cur))
+        if refs:
+            keys = [self._meta_key(prompt_exclusion_key(eid)) for eid in refs]
+            cur.execute(
+                """INSERT INTO meta(key, value)
+                   SELECT req.key, '1' FROM unnest(%s::text[],%s::text[]) req(key,id)
+                   JOIN raw_events r ON r.id=req.id AND r.namespace=%s ON CONFLICT DO NOTHING""",
+                (keys, refs, self._ns),
+            )
         return deleted
 
     def delete_deprecated_atoms(
@@ -2840,15 +2947,16 @@ class PostgresMemoryBackend:
                 return int(row["n"]) if row else 0
             cur.execute(
                 f"""WITH purged AS (
-                        DELETE FROM atoms WHERE (namespace, id) IN ({subquery}) RETURNING namespace, id
+                        DELETE FROM atoms WHERE (namespace, id) IN ({subquery})
+                        RETURNING namespace, id, raw_event_ids, quote_event_id
                     ), unlinked AS (
                         DELETE FROM memory_nodes n USING purged p
                         WHERE n.namespace = p.namespace AND n.level = 'leaf' AND n.atom_id = p.id
                     )
-                    SELECT count(*) AS n FROM purged""",
+                    SELECT raw_event_ids, quote_event_id FROM purged""",
                 params,
             )
-            return int(cur.fetchone()["n"])
+            return self._preserve_prompt_exclusions(cur)
 
     def delete_stale_atom_leaves(self, *, limit: int, dry_run: bool = False) -> int:
         victims = """
@@ -2889,7 +2997,7 @@ class PostgresMemoryBackend:
                 ) AS elem
             ),
             victims AS (
-                SELECT r.namespace, r.id
+                SELECT r.namespace, r.id, r.event_type
                 FROM raw_events r
                 WHERE r.namespace = %s
                   AND r.timestamp < %s
@@ -2909,12 +3017,7 @@ class PostgresMemoryBackend:
                 cur.execute(f"{cte} SELECT COUNT(*) AS n FROM victims", params)
                 row = cur.fetchone()
                 return int(row["n"]) if row else 0
-            cur.execute(
-                f"{cte} DELETE FROM raw_events WHERE (namespace, id) IN (SELECT namespace, id FROM victims)",
-                params,
-            )
-            deleted = int(cur.rowcount)
-        return deleted
+            return self._delete_raw_rows(cur, cte, params)
 
     def _meta_key(self, key: str) -> str:
         return f"{self._ns}:{key}"

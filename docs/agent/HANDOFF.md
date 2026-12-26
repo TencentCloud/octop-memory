@@ -6,7 +6,28 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**Embedding recall and complementary facts (proposed on develop after [#139](https://github.com/TencentCloud/octop-memory/pull/139)).** ⚠️ Recall/write path change.
+**[Model-guided single-user memory, PR #140](https://github.com/TencentCloud/octop-memory/pull/140) (unreleased).** ⚠️ Recall/write path change.
+Candidate v3.0 and host-facts/v2 share property labels and repeat checks in `domain/proposals.py`.
+The extractor and one optional relation verdict handle semantics. An unconfirmed match cannot
+retire a fact. Codex changes require approval. Expired drafts use the same transactional writer
+and retain unresolved targets. Recheck withdrawals before disclosure and approval. See ADR-065.
+ADR-066 keeps historical quotations opt-in and prefetch Atom-only. No team support or schema change.
+
+Integration with #141 passed 856 targeted checks across SQLite and PostgreSQL, including
+withdrawn repeats, obsolete approvals, expiry, surviving replies, retirement during history
+lookup and relation completion. A Python 3.13 subset passed 139 checks.
+The optional vector and Harness suites passed 64 and 8 checks respectively. The Octop parser
+accepted a mixed-turn fixture with a durable fact and an omitted temporary instruction.
+
+Earlier measurements compared a82ffd1 with 286ea06. Frozen-output LoCoMo Top 5
+coverage moved from 815 to 820 of 1,527, with 288/530 unchanged on the held-out split.
+LongMemEval-S default coverage stayed at 278/470. Matched Harness cases retained 129/144
+lexical and 141/144 hybrid. Each still has one unexpected injection in 70 negative cases.
+The fixed 40-case risk suite still holds only 14 drafts. Test fresh model output, abstention
+and billing before rollout. Earlier archives without withdrawal receipts require separate
+reconciliation. No live data was migrated. See TEST_MATRIX and KNOWN_RISKS.
+
+**Embedding recall and complementary facts ([#141](https://github.com/TencentCloud/octop-memory/pull/141), merged into develop).** ⚠️ Recall/write path change.
 A person or project hit can omit a requested second fact. Topic similarity can also
 supply an unrelated object. Recheck eligibility, use independent support after
 the first two results and fill free slots only for an unambiguous owner. Keep

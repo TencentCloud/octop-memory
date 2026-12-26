@@ -1,35 +1,19 @@
-"""Parser for Candidate Extractor LLM output.
-
-Responsibilities:
-
-1. **Extract JSON from a noisy LLM string** — handle markdown code fences,
-   leading/trailing whitespace, occasional prose around the JSON object.
-2. **Validate against the expected schema shape** — types, required fields,
-   enums (candidate_type / confidence / importance / etc.).
-3. **Apply post-hoc anti-dilution checks** — flag suspicious paraphrasing
-   (importance=high but assertion != verbatim_quote, lost negation tokens).
-   We **warn** rather than reject because the LLM occasionally adds harmless
-   trailing punctuation.
-4. **Map JSON dicts to ``Candidate`` dataclass** — assigning worker-side ids
-   and filling in fields that the LLM is forbidden to populate.
-
-The parser does NOT call the LLM, retry, or persist anything. That orchestration
-lives in ``CandidateExtractor`` (``__init__.py``).
-"""
+"""Validate the wire format and references. The extractor judges semantics."""
 
 from __future__ import annotations
 
 import json
-import logging
 import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, get_args
 
+from octop_memory.domain.evidence import QUOTE_LIMIT, quote_span
+from octop_memory.domain.proposals import proposal_fields
 from octop_memory.domain.search_terms import search_phrases
 from octop_memory.domain.topics import normalize_topics
-from octop_memory.pipeline.extractor.prompts import EXTRACTOR_VERSION, NEGATION_TOKENS
+from octop_memory.pipeline.extractor.prompts import EXTRACTOR_VERSION
 from octop_memory.types import (
     Candidate,
     CandidateType,
@@ -39,17 +23,11 @@ from octop_memory.types import (
     RecommendedAction,
 )
 
-logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Allowed enum values (mirror the Literals from types.py)
-# ---------------------------------------------------------------------------
-
-_VALID_CANDIDATE_TYPES = {"Fact", "Decision", "Task", "Preference", "ConflictCandidate"}
-_VALID_ENTITY_TYPES = {"User", "Person", "Project", "Decision", "Task", "Fact"}
-_VALID_CONFIDENCE = {"low", "medium", "high"}
-_VALID_IMPORTANCE = {"low", "medium", "high"}
-_VALID_ACTIONS = {"promote", "merge", "update", "reject", "conflict", "needs_review"}
+_VALID_CANDIDATE_TYPES = set(get_args(CandidateType))
+_VALID_ENTITY_TYPES = set(get_args(EntityType))
+_VALID_CONFIDENCE = set(get_args(ConfidenceLevel))
+_VALID_IMPORTANCE = set(get_args(ImportanceLevel))
+_VALID_ACTIONS = set(get_args(RecommendedAction))
 
 CAP_WARNING_TITLE = "__cap_warning__"
 
@@ -64,7 +42,7 @@ class ParseResult:
 
     - ``candidates``: successfully validated Candidate objects (already with
       worker-assigned ids).
-    - ``warnings``: per-candidate anti-dilution / shape concerns. Caller
+    - ``warnings``: per-candidate shape and truncation concerns. Caller
       decides whether to accept, log, or surface to the user.
     - ``cap_warning``: the LLM emitted the special "__cap_warning__" entry
       indicating it truncated. Caller may want to re-batch.
@@ -82,67 +60,27 @@ class ParseResult:
 # JSON extraction — handle code fences and surrounding noise
 # ---------------------------------------------------------------------------
 
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
-_YEAR_IN_NAME_RE = re.compile(r"\b(20\d{2}|19\d{2})\b")
-"""Regex to detect year numbers in subject.name (signals event-type entity name)."""
 
-
-def extract_json_blob(raw: str) -> str:
-    """Extract the JSON payload from a possibly noisy LLM response.
-
-    Heuristics:
-    1. If wrapped in ```json ... ``` (or just ``` ... ```), strip fences.
-    2. Trim leading / trailing whitespace.
-    3. If the result starts with prose, find the first '{' and pair it with
-       the matching '}'.
-
-    Returns the extracted string. Does NOT validate JSON syntax — that's
-    the caller's job (so the caller can attach context to errors).
-    """
+def _decode_object(raw: str) -> tuple[dict[str, Any], str]:
+    """Decode the first object, ignoring fences and surrounding prose."""
     text = raw.strip()
     if not text:
         raise ExtractorParseError("LLM returned empty string")
+    if not text.startswith("{") and (fence := re.search(r"```(?:json)?\s*\{", text, re.IGNORECASE)):
+        text = text[fence.end() - 1 :]
+    start = text.find("{")
+    if start == -1:
+        raise ExtractorParseError("no JSON object found in LLM output")
+    try:
+        obj, end = json.JSONDecoder().raw_decode(text, start)
+    except json.JSONDecodeError as exc:
+        raise ExtractorParseError(f"invalid JSON or unbalanced braces: {exc}") from exc
+    return obj, text[start:end]
 
-    # Step 1: strip ``` fences if present.
-    fence_match = _CODE_FENCE_RE.search(text)
-    if fence_match:
-        text = fence_match.group(1).strip()
 
-    # Step 2: if there's prose before the first '{', try to crop.
-    if not text.startswith("{"):
-        first_brace = text.find("{")
-        if first_brace == -1:
-            raise ExtractorParseError(f"no JSON object found in LLM output (first 200 chars): {raw[:200]!r}")
-        text = text[first_brace:]
-
-    # Step 3: balance braces — defensive against trailing prose.
-    depth = 0
-    end_idx = -1
-    in_string = False
-    escape = False
-    for i, ch in enumerate(text):
-        if escape:
-            escape = False
-            continue
-        if ch == "\\":
-            escape = True
-            continue
-        if ch == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                end_idx = i
-                break
-
-    if end_idx == -1:
-        raise ExtractorParseError(f"unbalanced braces in LLM output: {text[:200]!r}")
-    return text[: end_idx + 1]
+def extract_json_blob(raw: str) -> str:
+    """Return the original JSON object text, without surrounding prose."""
+    return _decode_object(raw)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -156,19 +94,9 @@ def _validate_enum(value: Any, allowed: set[str], field_name: str) -> str:
     return value
 
 
-def _validate_str(
-    value: Any,
-    field_name: str,
-    *,
-    max_len: int | None = None,
-    truncate: bool = False,
-) -> str:
+def _validate_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str):
         raise ExtractorParseError(f"{field_name}: expected string, got {type(value).__name__}")
-    if max_len is not None and len(value) > max_len:
-        if truncate:
-            return value[:max_len]
-        raise ExtractorParseError(f"{field_name}: length {len(value)} exceeds max {max_len}")
     return value
 
 
@@ -185,40 +113,12 @@ def _validate_str_list(value: Any, field_name: str, *, min_len: int = 0) -> list
     return out
 
 
-def _check_anti_dilution(
-    *,
-    importance: ImportanceLevel,
-    assertion: str,
-    verbatim_quote: str,
-) -> list[str]:
-    """Post-hoc anti-dilution checks. Returns a list of warning strings."""
-    warnings: list[str] = []
-
-    # Rule: high importance => assertion must match verbatim_quote.
-    if importance == "high" and assertion.strip() != verbatim_quote.strip():
-        warnings.append(
-            f"importance=high but assertion was paraphrased "
-            f"(quote={verbatim_quote[:60]!r}, assertion={assertion[:60]!r})"
-        )
-
-    # Rule: negation tokens in quote should survive in assertion.
-    quote_lower = verbatim_quote.lower()
-    assertion_lower = assertion.lower()
-    lost_tokens = [t for t in NEGATION_TOKENS if t.lower() in quote_lower and t.lower() not in assertion_lower]
-    if lost_tokens:
-        warnings.append(
-            f"negation/qualifier tokens lost during paraphrase: {lost_tokens} "
-            f"(quote={verbatim_quote[:60]!r}, assertion={assertion[:60]!r})"
-        )
-
-    return warnings
-
-
 def _map_candidate_dict(
     item: dict[str, Any],
     *,
     session_id: str | None,
     raw_event_ids_universe: set[str],
+    raw_contents: dict[str, str] | None,
     extractor_version: str,
 ) -> tuple[Candidate, list[str]]:
     """Validate one ``candidates[]`` dict and convert to a ``Candidate``.
@@ -234,9 +134,9 @@ def _map_candidate_dict(
     # --- core text fields ------------------------------------------------
     title = _validate_str(item.get("title", ""), "title")
     assertion = _validate_str(item.get("assertion", ""), "assertion")
-    raw_quote = item.get("verbatim_quote", "")
-    quote_truncated = isinstance(raw_quote, str) and len(raw_quote) > 200
-    verbatim_quote = _validate_str(raw_quote, "verbatim_quote", max_len=200, truncate=True)
+    raw_quote = _validate_str(item.get("verbatim_quote", ""), "verbatim_quote")
+    quote_truncated = len(raw_quote) > QUOTE_LIMIT
+    verbatim_quote = raw_quote[:QUOTE_LIMIT]
     if not verbatim_quote.strip():
         raise ExtractorParseError("verbatim_quote is required (cannot be empty)")
     quote_event_id = _validate_str(item.get("quote_event_id", ""), "quote_event_id")
@@ -258,15 +158,6 @@ def _map_candidate_dict(
         if subject_entity_type_str != "Person" and not (subject_entity_type_str == "User" and role == "owner"):
             raise ExtractorParseError("subject.role is incompatible with subject.entity_type")
 
-    # --- subject.name format check (warn only, do not reject) -----------
-    if _YEAR_IN_NAME_RE.search(subject_name):
-        logger.warning(
-            "subject.name %r contains a year number — this looks like an event-type "
-            "entity name rather than a stable entity name. "
-            "Time/event details should be placed in the assertion field, not subject.name.",
-            subject_name,
-        )
-
     # --- source refs (must reference real events when possible) ----------
     source_refs = _validate_str_list(item.get("source_refs", []), "source_refs", min_len=1)
     if raw_event_ids_universe:
@@ -282,18 +173,26 @@ def _map_candidate_dict(
     recommended_action = _validate_enum(item.get("recommended_action"), _VALID_ACTIONS, "recommended_action")
     promotion_reason = _validate_str(item.get("promotion_reason", ""), "promotion_reason")
 
-    # --- anti-dilution checks (warnings only, do not abort) -------------
-    warnings = _check_anti_dilution(
-        importance=importance,  # type: ignore[arg-type]
-        assertion=assertion,
-        verbatim_quote=verbatim_quote,
-    )
-    if quote_truncated:
-        warnings.append("verbatim_quote: truncated to 200 chars (model output exceeded max)")
+    # Keep legacy payloads unchanged. Never accept model-supplied IDs or arbitrary metadata.
+    fields = {key: item[key] for key in ("scope", "aspect", "value", "relation") if key in item}
+    try:
+        payload: dict[str, Any] = proposal_fields(**fields) if fields else {}
+    except ValueError as exc:
+        raise ExtractorParseError(str(exc)) from exc
+    if (
+        recommended_action in ("needs_review", "reject", "conflict")
+        or candidate_type == "ConflictCandidate"
+        or payload.get("relation") in ("conflict", "exception")
+    ):
+        payload["model_deferred"] = True
 
-    phrases = search_phrases(item.get("search_phrases"), subject=subject_name)
-    payload: dict[str, Any] = {}
-    if phrases:
+    warnings = []
+    if quote_truncated:
+        warnings.append(f"verbatim_quote: truncated to {QUOTE_LIMIT} chars (model output exceeded max)")
+        payload["quote_truncated"] = True
+        if raw_contents and (span := quote_span(raw_contents.get(quote_event_id, ""), raw_quote)):
+            payload["quote_span"] = span
+    if phrases := search_phrases(item.get("search_phrases"), subject=subject_name):
         payload["search_phrases"] = phrases
     labels = item.get("topics")
     if isinstance(labels, list):
@@ -335,6 +234,7 @@ def parse_extractor_output(
     *,
     session_id: str | None,
     raw_event_ids: set[str] | None = None,
+    raw_contents: dict[str, str] | None = None,
     extractor_version: str = EXTRACTOR_VERSION,
 ) -> ParseResult:
     """Parse one LLM response into a ``ParseResult``.
@@ -346,23 +246,16 @@ def parse_extractor_output(
             are checked against this set (rejects fabricated ids). Pass
             ``None`` to skip referential validation (e.g. in unit tests
             that want to use synthetic event ids).
+        raw_contents: Batch text for binding oversized quotations to exact offsets.
         extractor_version: Persisted on every Candidate for replay.
 
     Raises:
         ExtractorParseError: when the JSON cannot be extracted or the
             top-level shape is wrong. Individual candidates that fail
             structural validation are skipped (warning) so one bad model
-            item cannot discard the rest of the batch. Anti-dilution
-            issues are reported as warnings, not errors.
+            item cannot discard the rest of the batch.
     """
-    blob = extract_json_blob(raw_output)
-    try:
-        decoded: Any = json.loads(blob)
-    except json.JSONDecodeError as e:
-        raise ExtractorParseError(f"invalid JSON: {e}; got blob={blob[:300]!r}") from e
-
-    if not isinstance(decoded, dict):
-        raise ExtractorParseError(f"top-level JSON must be an object, got {type(decoded).__name__}")
+    decoded, _ = _decode_object(raw_output)
     items = decoded.get("candidates")
     if not isinstance(items, list):
         raise ExtractorParseError(f"candidates must be a list, got {type(items).__name__}")
@@ -381,6 +274,7 @@ def parse_extractor_output(
                 item,
                 session_id=session_id,
                 raw_event_ids_universe=universe,
+                raw_contents=raw_contents,
                 extractor_version=extractor_version,
             )
         except ExtractorParseError as e:

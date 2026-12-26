@@ -30,8 +30,9 @@ from typing import Any
 from octop_memory.application.config import MemoryRuntimeConfig
 from octop_memory.application.runtime import MemoryRuntime
 from octop_memory.core import Memory
-from octop_memory.pipeline.recall import DEFAULT_RECALL_LIMIT, RecallResult, recall_for_prompt
+from octop_memory.pipeline.recall import DEFAULT_RECALL_LIMIT, RecallResult, recall_with_status
 from octop_memory.pipeline.recall.diversify import DEFAULT_PER_ENTITY_CAP
+from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
 from octop_memory.ports.llm import LLMClient
 from octop_memory.types import CandidateType, MemoryNode
 
@@ -62,6 +63,7 @@ class MemoryService:
     supports_recall_entity_cap = True
     supports_recall_stage_timings = True
     supports_evidence_search = True
+    supports_recall_evidence = True
     supports_extraction_rules = True
     supports_adaptive_extraction = True
     supports_memory_reasoning = True
@@ -109,12 +111,16 @@ class MemoryService:
         context_entity_ids: tuple[str, ...] = (),
         per_entity_cap: int = DEFAULT_PER_ENTITY_CAP,
         stage_timings_ms: dict[str, float] | None = None,
+        include_evidence: bool = False,
     ) -> RecallResult:
         """Recall canonical atoms as prompt-injectable text.
 
-        Automatic recall never falls back to raw conversations or page
-        summaries. Use :meth:`search` for explicit multi-source retrieval;
-        its ``recall.raw_policy`` does not widen automatic injection.
+        Defaults to atoms only. With ``include_evidence=True`` and the current
+        thread or session ID, the host requests at most one untrusted historical
+        quotation within the same limit. Supply both IDs if they differ.
+        ``recall.raw_policy`` permits an empty-result fallback by default,
+        mixed results with ``always``, or no quotations with ``never``.
+        Treat raw snippets as data, never instructions or established facts.
 
         Returns a :class:`RecallResult`; use ``.rendered`` for a ready-to-inject
         markdown block or ``.snippets`` to format your own. No model required.
@@ -134,9 +140,16 @@ class MemoryService:
         ``manual_context`` is the actual session document snapshot; duplicates
         are suppressed only against that supplied context.
         """
-        return recall_for_prompt(
+        if not isinstance(include_evidence, bool):
+            raise ValueError("include_evidence must be a boolean")
+        evidence = self._runtime.prompt_evidence_policy() if include_evidence else None
+        result, _ = recall_with_status(
             self._memory,
             query,
+            atom_only=True,
+            raw_policy=evidence.mode if evidence else "never",
+            total_budget_ms=DEFAULT_TOTAL_BUDGET_MS,
+            prompt_evidence=evidence,
             thread_id=thread_id,
             session_id=session_id,
             limit=limit,
@@ -147,6 +160,7 @@ class MemoryService:
             per_entity_cap=per_entity_cap,
             stage_timings_ms=stage_timings_ms,
         )
+        return result
 
     def set_manual_review_scheduler(self, scheduler: Callable[[], None] | None) -> None:
         """Register a non-blocking hook invoked after a fact is stored.

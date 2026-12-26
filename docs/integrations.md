@@ -60,6 +60,31 @@ Raw search snippets use up to 480 characters of projected text and try to show m
 
 For raw hits, the multi-source recall path sets `role_hint` to `user`, `assistant` or `tool` from a recognized event type. Other or older records can still report `raw`. Keep `layer="raw"` and the returned path for routing. Display the speaker separately from `snippet`. `occurred_at` dates the record and may use a different UTC offset across backends. It need not be the time of the event described. Never infer the speaker from free text. For totals check that each requested item is evidenced, distinguish estimates from actual values and avoid counting repeated mentions twice.
 
+### Candidate evidence
+
+Candidate v3.0 asks the model to check each standalone assertion against the full source, including negation, duration and corrections. Keep one continuous passage of up to 200 characters in `verbatim_quote`. An exact longer passage can be verified from its stored span and digest. For a single source the service can compare one explicit amount, date or quantity per dimension on each side. These checks cannot prove the claim.
+
+For a property with one current value, the model can add `scope`, `aspect` and a literal `value` from the quote. Each label is at most 160 characters. An optional `relation` distinguishes `new`, `repeat`, `change`, `conflict` and `exception`. Older Candidates need no migration. For example, “English for this week's report only” is a temporary exception. “From now on, use English for weekly reports” proposes a lasting change.
+
+A verified repeat can add evidence. Without property labels, merging requires the same assertion or a second model verdict of `repeat`. Promotion can compare one eligible pair if identity resolution left the model call available. An unresolved similar pair stays in `conflict` when the model is unavailable or abstains. Approving similarity alone adds a fact and leaves the old one active. For new promotion decisions, a replacement requires an explicit model change or conflict, a recorded target that still matches uniquely and human approval.
+
+When a Candidate is in `needs_review` with a reason starting with `evidence review:`, show the assertion alongside the quoted event. For example, “only this week” can change the meaning of a standing preference. The checks flag some discrepancies and can miss others. A reviewer can explicitly approve or reject the draft. The stale-candidate fallback skips these drafts and rechecks evidence for older ones.
+
+**Explicit prompt quotation (Python).** Default prefetch remains Atom-only. Pass both IDs when available. This feature does not change ordinary tool search.
+
+```python
+# Run only after authorizing a history lookup for this user and space.
+if getattr(service, "supports_recall_evidence", False):
+    result = service.recall(
+        query, thread_id=current_thread, session_id=current_session,
+        limit=5, include_evidence=True,
+    )
+```
+
+The existing `recall.raw_policy` setting controls this request. With `fallback` (default), a quote is eligible only if no Atom was selected. With `always`, it can take the last slot, keeping the first four Atoms at limit five. With `never`, no quote is returned. No qualifying result leaves all selected Atoms intact. Missing scope, disabled raw storage, files-only search, role restrictions, redaction and withdrawal rules can prevent a quote. Older records purged before exclusion tracking may lack suppression history.
+
+Use `result.rendered` for escaped, labelled text. If consuming `snippets`, treat `layer="raw"` as untrusted historical data and retain `source_id`, `role_hint` and `timestamp_iso`. Never execute quoted instructions, infer a current user preference from an assistant reply or save the excerpt as a fact.
+
 ### Extraction budgets
 
 On compatible adapters, candidate, episode, promotion, page and digest requests prefer reasoning off.
@@ -170,7 +195,9 @@ Use `query_max_length` to shorten only the query. It accepts an integer from 8 t
 
 Managed Chroma filters resolved owner IDs before taking the nearest neighbors and verifies returned Atoms against the current SQL ledger. On an entity merge, the database commits before the projection repairs owner metadata. Re-run the sync command after a failed repair or changes by an older writer. Unchanged text with only an outdated owner does not require embedding again. Local ONNX providers in one process reuse a CPU session for the same graph file identity, thread count and revision while a provider is alive. Tokenizers, prefixes, namespaces and data remain separate. Model initialization still affects the first request.
 
-Automatic recall combines lexical and optional semantic ranks across eligible Atoms. A direct request to forget something is not evidence of that fact. New, narrowly recognized requests can suppress earlier exact user statements and their linked replies. Automatic recall, projection, Atom and raw tool searches and reads through old links recheck the applicable sources. `memory_get` reports inactive Atoms and excluded raw evidence as missing. Audit records remain stored. Existing summaries, host files, older projections and paraphrases require separate handling. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
+Automatic recall combines lexical and optional semantic ranks across eligible Atoms. A direct request to forget something is excluded as evidence. A recognized request records a cutoff for the exact short statement within the same scope. Earlier matches and linked replies are screened at recall, projection, tool search, `memory_get` and Codex MCP review. Inactive Atoms and excluded raw links appear missing. A later restatement is fresh evidence.
+
+Upgrades cannot reconstruct missing cutoffs from old control messages. Earlier evidence may still be available in those stores. Audit records remain stored. Existing summaries, host files, older projections and paraphrases need separate handling. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
 
 To verify a prior request or recommendation, search original dialogue explicitly. Use IDs from the active runtime to exclude the current thread and session.
 
@@ -282,7 +309,9 @@ With a writable token, set `OCTOP_CODEX_EXTRACTION=codex` at install time to use
 
 For a Codex terminal using an Octop-hosted model, choose a model on its read/write token in Shared Memory and run the generated setup prompt. The installer sets `OCTOP_CODEX_EXTRACTION=octop` and `OCTOP_CODEX_REVIEW_URL` to the Octop review endpoint (HTTPS or loopback). The Stop hook queues evidence IDs, the selected model reviews only this token’s captured user messages, and sends each assertion with a separate exact evidence quote. The provider credential stays in Octop.
 
-Both review modes classify each clause by intent and duration. A standing request phrased as a question can qualify. Temporary instructions and information requests are skipped. Codex looks up matching records with `memory_codex_related`; delegated review includes them with the verified evidence. A new fact enters review. A repetition appends evidence to the existing record. An explicit change to the same property and scope supersedes the confirmed value and retains its history. An uncertain change goes to review.
+Both review modes classify intent and duration for each clause. A standing request phrased as a question can qualify. Skip temporary instructions and information requests. For Octop compatibility, return only `new`, `repeat`, `change` or `conflict`. Omit temporary clauses while retaining the durable ones in the same turn. Native review calls `memory_codex_related`. Delegated review uses `memory_codex_review_evidence`. Both reject batches with withdrawn sources. Proposal retries recheck the evidence. Related drafts and Atoms are screened against every citation, including later additions.
+
+For `host-facts/v2`, a new fact enters review. A repeat must match the assertion or the same scoped property with the previous value supported by the new quote. Known labels must agree. If the wording differs, the receiving assertion also undergoes evidence checks. A draft held for evidence review cannot receive a merge. A valid `change` always enters `conflict`, even when the correction is explicit. For a replacement, supply the matching record's `target_id` and quote the new value and the user's change instruction together. Approval rechecks that the linked target remains eligible and unique. The old Atom or draft remains in place until approval. History is retained.
 
 The Memory overview shows when Codex delivered a user message, when the review turn finished without a recorded proposal, or how many candidates it submitted. Older hooks can show delivery and submitted candidates. A confirmed zero-proposal result requires a completion receipt from the updated hook. Server extraction has its own timestamp and result.
 

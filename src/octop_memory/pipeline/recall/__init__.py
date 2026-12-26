@@ -41,6 +41,7 @@ from octop_memory.domain.retention import (
     is_runtime_error,
     withdrawal_target,
 )
+from octop_memory.pipeline.recall.evidence import PromptEvidencePolicy, render_quote, supplement_prompt
 from octop_memory.pipeline.recall.rerank import RerankCandidate, from_raw
 from octop_memory.pipeline.recall.suppress import manual_recall_policy
 from octop_memory.pipeline.recall.timeout import Stopwatch
@@ -243,7 +244,9 @@ def recall_multi_source(
     return RecallResult(snippets=snippets, rendered=_render(snippets, query))
 
 
-def _render(snippets: list[RecallSnippet], query: str, *, topics: dict[str, str] | None = None) -> str:
+def _render(
+    snippets: list[RecallSnippet], query: str, *, topics: dict[str, str] | None = None, quote_raw: bool = False
+) -> str:
     """Render snippets as a markdown block. Stable, ASCII-friendly.
 
     Each snippet line is prefixed by its layer in brackets so a quick
@@ -254,7 +257,8 @@ def _render(snippets: list[RecallSnippet], query: str, *, topics: dict[str, str]
     ]
     for s in snippets:
         prefix = topics.get(s.source_id, "") if topics else ""
-        lines.append(f"- [{s.layer}] ({s.role_hint} @ {s.timestamp_iso}) {prefix}{s.text}")
+        text = render_quote(s.text) if quote_raw and s.layer == "raw" else s.text
+        lines.append(f"- [{s.layer}] ({s.role_hint} @ {s.timestamp_iso}) {prefix}{text}")
     footer = "[/memory] (recalled by FTS query: "
     preview = query[:QUERY_PREVIEW_LEN] + "…" if len(query) > QUERY_PREVIEW_LEN else query
     lines.append(footer + preview + ")")
@@ -436,6 +440,7 @@ def recall_with_status(
     now: datetime | None = None,
     context_entity_ids: tuple[str, ...] = (),
     manual_context: dict[str, str] | None = None,
+    prompt_evidence: PromptEvidencePolicy | None = None,
 ) -> tuple[RecallResult, bool]:
     """Return the current call's result and whether any source ran out of time."""
     if stage_timings_ms is not None:
@@ -463,6 +468,7 @@ def recall_with_status(
             raw_policy=raw_policy,
             atom_only=atom_only,
             manual_context=manual_context,
+            prompt_evidence=prompt_evidence,
         )
     except DRIVER_ERRORS:
         _log.warning("recall_for_prompt failed; degrading to empty recall", exc_info=True)
@@ -489,6 +495,7 @@ def _recall_for_prompt_impl(
     raw_policy: str,
     atom_only: bool,
     manual_context: dict[str, str] | None,
+    prompt_evidence: PromptEvidencePolicy | None,
 ) -> RecallResult:
     from datetime import UTC
 
@@ -515,6 +522,7 @@ def _recall_for_prompt_impl(
         push_recall_hits,
         top_active_entity,
     )
+    from octop_memory.pipeline.recall.timeout import DEFAULT_ATOM_BUDGET_MS, TimeoutExceededError, with_deadline
 
     clock = now or datetime.now(UTC)
     pin = as_utc(clock)
@@ -527,6 +535,17 @@ def _recall_for_prompt_impl(
         route, memory, parsed, thread_id=thread_id, context_entity_ids=context_entity_ids, atom_only=atom_only
     )
     decision = resolve()
+    # A quotation has no verified owner. It cannot disambiguate names or
+    # pronouns or fill in a missing project. Tool search is a separate path.
+    if (
+        not atom_only
+        or raw_policy not in ("fallback", "always")
+        or decision.unresolved_subject
+        or decision.contextual
+        or decision.coref_resolved_entity_id
+        or decision.ambiguous_names
+    ):
+        prompt_evidence = None
 
     if decision.unresolved_subject and thread_id:
         memory._clear_active_entities(thread_id)
@@ -555,6 +574,7 @@ def _recall_for_prompt_impl(
     typed_cache = (
         cache
         if isinstance(cache, RecallCache)
+        and prompt_evidence is None
         and memory.vector_index is None
         and not decision.topic_ids
         and len(decision.resolved_entity_ids) <= 1
@@ -785,8 +805,6 @@ def _recall_for_prompt_impl(
     # A detail lookup can outlive the name resolution used for the bridge.
     recheck_route = "vector" in sources or "continuation" in sw.splits
     if "continuation_timeout" in sw.splits:
-        from octop_memory.pipeline.recall.timeout import TimeoutExceededError, with_deadline
-
         original = [s.candidate for s in selected]
         try:
             current, allowed = with_deadline(
@@ -836,6 +854,41 @@ def _recall_for_prompt_impl(
         ):
             return RecallResult(snippets=[], rendered="")
 
+    # Only supplement the final, revalidated Atom selection.
+    if prompt_evidence is not None and scope is not None:
+        supplement_prompt(
+            memory,
+            selected,
+            policy=prompt_evidence,
+            parsed=parsed,
+            now=clock,
+            scope=_session_scope_keys(thread_id=thread_id, session_id=session_id),
+            prompt_scope=scope,
+            names=set(decision.labels.values()),
+            manual_context=manual_context,
+            excluded=manual_evidence,
+            min_coverage=floor,
+            threshold=suppress_threshold,
+            limit=limit,
+            budget=budget,
+            sw=sw,
+        )
+        # The history worker can outlive a retirement or withdrawal. Recheck
+        # each Atom by its own ID, including any linked contact's answer.
+        if any(stage.startswith("evidence") for stage in sw.splits):
+            originals = [s.candidate for s in selected if s.candidate.layer == "atom"]
+            if originals:
+                try:
+                    eligible_ids = with_deadline(
+                        lambda: checked_origins(memory, originals),
+                        stage="evidence_recheck",
+                        budget_ms=min(DEFAULT_ATOM_BUDGET_MS, sw.remaining_ms),
+                    )
+                except TimeoutExceededError:
+                    sw.split("evidence_recheck_timeout")
+                    eligible_ids = {}
+                selected = [s for s in selected if s.candidate.layer != "atom" or s.candidate.source_id in eligible_ids]
+
     accepted: list[RecallSnippet] = []
     topics: dict[str, str] = {}
     hit_entity_ids: list[str] = []
@@ -877,7 +930,9 @@ def _recall_for_prompt_impl(
     if not accepted:
         return RecallResult(snippets=[], rendered="")
 
-    result = RecallResult(snippets=accepted, rendered=_render(accepted, query, topics=topics))
+    result = RecallResult(
+        snippets=accepted, rendered=_render(accepted, query, topics=topics, quote_raw=prompt_evidence is not None)
+    )
     if typed_cache is not None and cache_thread is not None and not sw.incomplete:
         typed_cache.set(thread_id=cache_thread, query=query, value=result)
     return result

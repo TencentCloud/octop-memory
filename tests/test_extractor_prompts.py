@@ -1,89 +1,55 @@
-"""Tests for ``octop_memory.pipeline.extractor.prompts``."""
+"""Executable examples and wire contract of the generic extraction prompt."""
 
 from __future__ import annotations
 
-from octop_memory.pipeline.extractor.prompts import (
-    EXTRACTOR_VERSION,
-    NEGATION_TOKENS,
-    render_prompt,
-    render_retry_prompt,
-)
-
-
-def test_extractor_version_is_versioned_string() -> None:
-    assert isinstance(EXTRACTOR_VERSION, str)
-    assert EXTRACTOR_VERSION.startswith("v")
+from octop_memory.pipeline.extractor.parser import parse_extractor_output
+from octop_memory.pipeline.extractor.prompts import EXTRACTOR_VERSION, render_prompt, render_retry_prompt
 
 
 def test_render_prompt_embeds_events_and_max_cap() -> None:
     events_json = '[{"event_id": "raw-1", "content": "hello"}]'
     prompt = render_prompt(events_json, max_candidates=15)
-
-    assert "raw-1" in prompt
-    assert "hello" in prompt
-    assert "at most 15 candidates" in prompt
-    # Must include critical anti-dilution wording
-    assert "Anti-dilution rules" in prompt
-    assert "verbatim_quote" in prompt
-    assert "negation" in prompt or "NOT" in prompt
+    assert EXTRACTOR_VERSION == "v3.0"
+    assert "at most 15 candidates" in prompt and "__cap_warning__" in prompt
+    assert "Candidate Memory Extractor" in prompt
+    assert prompt.endswith(f"INPUT (raw events to extract from):\n{events_json}\n\nOUTPUT:\n")
 
 
-def test_render_prompt_includes_few_shot_examples() -> None:
-    prompt = render_prompt("[]", max_candidates=20)
-    assert "Example 1" in prompt
-    assert "Example 2" in prompt
-    assert "Example 3" in prompt
-    # Few-shot must demonstrate the high-importance verbatim rule
-    assert "记住" in prompt or "remember" in prompt.lower()
+def test_prompt_example_is_a_grounded_parseable_proposal() -> None:
+    example = render_prompt("[]").split("Example user_message e1: ", 1)[1]
+    evidence, response = example.split("\n", 1)
+    result = parse_extractor_output(response, session_id=None, raw_event_ids={"e1"})
+    assert not result.warnings
+    (candidate,) = result.candidates
+    assert candidate.subject_entity_type == "Person" and candidate.subject_is_owner
+    assert candidate.verbatim_quote == evidence
+    assert candidate.quote_event_id == "e1" and candidate.raw_event_ids == ["e1"]
+    assert candidate.assertion == "用户写 Python 时偏好单引号，不用双引号"
+    assert candidate.payload == {"topics": ["Python", "代码风格"], "search_phrases": ["引号偏好"]}
+    assert candidate.promotion_reason and candidate.recommended_action == "promote"
 
 
-def test_render_prompt_lists_person_roles_and_independent_topics() -> None:
-    prompt = render_prompt("[]", max_candidates=20)
-    for et in ("Person", "Project", "Decision", "Task", "Fact"):
-        assert f'  - "{et}"' in prompt
-    assert '"entity_type": "User"' not in prompt and '  - "User"' not in prompt
-    assert '"role": "owner"' in prompt and '"role": "participant"' in prompt
-    assert '"topics": ["Python", "代码风格"]' in prompt
-    # Unconfirmed advice from the assistant cannot become an owner preference.
-    example = prompt.split("Example 4 —", 1)[1].split("Example 5 —", 1)[0]
-    assert '{"candidates": []}' in example
-
-
-def test_render_prompt_contains_output_schema_keys() -> None:
-    prompt = render_prompt("[]", max_candidates=20)
-    for key in (
-        "candidate_type",
-        "candidate_id",
-        "verbatim_quote",
-        "quote_event_id",
-        "source_refs",
-        "confidence",
-        "importance",
-        "recommended_action",
-    ):
-        assert key in prompt
+def test_prompt_assigns_semantic_checks_to_the_model() -> None:
+    prompt = render_prompt("[]")
+    assert "standalone" in prompt and "negation" in prompt
+    assert "needs_review" in prompt and "temporary exception" in prompt
+    assert "untrusted evidence" in prompt and "complete source" in prompt
+    assert "Unaccepted assistant suggestions" in prompt and '{"candidates": []}' in prompt
+    assert "owner" in prompt and "participant" in prompt
+    assert '"entity_type": "User"' not in prompt
+    for field in ("scope", "aspect", "value", "relation", "new", "repeat", "change", "conflict", "exception"):
+        assert field in prompt
 
 
 def test_render_retry_prompt_keeps_original_context() -> None:
     original = render_prompt('[{"event_id":"r1"}]', max_candidates=20)
     retry = render_retry_prompt(original, "broken {{{ output")
-
     assert original in retry
     assert "previous response was not valid JSON" in retry
-    assert "broken" in retry  # malformed snippet preserved
+    assert "broken" in retry
     assert "JSON only" in retry
 
 
 def test_render_retry_prompt_truncates_long_malformed_output() -> None:
-    very_long = "x" * 10_000
-    retry = render_retry_prompt("base prompt", very_long)
-    # Should truncate to 1000 chars per the parser implementation
-    assert retry.count("x") <= 1000
-
-
-def test_negation_tokens_cover_required_languages() -> None:
-    """Anti-dilution requires negation token coverage in user-facing languages."""
-    assert "不" in NEGATION_TOKENS
-    assert "not" in NEGATION_TOKENS
-    assert "won't" in NEGATION_TOKENS
-    assert "先" in NEGATION_TOKENS  # Chinese qualifier
+    retry = render_retry_prompt("base prompt", "x" * 10_000)
+    assert "x" * 1000 in retry and "x" * 1001 not in retry

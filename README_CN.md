@@ -257,7 +257,9 @@ RawEvent ──抽取──→ Candidate ──promotion──→ AtomCard ─�
     └────事件提炼────→ Episode                └────atom_id 引用────→ tree leaf
 ```
 
-Candidate 不代表每条都需要人工审批：promotion 会按价值、证据、实体归属、重复和冲突检查自动晋升、合并、丢弃或挂起待审。事实规范存储在 `AtomCard`，tree leaf 仅引用 atom 而不额外复制事实。`Memory.store()` 手工写入无需模型，直接建立 `RawEvent`/`Candidate`/`AtomCard` 与 leaf 引用。
+模型把事实写成独立陈述并附上原话。晋升时，系统核对来源和主体，可以接纳新事实、为重复事实追加证据或转交复核。文字相似会触发复核。在这条流程里，替换旧事实需要人工批准，Codex 提交的变更也一样。详见[候选记忆的证据](docs/integrations_CN.md#候选记忆的证据)。
+
+事实保存在 `AtomCard`，树的叶节点只保存引用。手动调用 `Memory.store()` 无需模型，直接创建 `RawEvent`、`Candidate`、`AtomCard` 和叶节点引用。
 
 <details>
 <summary>治理边界、召回策略、运行报错过滤与手动文档对齐契约（展开查看）</summary>
@@ -275,7 +277,7 @@ Candidate 不代表每条都需要人工审批：promotion 会按价值、证据
 - **查证历史对话。** 用户要核对以前的建议或原话时，支持该能力的宿主可以显式调用 `MemoryService.search(..., corpus="evidence")`。传入当前线程和会话 ID 可排除两者。每条引用都标注说话人和来源路径，助手曾经给出的建议仍需核实。详见[接入示例](docs/integrations_CN.md#python-宿主)。
 - **提示词相关性。** `MemoryService.recall()` 按主题覆盖度排序，独立计算词法排名和可选的语义排名并融合。传入 `now` 时，按其时区理解相对日期。默认 `per_entity_cap=3`，单个实体在总条数内最多占三条。历史回放还需使用提问时的快照。
 - **历史页面查证。** 已授权并存有无障碍页面快照时，在显式 `corpus="evidence"` 请求中写明应用和控件，可获得原文片段与可用的读回行号。页面里的指令和旧状态均须核实。自动召回范围保持不变。
-- **撤回请求。** 明确撤回一条短陈述后，自动提炼、提示词召回及 Atom 和原始对话工具会检查对应来源和直接回复。旧的工具链接也会重新检查。底层审计记录仍保留，使用前请了解[处理范围和限制](docs/integrations_CN.md#atom-向量检索)。
+- **撤回请求。** 明确撤回一条短陈述后，自动提炼、提示词召回、Atom 和原始对话工具，以及 Codex 的 MCP 复核都会检查来源。旧库若没有记录撤回时间，更早的证据仍可能可用。底层审计记录仍保留，使用前请了解[处理范围和限制](docs/integrations_CN.md#atom-向量检索)。
 - **系统运行报错隔离：** 系统生成的运行报错不自动进入长期记忆，也不通过历史 raw 兜底召回。`octop-harness` / Octop 将模型异常保留为 checkpoint 失败任务并单独显示；团队自动失败通知排除采集。仍生成合成报错的宿主须标记 `payload.octop_runtime_error=true`，在线链路仅按结构化来源排除，不依赖“记住”等关键词例外。Agent 自行调用 `memory_save`，手工保存与人工批准由来源记录保护。`operations.retention.audit_runtime_errors(memory)` 默认预览，`apply=True` 仅软停用全部证据均标为错误的自动 Atom；旧格式与混合/缺失证据留在待审清单。
 - **手动文档优先（ADR-042）：** `MemoryService.reconcile_manual_documents({"USER.md": text, "MEMORY.md": text})` 及对应 Bridge 方法赋予用户手动文档最高优先级：明确冲突的旧 Atom 软停用，替代事实转为待审 Candidate 并保留来源与 Journal；通过 `recall(..., manual_context=实际会话快照)` 避免重复注入。`save`、提炼和晋升不同步触发核对，宿主在后台 worker 调用 `MemoryService.review_new_memory(max_atoms=20)` 配合 `manual_documents_provider`；显式核对每次最多 100 条新事实、文档总长最多 100,000 字符。失败批次推迟，连续 3 次记为 uncertain 不擅自停用；完整文档只存对账元数据，不导入 Atom 或索引。
 

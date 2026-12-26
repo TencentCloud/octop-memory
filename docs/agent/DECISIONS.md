@@ -335,7 +335,7 @@ Background review records evidence of possible assignment errors, similar names 
 
 ## ADR-047: Index alternate wording and require evidence for requested fields (local implementation)
 
-The original assertion remains the prompt evidence. Extractor v2.5 may emit up to three alternate topic phrases in its existing response. Promotion carries them into the atom's existing lexical index. They have no authority to link entities or supply a requested value. On correction the new assertion discards the old generated phrases.
+The original assertion remains the prompt evidence. Since v2.5, the extractor can emit up to three alternate topic phrases in its existing response. Promotion carries them into the atom's existing lexical index. They have no authority to link entities or supply a requested value. On correction the new assertion discards the old generated phrases.
 
 For recognized subject/field combinations, query expansion uses both existing lexical routes and preserves the complete recognized subject before ranking. A field-specific check admits only assertions with the requested value and scope. This supports old atoms without reindexing. Empty recall is appropriate when the correct type of evidence is absent. New fields need positive examples and close negative controls on both backends.
 
@@ -459,8 +459,9 @@ extraction, projection and prompt time. For new captures, atomically store the l
 bounded exact statement scoped by host and author or anonymous conversation. Preserve raw evidence,
 allow later statements, and keep model-generated paraphrases out of the matching rule. A semantic
 match cannot establish consent to erase data. Receipts add a metadata write on matching turns and
-a batched lookup on affected read paths. Revisit coverage, key retention, and explicit tool behavior
-before extending this into an erasure workflow. See [limits](KNOWN_RISKS.md#retrieval-quality-and-validation).
+a batched lookup on affected read paths. Apply the same controls to MCP evidence disclosure,
+proposal retries and all citations of possible reconciliation targets. Revisit coverage and key
+retention before extending this into an erasure workflow. See [limits](KNOWN_RISKS.md#retrieval-quality-and-validation).
 
 ## ADR-059: Separate quotation lookup from automatic recall (local implementation)
 
@@ -550,7 +551,29 @@ labels or verifiable legacy manual-write evidence justify a backfill. Preserve m
 Use a neutral FK for facts with no subject. Exclude it from identity matching, automatic merging,
 personal summaries and thread focus. Prompt changes and SQL constraints need no graph service.
 
-## ADR-067: Verify neighbors before ranking visible claims (local implementation)
+## ADR-065: Check the cited passage before automatic writes (PR #140)
+
+A valid event ID can accompany a misquoted decision. Keep an independent assertion and a
+continuous primary quotation. Validate the source and single comparable typed values in code.
+The v3.0 extractor judges negation, exceptions and lasting change in context. A model deferral
+survives retries and expiry. Keep scope, aspect, value and relation optional so old Candidates
+need no rewrite. A repeated claim may add evidence without changing the saved assertion.
+
+Spend the existing per-candidate escalation budget on identity resolution or one pair comparison.
+Surface similarity can queue review but cannot designate a replacement. Approval can retire an
+existing Atom only when a confirmed target still matches. Codex `host-facts/v2` changes also
+require human approval, even when the model is certain. Direct saves remain separate.
+
+## ADR-066: Bound a requested history quote to one result slot (PR #140)
+
+Keep the automatic Atom default from ADR-059. Some questions ask for original words missing
+from a standalone assertion. Allow an authorized host to request one untrusted excerpt per
+call. Reuse history search, check suppression and current conversation exclusions and charge
+the quote budget. Keep the first four Atoms at limit five. A failed lookup leaves all Atoms
+intact. Never cache the mixed result or write it back as a fact. Retain opaque exclusions for
+retired evidence while its RawEvent survives garbage collection.
+
+## ADR-067: Verify neighbors before ranking visible claims (PR #141)
 
 An index may contain stale revisions, hidden sources or the wrong property. Keep a bounded
 reserve and assign semantic ranks only to eligible SQL facts. Retain independent lexical

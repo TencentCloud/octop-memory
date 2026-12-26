@@ -47,7 +47,7 @@ from octop_memory.pipeline.page.regenerator import regenerate_dirty
 from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
 from octop_memory.pipeline.recall import recall_with_status
-from octop_memory.pipeline.recall.evidence import search_evidence
+from octop_memory.pipeline.recall.evidence import PromptEvidencePolicy, search_evidence
 from octop_memory.pipeline.recall.observations import is_observation
 from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS, TimeoutExceededError, with_deadline
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
@@ -249,6 +249,38 @@ class MemoryRuntime:
             "skipped_binary": report.skipped_binary,
             "host_files": self._host_files.stats(),
         }
+
+    def prompt_evidence_policy(self) -> PromptEvidencePolicy | None:
+        """Resolve the host's restrictions for an explicit prompt evidence request."""
+        recall = self._recall_cfg()
+        privacy = {**self._privacy_cfg(), "redact_secrets": True}
+        roles = self._capture_cfg()["include_roles"]
+        if (
+            recall["raw_policy"] not in ("always", "fallback")
+            or recall["host_files_policy"] not in ("include", "off")
+            or privacy["store_raw_content"] is not True
+            or not isinstance(roles, (list, tuple))
+        ):
+            return None
+
+        def permits(event: RawEvent) -> bool:
+            # Old imports may predate both the capture policy and redaction.
+            # Screen the complete message before exposing even a short excerpt.
+            role = "user" if event.event_type == "user_message" else "assistant"
+            return (
+                role in roles
+                and not event.payload.get("content_redacted")
+                and _prepare_content(event.content, privacy) == event.content
+                and "[REDACTED]" not in event.content
+                and "[memory] Earlier in this workspace" not in event.content
+                and "## Memory Recall" not in event.content
+            )
+
+        return PromptEvidencePolicy(
+            mode=recall["raw_policy"],
+            min_coverage=_coerce_ratio(recall.get("min_token_coverage")),
+            permits=permits,
+        )
 
     def memory_search(self, params: dict[str, Any], *, active_search: bool = False) -> dict[str, Any]:
         """Run multi-source recall and return ``memory_search``-shaped hits.

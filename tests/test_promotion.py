@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from octop_memory.application.runtime import MemoryRuntime
 from octop_memory.core import Memory
 from octop_memory.pipeline.promotion import (
     CandidateDecision,
@@ -25,6 +26,8 @@ from octop_memory.pipeline.promotion.checks import (
     check_evidence,
     check_value,
 )
+from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
+from octop_memory.ports.llm import MockLLMClient
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 from octop_memory.types import AtomCard, Candidate, RawEvent
 
@@ -33,7 +36,7 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _raw(eid: str = "raw-1", content: str = "hi", session_id: str | None = "s1") -> RawEvent:
+def _raw(eid: str, content: str, session_id: str | None = "s1") -> RawEvent:
     return RawEvent(
         id=eid,
         host="dogfood",
@@ -120,7 +123,7 @@ class TestCheckEvidence:
         assert "raw-missing" in out.reason
 
     def test_all_events_present_passes(self, memory: Memory) -> None:
-        memory.add_raw_batch([_raw("raw-1"), _raw("raw-2")])
+        memory.add_raw_batch([_raw("raw-1", "我叫陈立"), _raw("raw-2", "陈立是我的全名")])
         c = _make_candidate(raw_event_ids=["raw-1", "raw-2"])
         assert check_evidence(c, evidence_store=memory) is None
 
@@ -419,12 +422,31 @@ class TestBuildAtomFromCandidate:
 # ---------------------------------------------------------------------------
 
 
+def _conflicting_candidates(memory: Memory) -> tuple[Candidate, Candidate]:
+    """Model a user correcting their earlier statement in a follow-up message."""
+    original = memory.add_raw(content="项目用 PostgreSQL", event_type="user_message", host="t", session_id="s1")
+    correction = memory.add_raw(content="项目不用 PostgreSQL", event_type="user_message", host="t", session_id="s1")
+    first = _make_candidate(
+        cid="c-1",
+        assertion=original.content,
+        raw_event_ids=[original.id],
+        quote_event_id=original.id,
+    )
+    flip = _make_candidate(
+        cid="c-2",
+        assertion=correction.content,
+        raw_event_ids=[correction.id],
+        quote_event_id=correction.id,
+    )
+    memory.add_candidate(first)
+    memory.add_candidate(flip)
+    return first, flip
+
+
 class TestPromotionWorker:
     def test_happy_path_creates_entity_atom_alias_journal(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        # Override the auto-generated raw id to match candidate
-        evs = memory.list_raw(limit=1)
-        c = _make_candidate(raw_event_ids=[evs[0].id], quote_event_id=evs[0].id)
+        ev = memory.add_raw(content="我叫陈立", event_type="user_message", host="t", session_id="s1")
+        c = _make_candidate(raw_event_ids=[ev.id], quote_event_id=ev.id)
         memory.add_candidate(c)
 
         result = memory.promote_candidates([c])
@@ -457,14 +479,14 @@ class TestPromotionWorker:
         assert loaded.target_entity_id == ent.id
 
     def test_low_low_drops_with_reject_journal(self, memory: Memory) -> None:
-        memory.add_raw(content="weather is nice", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
+        ev = memory.add_raw(content="weather is nice", event_type="user_message", host="t", session_id="s1")
         c = _make_candidate(
             cid="c-low",
+            assertion="weather is nice",
             importance="low",
             confidence="low",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         memory.add_candidate(c)
 
@@ -494,19 +516,18 @@ class TestPromotionWorker:
         assert memory.list_journal(target_candidate_id=c.id) == []
 
     def test_second_candidate_reuses_entity_via_alias(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
+        ev = memory.add_raw(content="我叫陈立，我是后端工程师。", event_type="user_message", host="t", session_id="s1")
         first = _make_candidate(
             cid="c-1",
             assertion="我叫陈立",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         second = _make_candidate(
             cid="c-2",
             assertion="我是后端工程师",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         memory.add_candidate(first)
         memory.add_candidate(second)
@@ -521,19 +542,18 @@ class TestPromotionWorker:
         assert ent.atom_count == 2
 
     def test_exact_duplicate_merges(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
+        ev = memory.add_raw(content="项目用 PostgreSQL 16", event_type="user_message", host="t", session_id="s1")
         first = _make_candidate(
             cid="c-1",
             assertion="项目用 PostgreSQL 16",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         dup = _make_candidate(
             cid="c-2",
             assertion="项目用 PostgreSQL 16",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         memory.add_candidate(first)
         memory.add_candidate(dup)
@@ -551,22 +571,7 @@ class TestPromotionWorker:
         assert merge_entries[0].action == "merge"
 
     def test_polarity_flip_yields_conflict(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        first = _make_candidate(
-            cid="c-1",
-            assertion="项目用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        flip = _make_candidate(
-            cid="c-2",
-            assertion="项目不用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        memory.add_candidate(first)
-        memory.add_candidate(flip)
+        first, flip = _conflicting_candidates(memory)
 
         result = memory.promote_candidates([first, flip])
 
@@ -581,22 +586,7 @@ class TestPromotionWorker:
 
     def test_repromote_conflict_stays_conflict(self, memory: Memory) -> None:
         """Automatic worker must not silently accept a conflict on retry."""
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        first = _make_candidate(
-            cid="c-1",
-            assertion="项目用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        flip = _make_candidate(
-            cid="c-2",
-            assertion="项目不用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        memory.add_candidate(first)
-        memory.add_candidate(flip)
+        first, flip = _conflicting_candidates(memory)
         memory.promote_candidates([first, flip])
         loaded = memory.get_candidate(flip.id)
         assert loaded is not None and loaded.status == "conflict"
@@ -607,23 +597,10 @@ class TestPromotionWorker:
         assert memory.get_candidate(flip.id).status == "conflict"  # type: ignore[union-attr]
 
     def test_approve_conflict_supersedes_old_atom(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        first = _make_candidate(
-            cid="c-1",
-            assertion="项目用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+        first, flip = _conflicting_candidates(memory)
+        memory.promote_candidates(
+            [first, flip], llm_hook=ModelEscalationHook(MockLLMClient(default_response='{"relation":"conflict"}'))
         )
-        flip = _make_candidate(
-            cid="c-2",
-            assertion="项目不用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        memory.add_candidate(first)
-        memory.add_candidate(flip)
-        memory.promote_candidates([first, flip])
         old = memory.list_atoms(include_deprecated=False)
         assert len(old) == 1
         old_id = old[0].id
@@ -653,13 +630,12 @@ class TestPromotionWorker:
         assert cand.decided_by == "user"
 
     def test_approve_needs_review_writes_atom(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
+        ev = memory.add_raw(content="用户喜欢早起", event_type="user_message", host="t", session_id="s1")
         c = _make_candidate(
             cid="c-nr",
             assertion="用户喜欢早起",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+            raw_event_ids=[ev.id],
+            quote_event_id=ev.id,
         )
         memory.add_candidate(c)
         memory.update_candidate_status(c.id, status="needs_review", decided_by=None)
@@ -673,9 +649,8 @@ class TestPromotionWorker:
         assert len(memory.list_atoms()) == 1
 
     def test_already_promoted_candidates_are_skipped(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        c = _make_candidate(raw_event_ids=[evs[0].id], quote_event_id=evs[0].id)
+        ev = memory.add_raw(content="我叫陈立", event_type="user_message", host="t", session_id="s1")
+        c = _make_candidate(raw_event_ids=[ev.id], quote_event_id=ev.id)
         memory.add_candidate(c)
         memory.update_candidate_status(c.id, status="promoted", decided_by="auto")
         loaded = memory.get_candidate(c.id)
@@ -689,17 +664,16 @@ class TestPromotionWorker:
         assert memory.list_atoms() == []
 
     def test_promote_pending_picks_up_pending_only(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
         for i in range(3):
+            ev = memory.add_raw(content=f"S{i} 负责模块 {i}", event_type="user_message", host="t", session_id="s1")
             memory.add_candidate(
                 _make_candidate(
                     cid=f"c-{i}",
                     subject_name=f"S{i}",
                     subject_entity_type="Person",  # independent people, not contradictory account identities
-                    assertion=f"我叫S{i}",  # distinct assertions to avoid duplicate merge
-                    raw_event_ids=[evs[0].id],
-                    quote_event_id=evs[0].id,
+                    assertion=ev.content,
+                    raw_event_ids=[ev.id],
+                    quote_event_id=ev.id,
                 )
             )
         # Mark one as already rejected
@@ -712,9 +686,8 @@ class TestPromotionWorker:
         assert result.promoted == 2
 
     def test_top_level_function_works(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        c = _make_candidate(raw_event_ids=[evs[0].id], quote_event_id=evs[0].id)
+        ev = memory.add_raw(content="我叫陈立", event_type="user_message", host="t", session_id="s1")
+        c = _make_candidate(raw_event_ids=[ev.id], quote_event_id=ev.id)
         memory.add_candidate(c)
         result = promote_candidates(memory, [c])
         assert isinstance(result, PromotionResult)
@@ -723,9 +696,8 @@ class TestPromotionWorker:
 
 class TestCandidateDecisionShape:
     def test_decision_carries_atom_on_promote(self, memory: Memory) -> None:
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        c = _make_candidate(raw_event_ids=[evs[0].id], quote_event_id=evs[0].id)
+        ev = memory.add_raw(content="我叫陈立", event_type="user_message", host="t", session_id="s1")
+        c = _make_candidate(raw_event_ids=[ev.id], quote_event_id=ev.id)
         memory.add_candidate(c)
         result = memory.promote_candidates([c])
         d: CandidateDecision = result.decisions[0]
@@ -762,25 +734,27 @@ def memory_both(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Memo
 
 
 class TestApproveConflictBothBackends:
+    def test_cleared_conflict_adds_a_fact_without_replacing_the_old_one(self, memory_both: Memory) -> None:
+        memory = memory_both
+        existing = _claim(memory, "first", "The warehouse team ships packages on Mondays.")
+        proposed = _claim(memory, "next", "The warehouse team does not ship packages on Sundays.")
+        memory.promote_candidates([existing])
+        client = MockLLMClient(default_response='{"contradiction":false}')
+        result = MemoryRuntime(memory, llm=client).promote({})
+
+        assert result["llm_calls"] == len(client.calls) == 1
+        call = client.calls[0]
+        assert call.tier == "light" and call.response_format == "json"
+        assert existing.assertion in call.prompt and proposed.assertion in call.prompt
+        assert result["promoted"] == 1 and result["conflicts"] == 0
+        assert {a.candidate_id for a in memory.list_atoms()} == {existing.id, proposed.id}
+
     def test_approve_conflict_supersedes_on_both_backends(self, memory_both: Memory) -> None:
         memory = memory_both
-        memory.add_raw(content="hi", event_type="user_message", host="t")
-        evs = memory.list_raw(limit=1)
-        first = _make_candidate(
-            cid="c-1",
-            assertion="项目用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
+        first, flip = _conflicting_candidates(memory)
+        auto = memory.promote_candidates(
+            [first, flip], llm_hook=ModelEscalationHook(MockLLMClient(default_response='{"relation":"change"}'))
         )
-        flip = _make_candidate(
-            cid="c-2",
-            assertion="项目不用 PostgreSQL",
-            raw_event_ids=[evs[0].id],
-            quote_event_id=evs[0].id,
-        )
-        memory.add_candidate(first)
-        memory.add_candidate(flip)
-        auto = memory.promote_candidates([first, flip])
         assert auto.promoted == 1
         assert auto.conflicts == 1
         old = memory.list_atoms(include_deprecated=False)
@@ -799,3 +773,132 @@ class TestApproveConflictBothBackends:
         entity = memory.get_entity(live[0].entity_id)
         assert entity is not None
         assert entity.atom_count == 1
+
+
+def _claim(memory: Memory, cid: str, text: str) -> Candidate:
+    event = memory.add_raw(content=text, event_type="user_message", host="t", session_id="s1")
+    claim = _make_candidate(cid, assertion=text, raw_event_ids=[event.id], quote_event_id=event.id)
+    memory.add_candidate(claim)
+    return claim
+
+
+@pytest.mark.parametrize(
+    "details",
+    ["another room", "notes", "parents", "whenever possible", "notable changes", "特别安排", "不同的安排"],
+)
+def test_word_fragments_are_not_conflict_signals(memory: Memory, details: str) -> None:
+    first = _claim(memory, "first", "The project review meeting starts today.")
+    next_claim = _claim(memory, "next", f"The project review meeting includes {details}.")
+    client = MockLLMClient(raise_on_call=True)
+    result = memory.promote_candidates([first, next_claim], llm_hook=ModelEscalationHook(client))
+    assert result.promoted == 2
+    assert result.llm_calls == len(client.calls) == 0
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"contradiction":true}',
+        '{"contradiction":null}',
+        '{"contradiction":"false"}',
+        '{"contradiction":0}',
+        '{"contradiction":true,"contradiction":false}',
+        '{"contradiction":false,"target":"x"}',
+        "bad JSON",
+        None,
+    ],
+)
+def test_conflict_or_no_verdict_keeps_existing_atom_and_counts_attempt(memory: Memory, reply: str | None) -> None:
+    first = _claim(memory, "first", "The warehouse team ships packages on Mondays.")
+    next_claim = _claim(memory, "next", "The warehouse team does NOT ship packages on Mondays.")
+    client = MockLLMClient(default_response=reply)
+    worker = PromotionWorker(memory, llm_hook=ModelEscalationHook(client))
+    result = worker.promote([first, next_claim])
+    assert result.promoted == result.conflicts == 1
+    assert result.llm_calls == len(client.calls) == 1
+    assert [a.candidate_id for a in memory.list_atoms()] == [first.id]
+    pending = memory.get_candidate(next_claim.id)
+    assert pending and pending.status == "conflict"
+    worker.approve(pending)
+    assert len(client.calls) == 1  # Explicit approval never re-asks the model.
+    expected = {next_claim.id} if reply == '{"contradiction":true}' else {first.id, next_claim.id}
+    assert {a.candidate_id for a in memory.list_atoms()} == expected
+
+
+def test_multiple_matches_cannot_be_cleared_or_replaced_by_one_verdict(memory: Memory) -> None:
+    first = _claim(memory, "first", "The warehouse team ships packages on Mondays.")
+    other = _claim(memory, "other", "The warehouse team ships packages on Tuesdays.")
+    next_claim = _claim(memory, "next", "The warehouse team doesn\u2019t ship packages on Sundays.")
+    client = MockLLMClient(default_response='{"contradiction":false}')
+    worker = PromotionWorker(memory, llm_hook=ModelEscalationHook(client))
+    # Seed two independent facts. Only the third decision is under test.
+    assert worker.promote([first]).promoted == 1
+    assert worker.approve(other).atom is not None
+    result = worker.promote([next_claim])
+    assert result.promoted == 0 and result.conflicts == 1
+    assert result.llm_calls == len(client.calls) == 0
+    assert result.decisions[-1].outcome.matched_atom_id is None
+    pending = memory.get_candidate(next_claim.id)
+    assert pending and pending.status == "conflict"
+    # Even if the set shrinks to a single live match, there was no reviewed target.
+    memory.deprecate_atom(memory.list_atoms()[0].id)
+    approved = worker.approve(pending)
+    assert approved.atom is not None
+    assert len(memory.list_atoms()) == 2
+    assert not client.calls
+
+
+@pytest.mark.parametrize("withdraw", ["new", "old"])
+def test_withdrawal_disallows_model_conflict_review(memory_both: Memory, withdraw: str) -> None:
+    old = _claim(memory_both, "old", "Atlas juniper release should use lavender in district 621.")
+    memory_both.promote_candidates([old])
+    new = _claim(memory_both, "new", "Atlas juniper release should not use lavender.")
+    memory_both.add_raw(
+        "Forget " + (old if withdraw == "old" else new).assertion,
+        event_type="user_message",
+        host="t",
+        session_id="s1",
+    )
+    client = MockLLMClient(default_response='{"contradiction":false}')
+    report = MemoryRuntime(memory_both, llm=client).promote({})
+    assert len(client.calls) == report["llm_calls"] == 0
+    assert report["conflicts"] == 0
+    saved = memory_both.get_candidate(new.id)
+    assert saved is not None
+    if withdraw == "new":
+        assert saved.status == "needs_review" and "unavailable_source" in saved.promotion_reason
+        assert [a.candidate_id for a in memory_both.list_atoms()] == [old.id]
+    else:
+        # Withdrawn facts cannot veto or absorb a fresh, authorized assertion.
+        assert saved.status == "promoted"
+        assert {a.candidate_id for a in memory_both.list_atoms()} == {old.id, new.id}
+
+
+def test_isolated_characters_do_not_trigger_a_conflict_call(memory: Memory) -> None:
+    first = _claim(memory, "first", "用户正在参与项目规划，负责周报数据收集。")
+    other = _claim(memory, "other", "用户不同意项目组周末临时安排线下聚餐。")
+    client = MockLLMClient(raise_on_call=True)
+    result = memory.promote_candidates([first, other], llm_hook=ModelEscalationHook(client))
+    assert result.promoted == 2
+    assert result.llm_calls == len(client.calls) == 0
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("我喝茶。", "我不喝茶。"),
+        ("I cycle.", "I don't cycle."),
+        ("月租为3500元。", "月租为3800元。"),
+        ("My team meeting starts at 3 PM.", "My team meeting starts at 4 PM."),
+    ],
+)
+def test_small_changes_are_sent_for_review_without_automatic_replacement(
+    memory: Memory, before: str, after: str
+) -> None:
+    first = _claim(memory, "first", before)
+    next_claim = _claim(memory, "next", after)
+    client = MockLLMClient(default_response='{"contradiction":null}')
+    result = memory.promote_candidates([first, next_claim], llm_hook=ModelEscalationHook(client))
+    assert result.promoted == result.conflicts == 1
+    assert result.llm_calls == len(client.calls) == 1
+    assert [a.candidate_id for a in memory.list_atoms()] == [first.id]

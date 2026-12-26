@@ -76,6 +76,10 @@ class TestExtractJsonBlob:
         s = '{"foo": "she said \\"hi\\" to me", "bar": 1}'
         assert extract_json_blob(s) == s
 
+    def test_code_inside_an_evidence_string_is_not_a_response_fence(self) -> None:
+        raw = json.dumps({"verbatim_quote": '配置示例 ```json {"enabled": true}```'})
+        assert extract_json_blob(raw) == raw
+
     def test_empty_string_raises(self) -> None:
         with pytest.raises(ExtractorParseError, match="empty"):
             extract_json_blob("")
@@ -161,13 +165,13 @@ class TestParseHappyPath:
 
 
 # ---------------------------------------------------------------------------
-# parse_extractor_output — anti-dilution warnings
+# parse_extractor_output — model semantics
 # ---------------------------------------------------------------------------
 
 
-class TestAntiDilutionWarnings:
-    def test_high_importance_paraphrased_warns(self) -> None:
-        # Same negation present so we isolate the "high importance must equal verbatim" rule.
+class TestModelSemantics:
+    def test_high_importance_paraphrase_is_allowed(self) -> None:
+        # Rewording is allowed, even across languages.
         payload = _wrap_payload(
             _make_candidate_dict(
                 importance="high",
@@ -176,26 +180,50 @@ class TestAntiDilutionWarnings:
             )
         )
         result = parse_extractor_output(payload, session_id="s", raw_event_ids={"raw-1"})
-        # Candidate is still emitted (warn, not reject) so caller can decide.
         assert len(result.candidates) == 1
-        assert any("paraphrased" in w for w in result.warnings)
+        assert not result.warnings
 
-    def test_lost_negation_warns(self) -> None:
-        payload = _wrap_payload(
-            _make_candidate_dict(
-                importance="medium",  # avoid the assertion==quote rule above
-                assertion="decided to use Augment mode",  # negation lost
-                verbatim_quote="decided to use Augment mode first, NOT replace",
-            )
-        )
-        result = parse_extractor_output(payload, session_id="s", raw_event_ids={"raw-1"})
-        assert len(result.candidates) == 1
-        assert any("negation" in w.lower() or "qualifier" in w.lower() for w in result.warnings)
+    def test_negation_word_alone_is_not_a_diagnostic(self) -> None:
+        proposal = _make_candidate_dict(assertion="The user prefers tea.", verbatim_quote="No problem, I prefer tea.")
+        result = parse_extractor_output(_wrap_payload(proposal), session_id="s", raw_event_ids={"raw-1"})
+        assert not result.warnings
+        assert result.candidates[0].payload == {}
 
     def test_high_importance_matching_verbatim_no_warning(self) -> None:
         payload = _wrap_payload(_make_candidate_dict(importance="high"))
         result = parse_extractor_output(payload, session_id="s", raw_event_ids={"raw-1"})
         assert result.warnings == []
+
+
+@pytest.mark.parametrize("relation", ["new", "repeat", "change", "conflict", "exception"])
+def test_bounded_proposal_metadata_and_worker_controlled_ids(relation: str) -> None:
+    proposal = _make_candidate_dict(
+        relation=relation,
+        scope=" 项目 ",
+        aspect="模式",
+        value="Augment",
+        target_id="forged",
+        target_entity_id="forged",
+        candidate_id="forged",
+        payload={"model_deferred": False},
+    )
+    result = parse_extractor_output(_wrap_payload(proposal), session_id="s")
+    (candidate,) = result.candidates
+    assert not result.warnings
+    expected: dict[str, object] = {"relation": relation, "scope": "项目", "aspect": "模式", "value": "Augment"}
+    if relation in {"conflict", "exception"}:
+        expected["model_deferred"] = True
+    assert candidate.payload == expected
+    assert candidate.id != "forged" and candidate.target_entity_id is None
+
+
+@pytest.mark.parametrize("invalid", [{"relation": "delete"}, {"scope": []}, {"aspect": 3}, {"value": "x" * 161}])
+def test_invalid_proposal_cannot_discard_legacy_neighbors(invalid: dict[str, object]) -> None:
+    raw = _wrap_payload(_make_candidate_dict(**invalid), _make_candidate_dict(recommended_action="merge"))
+    result = parse_extractor_output(raw, session_id="s")
+    assert result.raw_count == 2 and "candidates[0] skipped" in result.warnings[0]
+    (legacy,) = result.candidates
+    assert legacy.recommended_action == "merge" and legacy.payload == {}
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +233,6 @@ class TestAntiDilutionWarnings:
 
 class TestStructuralErrors:
     def test_invalid_json_raises(self) -> None:
-        # Input has balanced braces (passes blob extraction) but body is not valid JSON.
         with pytest.raises(ExtractorParseError, match="invalid JSON"):
             parse_extractor_output('{"a": 1, "b": invalid}', session_id=None)
 

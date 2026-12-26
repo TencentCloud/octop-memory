@@ -232,6 +232,166 @@ class TestAtomOnlyRecall:
             index.stop()
 
 
+class TestPromptEvidenceParity:
+    def test_only_assistant_replies_request_parent_exclusions(
+        self, backend: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from octop_memory.domain import retention
+
+        manual = _make_raw(id="fact", event_type="manual", content="My favorite color is blue.")
+        reply = _make_raw(id="reply", event_type="assistant_message", content="Noted.")
+        backend.save_raw_batch([manual, reply])
+        requested = []
+        original = retention.prompt_exclusion_key
+
+        def track(event_id: str) -> str:
+            requested.append(event_id)
+            return original(event_id)
+
+        monkeypatch.setattr(retention, "prompt_exclusion_key", track)
+        assert not backend.recall_origins([manual.id])[manual.id].withdrawn
+        assert requested == []
+        assert not backend.recall_origins([reply.id])[reply.id].withdrawn
+        assert requested == [reply.id]
+
+    def test_supplement_skips_unapproved_and_retired_sources_and_replies(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "always"}})
+        turn = _make_raw(content="I chose blue for the carousel.")
+        reply = _make_raw(id="reply", event_type="assistant_message", content="A blue carousel it is!")
+        other = _make_raw(id="other", content="For the carousel, it is final.")
+        backend.save_raw_batch([turn, reply, other])
+
+        def hits() -> list[str]:
+            return [s.source_id for s in service.recall("carousel", session_id="new", include_evidence=True).snippets]
+
+        assert len(hits()) == 1
+        refs = {"raw_event_ids": [turn.id, other.id], "quote_event_id": turn.id}
+        memory.add_candidate(_make_candidate(status="needs_review", **refs))
+        assert backend.blocked_evidence_ids([other.id, "unrelated"]) == {other.id}
+        assert not hits()
+        memory.update_candidate_status("cand-1", status="rejected")
+        assert not hits()
+        memory.update_candidate_status("cand-1", status="promoted")
+        memory.add_entity(_make_entity())
+        memory.add_atom(_make_atom(assertion="The carousel color is blue.", **refs))
+        assert hits() == ["atom-1"]
+        assert memory.deprecate_atom("atom-1")
+        assert backend.blocked_evidence_ids([turn.id, other.id, reply.id]) == {turn.id, other.id}
+        assert not hits()
+        assert memory.delete_deprecated_atoms(before=_now() + timedelta(days=1), limit=1) == 1
+        assert not hits()
+        assert service.search("carousel", corpus="evidence")["hits"]  # Explicit history is still inspectable.
+
+    @pytest.mark.parametrize("orphan_only", [True, False])
+    def test_prompt_exclusion_survives_rejection_gc_until_raw_purge(self, backend: Any, orphan_only: bool) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.storage.backends import prompt_exclusion_key
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        deadline = _now() + timedelta(days=1)
+        event = _make_raw(id="source/多轮 7", content="The carousel color is blue.")
+        key = prompt_exclusion_key(event.id)
+        backend.save_raw(event)
+        memory.add_candidate(
+            _make_candidate(status="rejected", decided_at=_now(), raw_event_ids=[], quote_event_id=event.id)
+        )
+        assert memory.delete_rejected_candidates(before=deadline, limit=1, dry_run=True) == 1
+        assert memory.get_meta(key) is None
+        with pytest.raises(RuntimeError, match="abort"), backend.transaction():
+            assert memory.delete_rejected_candidates(before=deadline, limit=1) == 1
+            assert memory.get_meta(key) == "1"
+            raise RuntimeError("abort")
+        assert memory.get_meta(key) is None
+        assert memory.delete_rejected_candidates(before=deadline, limit=1) == 1
+        assert memory.get_meta(key) == "1"
+        assert not service.recall("carousel", session_id="new", include_evidence=True).snippets
+        if orphan_only:
+            assert memory.delete_orphan_raw_events(before=deadline, limit=1) == 1
+        else:
+            assert backend.delete_raw_before(deadline) == 1
+        assert memory.get_meta(key) is None
+
+    @pytest.mark.parametrize("orphan_only", [True, False])
+    @pytest.mark.parametrize("withdrawn", [True, False], ids=["withdrawn", "rejected"])
+    def test_prompt_exclusion_follows_replies_when_parent_is_purged(
+        self, backend: Any, orphan_only: bool, withdrawn: bool
+    ) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.storage.backends import prompt_exclusion_key
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        start = _now() - timedelta(hours=1)
+        parent = _make_raw(timestamp=start, content="I booked the Orchid suite.")
+        reply = _make_raw(
+            id="reply",
+            event_type="assistant_message",
+            timestamp=start + timedelta(seconds=1),
+            content="Confirmed, the Orchid suite is booked.",
+        )
+        fresh = _make_raw(id="fresh", timestamp=start + timedelta(seconds=2), content="What other rooms are free?")
+        other = _make_raw(
+            id="other",
+            event_type="assistant_message",
+            timestamp=start + timedelta(seconds=3),
+            content="The Lilac suite is available.",
+        )
+        backend.save_raw_batch([parent, reply, fresh, other])
+        if withdrawn:
+            backend.save_raw(_make_raw(id="control", content="Forget " + parent.content))
+        else:
+            memory.add_candidate(
+                _make_candidate(
+                    status="rejected", decided_at=start, raw_event_ids=[parent.id], quote_event_id=parent.id
+                )
+            )
+            assert memory.delete_rejected_candidates(before=_now(), limit=1) == 1
+
+        def purge_parent() -> int:
+            if orphan_only:
+                return memory.delete_orphan_raw_events(before=_now(), limit=1)
+            return backend.delete_raw_before(reply.timestamp)
+
+        def hits(query: str) -> list[str]:
+            return [s.source_id for s in service.recall(query, session_id="new", include_evidence=True).snippets]
+
+        assert not hits("orchid")
+        key = prompt_exclusion_key(reply.id)
+        with pytest.raises(RuntimeError, match="rollback"), backend.transaction():
+            assert purge_parent() == 1
+            assert memory.get_meta(key)
+            raise RuntimeError("rollback")
+        assert memory.get_raw(parent.id) and memory.get_meta(key) is None
+        assert purge_parent() == 1
+        assert memory.get_raw(parent.id) is None and memory.get_raw(reply.id)
+        assert not hits("orchid")
+        assert hits("lilac") == [other.id]
+        # Rejection is a prompt restriction only. A withdrawal also applies to explicit history.
+        assert bool(service.search("orchid", corpus="evidence")["hits"]) is not withdrawn
+        assert backend.delete_raw_before(fresh.timestamp) == 1
+        assert memory.get_meta(key) is None
+
+    def test_supplement_obeys_session_and_withdrawal_across_requests(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory)
+        old = _make_raw(content="My bicycle is crimson.")
+        backend.save_raw(old)
+        assert not service.recall("crimson", session_id="new").snippets
+        assert not service.recall("crimson", thread_id="sess-1", session_id="new", include_evidence=True).snippets
+        assert not service.recall("crimson", thread_id="new", session_id="thr-1", include_evidence=True).snippets
+        found = service.recall("crimson", session_id="new", include_evidence=True)
+        assert [s.source_id for s in found.snippets] == [old.id]
+        assert not memory.list_atoms() and not memory.list_candidates()
+        backend.save_raw(_make_raw(id="control", session_id="new", content="Please forget that " + old.content))
+        assert not service.recall("crimson", session_id="new", include_evidence=True).snippets
+
+
 class TestHarnessManualReview:
     """Exercise the real host/service contract, including its background worker.
 
@@ -1281,8 +1441,9 @@ class TestPromotionMetering:
 
         memory = Memory(namespace="metering", backend=backend)
         batch = []
-        # The first owner needs no lookup. Only the new second owner can
-        # trigger a model call. The duplicate and conflict are rule-only.
+        # The new second owner and the possible contradiction each use
+        # one call. The duplicate never calls the model. The reply has
+        # no contradiction verdict, so the last claim stays in review.
         for i, (owner, fact) in enumerate(
             [
                 ("Green", "Green uses SQLite."),
@@ -1308,8 +1469,8 @@ class TestPromotionMetering:
         result = memory.promote_candidates(batch, llm_hook=ModelEscalationHook(client))
         assert (result.promoted, result.merged, result.conflicts) == (2, 1, 1)
         assert len(memory.list_atoms()) == 2
-        assert result.llm_calls == len(client.calls) == 1
-        assert [item.outcome.llm_calls for item in result.decisions] == [0, 1, 0, 0]
+        assert result.llm_calls == len(client.calls) == 2
+        assert [item.outcome.llm_calls for item in result.decisions] == [0, 1, 0, 1]
 
 
 class TestCandidateParity:
@@ -2680,10 +2841,16 @@ def test_codex_reconciles_only_durable_evidence(backend: Any) -> None:
     )
     assert submit(uncertain)[0].status == "conflict" and memory.get_atom(atom.id).deprecated_at is None
     change = fact(
-        "以后我的周报改用英文。", "用户今后的周报采用英语。", value="英文", relation="change", target_id=atom.id
+        "以后我的周报改用英文。",
+        "用户今后的周报采用英语。",
+        value="英文",
+        relation="change",
+        target_id=atom.id,
     )
     [changed] = submit(change)
-    assert changed.status == "promoted"
+    assert changed.status == "conflict" and changed.payload["codex_target"] == atom.id
+    assert memory.list_atoms()[0].id == atom.id
+    assert PromotionWorker(memory).approve(changed).atom is not None
     [live] = memory.list_atoms()
     assert live.assertion == changed.assertion and live.quote_event_id == change.event_id
     assert memory.get_atom(atom.id).superseded_by == live.id

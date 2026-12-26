@@ -157,7 +157,7 @@ class CodexFact:
     scope: str = ""
     aspect: str = ""
     value: str = ""
-    relation: Literal["new", "repeat", "change", "conflict"] = "new"
+    relation: Literal["new", "repeat", "change", "conflict", "exception"] = "new"
     target_id: str | None = None
 
 
@@ -170,12 +170,11 @@ class Candidate:
     terminal (``promoted`` / ``rejected``); ``needs_review`` and ``conflict``
     sit in a queue waiting for user decision.
 
-    Anti-dilution rule (D25 / design §8.6): when ``importance == "high"``,
-    ``assertion`` must equal ``verbatim_quote`` — extractor is forbidden to
-    paraphrase. ``verbatim_quote`` is the exact user phrase (≤200 chars) and
-    ``quote_event_id`` points to the raw event it came from. Negation /
-    qualifier words ("不"/"先"/"暂"/"not"/"won't") must be preserved in
-    ``assertion`` even for low importance.
+    ``assertion`` is a standalone statement at any importance. Preserve
+    qualifications and negation in meaning. ``verbatim_quote`` is the original
+    passage (up to 200 display characters), and ``quote_event_id`` identifies
+    its source. New generic drafts can carry an exact longer span in
+    ``payload`` or flag a model deferral for explicit review.
 
     ``id`` and ``target_entity_id`` are assigned by the worker, NOT by the
     LLM (deterministic ids, no hallucinated entity refs).

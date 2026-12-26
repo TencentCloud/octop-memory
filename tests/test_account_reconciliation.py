@@ -1,7 +1,8 @@
-"""Account reconciliation must not bypass the ownership checks on ordinary promotion."""
+"""Host reconciliation must not bypass the ownership or evidence checks on promotion."""
 
 from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -112,3 +113,93 @@ def test_approval_rechecks_ownership_before_retiring_previous_draft(memory: Memo
     assert PromotionWorker(memory).approve(conflict).outcome.kind == "needs_review"
     assert memory.get_candidate(draft.id) == draft
     assert not memory.list_atoms()
+
+
+@pytest.mark.parametrize(("relation", "asserted_hour"), [("new", 8), ("repeat", 8), ("change", 8), ("repeat", 9)])
+@pytest.mark.parametrize("live", [True, False], ids=["atom", "draft"])
+def test_unverified_fact_cannot_append_or_replace_evidence(
+    memory: Memory, relation: Literal["new", "repeat", "change"], asserted_hour: int, live: bool
+) -> None:
+    def report(language: str, hour: int, proposed: int) -> CodexFact:
+        event = memory.add_raw(
+            f"以后我的周报改用{language}，每周一{hour}点发。",
+            event_type="user_message",
+            host="codex",
+            user="writer",
+            session_id="codex:one",
+            payload={"turn_id": f"report-{hour}", "codex_review": True},
+        )
+        return CodexFact(
+            event.id,
+            "Preference",
+            f"用户要求每周一{proposed}点发送{language}周报。",
+            event.content,
+            scope="user",
+            aspect="report language",
+            value=language,
+        )
+
+    [draft] = memory.propose_codex_facts([report("中文", 8, 8)], caller="writer")
+    atom = PromotionWorker(memory).approve(draft).atom if live else None
+    assert (atom is not None) == live
+    original = memory.get_candidate(draft.id)
+    target = atom.id if atom else draft.id
+    language = "英文" if relation == "change" else "中文"
+    # At 8 the new assertion contradicts its own quote. At 9 it matches its
+    # quote but the same label would attach that quote to the old 8:00 fact.
+    fact = replace(
+        report(language, 9, asserted_hour),
+        relation=relation,
+        target_id=None if relation == "new" else target,
+    )
+    [candidate] = memory.propose_codex_facts([fact], caller="writer")
+    assert candidate.id != draft.id and candidate.status == "needs_review"
+    assert candidate.promotion_reason == "evidence review: time_changed"
+    assert candidate.raw_event_ids == [fact.event_id] and "codex_target" not in candidate.payload
+    assert memory.propose_codex_facts([fact], caller="writer") == [candidate]
+    assert memory.get_candidate(draft.id) == original
+    assert memory.list_atoms() == ([atom] if atom else [])
+    # A quarantined draft must not become a target or shadow valid evidence on the next turn.
+    assert [r["target_id"] for r in memory.related_codex_facts("writer", ["周报"])] == [target]
+    assert _propose(memory, "repeat", target).id == draft.id
+    assert memory.get_candidate(candidate.id) == candidate
+    # Retrying promotion cannot discard the original reconciliation context.
+    after_valid_repeat = memory.list_atoms()
+    assert memory.promote_candidates([candidate]).needs_review == 1
+    assert memory.list_atoms() == after_valid_repeat
+
+
+@pytest.mark.parametrize(
+    ("text", "quote"),
+    [
+        ("我决定不改用英文周报。", "改用英文周报"),
+        ("以后我的周报改用法文，不改用英文。", "以后我的周报改用法文，不改用英文。"),
+        ("以后我的周报改用法文。", "以后我的周报改用法文。"),
+        ("Don't switch my weekly report to English.", "switch my weekly report to English"),
+    ],
+)
+def test_change_request_does_not_authorize_a_refused_or_unquoted_value(memory: Memory, text: str, quote: str) -> None:
+    atom = PromotionWorker(memory).approve(_propose(memory, "new")).atom
+    assert atom is not None
+    event = memory.add_raw(
+        text,
+        event_type="user_message",
+        host="codex",
+        user="writer",
+        session_id="codex:one",
+        payload={"turn_id": "declined", "codex_review": True},
+    )
+    change = CodexFact(
+        event.id,
+        "Preference",
+        "用户长期采用英语周报。",
+        quote,
+        scope="user",
+        aspect="report language",
+        value="English" if text.isascii() else "英文",
+        relation="change",
+        target_id=atom.id,
+    )
+    [candidate] = memory.propose_codex_facts([change], caller="writer")
+    assert candidate.status == "conflict"
+    assert memory.list_atoms() == [atom]

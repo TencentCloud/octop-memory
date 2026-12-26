@@ -23,6 +23,15 @@ MANUAL_DOCUMENTS_META_KEY = "manual_documents/v1"
 MANUAL_DOCUMENTS_RECALL_KEY = "manual_documents/recall/v1"
 
 
+PROMPT_EXCLUSION_PREFIX = "prompt_excluded/v1/"
+WITHDRAWN_REPLY = "withdrawn"
+
+
+def prompt_exclusion_key(event_id: str) -> str:
+    """Keep only an opaque ID while an archived source outlives its retired fact or parent."""
+    return PROMPT_EXCLUSION_PREFIX + hashlib.sha256(event_id.encode()).hexdigest()
+
+
 def manual_documents_revision(documents: dict[str, str]) -> str:
     """Revision of the two authoritative documents, including absent files."""
     canonical = {name: documents.get(name, "") for name in ("USER.md", "MEMORY.md")}
@@ -110,6 +119,7 @@ class OriginInput(NamedTuple):
     thread_id: str | None
     timestamp: datetime
     hint: str
+    event_type: str
 
 
 def origin_policy(
@@ -118,13 +128,21 @@ def origin_policy(
     """Only examine cited sources. A later re-statement is fresh evidence."""
     policy: dict[str, RecallOrigin] = {}
     prior: dict[str, tuple[str, datetime]] = {}
+    replies: dict[str, str] = {}
     for row in rows:
         control = bool(withdrawal_target(row.hint))
         policy[row.id] = RecallOrigin(row.session_id, control)
         if not control and (key := _scope_key(row.host, row.user, row.session_id, row.thread_id, row.hint)):
             prior[row.id] = key, row.timestamp
-    if prior:
-        receipts = read_receipts(list(dict.fromkeys(k for k, _ in prior.values())))
+        elif row.event_type == "assistant_message":
+            # A bounded raw GC pass may have removed a withdrawn parent but
+            # left its reply. A rejected draft only restricts prompt quotes.
+            replies[prompt_exclusion_key(row.id)] = row.id
+    if prior or replies:
+        receipts = read_receipts([*dict.fromkeys(k for k, _ in prior.values()), *replies])
+        for key, reply_id in replies.items():
+            if receipts.get(key) == WITHDRAWN_REPLY:
+                policy[reply_id] = RecallOrigin(policy[reply_id].session_id, True)
         for event_id, (key, when) in prior.items():
             if key in receipts and as_utc(when).isoformat(timespec="microseconds") < receipts[key]:
                 policy[event_id] = RecallOrigin(policy[event_id].session_id, True)
@@ -173,6 +191,14 @@ def eligible_history(source: object, events: list[RawEvent]) -> list[RawEvent]:
     return extraction_evidence(events, hidden_ids=hidden, reply_parents=parents)
 
 
+def citation_controls(source: object, ids: Sequence[str]) -> tuple[dict[str, RecallOrigin], set[str]]:
+    """Apply withdrawals to all cited events, including paraphrases of withdrawn turns."""
+    provenance, parents = _read_controls(source, ids, ids)
+    withdrawn = {k for k, origin in provenance.items() if origin.withdrawn}
+    withdrawn.update(reply for reply, parent in parents.items() if parent in withdrawn)
+    return provenance, withdrawn
+
+
 def eligible_origins(source: object, atoms: Sequence[AtomCard]) -> dict[str, str | None]:
     """Apply the same provenance checks before prompt injection and vector export.
 
@@ -182,11 +208,7 @@ def eligible_origins(source: object, atoms: Sequence[AtomCard]) -> dict[str, str
     if not atoms:
         return {}
     ids = list(dict.fromkeys(ref for a in atoms for ref in (*a.raw_event_ids, a.quote_event_id) if ref))
-    provenance, parents = _read_controls(source, ids, ids)
-    withdrawn = {k for k, origin in provenance.items() if origin.withdrawn}
-    # An assistant paraphrase can be the only cited source on an older
-    # Atom. A retraction of its parent must cover that derived vote too.
-    withdrawn.update(reply for reply, parent in parents.items() if parent in withdrawn)
+    provenance, withdrawn = citation_controls(source, ids)
     allowed: dict[str, str | None] = {}
     for atom in atoms:
         if atom.deprecated_at or is_withdrawal_atom(atom):

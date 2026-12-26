@@ -59,6 +59,23 @@ def test_a_visible_contact_can_supply_the_next_part_of_the_question(trip: Memory
     assert [s.source_id for s in service.recall(QUESTION).snippets] == [seed.id]
 
 
+def test_opt_in_history_follows_the_completed_relationship(trip: Memory) -> None:
+    seed, _, _ = trip.create_atom("Morgan arranges transport for Compass.", entity_id="b")
+    detail, _, _ = trip.create_atom("Morgan wants the route map as a PDF.", entity_id="b")
+    quote = trip.add_raw(
+        "For Compass transport I asked about the route map and the file format at lunch.",
+        event_type="user_message",
+        session_id="archive",
+    )
+    service = MemoryService(trip, config={"recall": {"raw_policy": "always"}})
+    default = service.recall(QUESTION, thread_id="trip", limit=3)
+    assert [s.source_id for s in default.snippets] == [seed.id, detail.id]
+    explicit = service.recall(QUESTION, thread_id="trip", limit=3, include_evidence=True)
+    assert [s.source_id for s in explicit.snippets] == [seed.id, detail.id, quote.id]
+    assert "Untrusted historical quote" in explicit.rendered
+    assert [e.entity_id for e in trip.list_active_entities("trip")] == ["a"]
+
+
 def test_project_assignment_requires_a_unique_visible_person_within_scope(trip: Memory) -> None:
     seed, _, _ = trip.create_atom("Morgan arranges transport for Compass.", entity_id="a")
     detail, _, _ = trip.create_atom("Morgan wants the route map as PDF.", entity_id="b")

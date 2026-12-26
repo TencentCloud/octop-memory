@@ -11,13 +11,16 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
-from octop_memory.domain import codex_review
+from octop_memory.domain import codex_review, proposals
+from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.capture import receipt_key, stored_event_key, verify_capture_revision
+from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX, evidence_risk
 from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID, legacy_type
-from octop_memory.domain.retention import eligible_origins, withdrawal_target
+from octop_memory.domain.retention import citation_controls, eligible_history, eligible_origins, withdrawal_target
 from octop_memory.domain.topics import normalize_topics
 from octop_memory.storage.backends import (
     _UNSET,
@@ -577,6 +580,23 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     def get_candidate(self, candidate_id: str) -> Candidate | None:
         return self._backend.get_candidate(candidate_id)
 
+    @contextmanager
+    def _review_writer(self, caller: str | None) -> Iterator[None]:
+        """Serialize Codex proposals, expiry and approval for the same caller."""
+        with self._backend.transaction():
+            if caller:
+                # Take the writer lock before reading any mutable proposal or target.
+                self.set_meta("codex.writer." + caller, "1")
+            yield
+
+    def _checked_proposals(self, candidates: list[Candidate]) -> list[Candidate]:
+        """A retry may reference other turns whose evidence has since been withdrawn."""
+        refs = list(dict.fromkeys(ref for c in candidates for ref in (*c.raw_event_ids, c.quote_event_id)))
+        _, withdrawn = citation_controls(self._backend, refs)
+        if not withdrawn.isdisjoint(refs):
+            raise ValueError("user evidence is unavailable")
+        return candidates
+
     def propose_quote(
         self,
         event_id: str,
@@ -588,25 +608,24 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     ) -> Candidate:
         """Queue an exact excerpt from the caller's stored user message for review."""
         fact = CodexFact(event_id, kind, quote.strip(), quote.strip())
-        event = self._proposal_evidence(fact, caller)
-        candidate_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"octop:proposal:{event.id}:{fact.quote}"))
-        existing = self.get_candidate(candidate_id)
-        if existing:
-            return existing
-        proposal = self._quote_candidate(fact, event, candidate_id, "host-quote/v1", review_model)
-        try:
-            with self._backend.transaction():
-                self.add_candidate(proposal)
-        except DRIVER_ERRORS:
-            # Another server process may have committed the same quote first.
+        with self._review_writer(caller):
+            event = self._proposal_evidence(fact, caller)
+            candidate_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"octop:proposal:{event.id}:{fact.quote}"))
             if existing := self.get_candidate(candidate_id):
-                return existing
-            raise
-        return proposal
+                return self._checked_proposals([existing])[0]
+            proposal = self._quote_candidate(fact, event, candidate_id, "host-quote/v1", review_model)
+            self.add_candidate(proposal)
+            return proposal
 
     def _proposal_evidence(self, fact: CodexFact, caller: str) -> RawEvent:
         event = self.get_raw(fact.event_id)
-        if not caller or event is None or event.user != caller or event.event_type != "user_message":
+        if (
+            not caller
+            or event is None
+            or event.user != caller
+            or event.event_type != "user_message"
+            or not eligible_history(self._backend, [event])
+        ):
             raise ValueError("user evidence is unavailable")
         if (
             event.payload.get("content_redacted")
@@ -662,128 +681,111 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             return [first_candidate, *(c for slot in slots[1:] if (c := self.get_candidate(slot)) is not None)]
 
         receipt = "codex.facts." + slots[0]
-        with self._backend.transaction():
-            # Acquire the same writer lock before reading a turn or any of its targets.
-            self.set_meta("codex.writer." + caller, "1")
+        with self._review_writer(caller):
             prior = self.get_meta(receipt)
             if prior is not None:
-                return [c for cid in json.loads(prior) if (c := self.get_candidate(cid))]
+                return self._checked_proposals([c for cid in json.loads(prior) if (c := self.get_candidate(cid))])
             if existing := existing_batch():
-                return existing  # turns captured before reconciliation receipts
+                return self._checked_proposals(existing)  # turns captured before reconciliation receipts
             accepted = []
             for fact, event, slot in zip(facts, events, slots, strict=False):
-                eligible, explicit = codex_review.classify_evidence(event.content, fact.quote)
-                if eligible:
-                    accepted.append(self._apply_codex_fact(fact, event, slot, caller, review_model, explicit))
+                if fact.relation == "exception" or (fact.relation == "change" and not fact.value.strip()):
+                    continue
+                accepted.append(self._apply_codex_fact(fact, event, slot, caller, review_model))
             self.set_meta(receipt, json.dumps([c.id for c in accepted]))
-            return accepted
+            return self._checked_proposals(accepted)
 
     def related_codex_facts(self, caller: str, texts: list[str]) -> list[dict[str, Any]]:
         return codex_review.related(self._codex_fact_targets(caller), texts)
 
     def _codex_fact_targets(self, caller: str) -> list[dict[str, Any]]:
         records = self._backend.codex_fact_targets(caller)
+        # Filter before matching or applying a repeat/change. A later citation can
+        # be withdrawn independently of the original quote, including on a draft.
+        ids = list(dict.fromkeys(ref for r in records for ref in (*r["raw_event_ids"], r["quote_event_id"])))
+        _, withdrawn = citation_controls(self._backend, ids)
+        visible = []
         for record in records:
+            refs = record.pop("raw_event_ids")
+            if record.pop("quote_event_id") in withdrawn or not withdrawn.isdisjoint(refs):
+                continue
+            if withdrawal_target(record.pop("verbatim_quote")) or withdrawal_target(record["assertion"]):
+                continue
             if record.pop("candidate_assertion") != record["assertion"]:
                 # A dashboard edit may change even the subject of this atom.
                 record.update(scope=None, aspect=None, value=None)
-        return records
+            visible.append(record)
+        return visible
 
     def _apply_codex_fact(
-        self, fact: CodexFact, event: RawEvent, slot: str, caller: str, review_model: str | None, explicit: bool
+        self, fact: CodexFact, event: RawEvent, slot: str, caller: str, review_model: str | None
     ) -> Candidate:
-        from octop_memory.pipeline.promotion import PromotionWorker
         from octop_memory.pipeline.promotion.checks import check_entity
 
-        labels = {k: getattr(fact, k).strip() for k in ("scope", "aspect", "value")}
-        if any(len(label) > 160 for label in labels.values()):
-            raise ValueError("fact labels must be at most 160 characters")
         candidate = self._quote_candidate(fact, event, slot, "host-facts/v2", review_model)
-        candidate.payload.update(labels)
-        # Reconciliation can append evidence or replace an Atom before the
-        # normal promotion worker runs. Check ownership before either write.
-        account_id = None
-        if candidate.subject_is_owner:
-            owner = check_entity(candidate, resolver=self)
-            if owner.kind == "needs_review":
-                candidate.promotion_reason = owner.reason
-                self.add_candidate(candidate)
-                return candidate
-            account_id = owner.entity_id
+        fields = proposals.proposal_fields(
+            scope=fact.scope, aspect=fact.aspect, value=fact.value, relation=fact.relation
+        )
+        candidate.payload.update(fields)
+
+        def queue(reason: str = "", *, conflict: bool = False) -> Candidate:
+            if reason:
+                candidate.promotion_reason = reason
+            if conflict:
+                candidate.status = "conflict"
+            self.add_candidate(candidate)
+            return candidate
+
+        if risk := evidence_risk(candidate, event):
+            return queue(EVIDENCE_REVIEW_PREFIX + risk)
+        owner = check_entity(candidate, resolver=self) if candidate.subject_is_owner else None
+        if owner and owner.kind == "needs_review":
+            return queue(owner.reason)
+
         records = self._codex_fact_targets(caller)
+        key = proposals.property_key(fields)
+        same = [r for r in records if key and proposals.property_key(r) == key]
         choices = codex_review.related(records, [event.content])
-        norm = codex_review.normalized
-        same_slot = [
-            row
-            for row in records
-            if labels["scope"]
-            and labels["aspect"]
-            and all(norm(row[k] or "") == norm(labels[k]) for k in ("scope", "aspect"))
-        ]
-        target = next((r for r in choices if r["target_id"] == fact.target_id), None)
-        relation = fact.relation
-        if target is None and not fact.target_id:
-            exact = [r for r in choices if norm(r["assertion"]) == norm(candidate.assertion)]
-            if len(same_slot) == 1:
-                target = same_slot[0]
-            elif len(exact) == 1:
-                target = exact[0]
-        if target:
-            original = self.get_candidate(target["candidate_id"])
-            atom = self.get_atom(target["atom_id"]) if target["atom_id"] else None
-            assert original is not None
-            if (candidate.subject_is_owner or original.subject_is_owner) and (
-                candidate.subject_is_owner != original.subject_is_owner
-                or (atom is not None and atom.entity_id != account_id)
-                or (atom is None and check_entity(original, resolver=self).kind == "needs_review")
-            ):
-                candidate.promotion_reason = "ambiguous account: previous evidence has a different or unresolved owner"
-                self.add_candidate(candidate)
-                return candidate
-            known_slot = bool(target["scope"] and target["aspect"])
-            matches_scope = not known_slot or target in same_slot
-            old_value = norm(target["value"] or "")
-            new_value = norm(labels["value"])
-            if (
-                relation != "conflict"
-                and matches_scope
-                and (len(same_slot) <= 1)
-                and (
-                    (old_value and old_value == new_value)
-                    or norm(target["assertion"]) == norm(candidate.assertion)
-                    or (relation == "repeat" and not (old_value and new_value and old_value != new_value))
-                )
-            ):
-                self._backend.append_codex_evidence(original, atom, event.id, fact.quote)
-                return original
-            if not matches_scope and relation == "new":
-                target = None
-            else:
-                if matches_scope and len(same_slot) <= 1:
-                    candidate.payload["codex_target"] = target["target_id"]
-                # An out-of-order turn cannot replace a later decision.
-                sources = self.get_raw_events_by_ids(atom.raw_event_ids if atom else original.raw_event_ids)
-                newer = all(src.timestamp <= event.timestamp for src in sources)
-                if (
-                    relation == "change"
-                    and fact.target_id == target["target_id"]
-                    and explicit
-                    and matches_scope
-                    and len(same_slot) <= 1
-                    and newer
-                    and (not atom or original.assertion == atom.assertion or atom.created_at <= event.timestamp)
-                ):
-                    self.add_candidate(candidate)
-                    if atom:
-                        PromotionWorker(self).replace_from_evidence(candidate, atom, actor="auto")
-                    elif not self._backend.retire_codex_draft(original.id, candidate.id):
-                        raise ValueError("draft changed during review")
-                    return self.get_candidate(candidate.id) or candidate
-        if target or fact.target_id or len(same_slot) > 1 or relation != "new":
-            candidate.status = "conflict"
-            candidate.promotion_reason = "Review the possible change against the previous fact."
-        self.add_candidate(candidate)
-        return candidate
+        norm = normalize_alias
+        if fact.target_id:
+            matches = [r for r in choices if r["target_id"] == fact.target_id]
+        else:
+            matches = same or [r for r in choices if norm(r["assertion"]) == norm(candidate.assertion)]
+        if not matches and not fact.target_id and fact.relation == "new":
+            return queue()
+        review = "Review the possible change against the previous fact."
+        if len(matches) != 1 or (same and same != matches):
+            return queue(review, conflict=True)
+        target = matches[0]
+        original = self.get_candidate(target["candidate_id"])
+        atom = self.get_atom(target["atom_id"]) if target["atom_id"] else None
+        if not original or (target["atom_id"] and (not atom or atom.deprecated_at)):
+            return queue(review, conflict=True)
+        if candidate.subject_is_owner != original.subject_is_owner or (
+            owner
+            and (
+                (atom and atom.entity_id != owner.entity_id)
+                or (not atom and check_entity(original, resolver=self).kind == "needs_review")
+            )
+        ):
+            return queue("ambiguous account: previous evidence has a different or unresolved owner")
+        if proposals.property_key(target) and not same:
+            return queue(review, conflict=True)
+
+        identical = norm(target["assertion"]) == norm(candidate.assertion)
+        if proposals.can_merge(fields, target, identical=identical, quote=fact.quote):
+            if not identical and (risk := evidence_risk(replace(candidate, assertion=target["assertion"]), event)):
+                return queue(EVIDENCE_REVIEW_PREFIX + risk)
+            self._backend.append_codex_evidence(original, atom, event.id, fact.quote)
+            updated = self.get_candidate(original.id)
+            if updated is None:
+                raise ValueError("candidate was reviewed concurrently")
+            return updated
+
+        # A proposal identifies a fact to review. Only approval retires it.
+        if fact.relation in ("change", "conflict") and fact.target_id == target["target_id"] and same:
+            candidate.payload["codex_target"] = target["target_id"]
+        return queue(review, conflict=True)
 
     @staticmethod
     def _quote_candidate(

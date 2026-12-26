@@ -15,6 +15,10 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | Cross-encoder | Optional local classifier that reads the query and one eligible Atom assertion together and scores relevance. It has no authority to admit a fact or validate its truth. |
 | Evidence continuation | A bounded Atom lookup for the second part of a question, following a visible relationship to one person. |
 | Candidate / L1 | Extraction result awaiting review/promotion, with evidence references |
+| Proposal relation | The model's suggested relationship to prior evidence. `new`, `repeat`, `change`, `conflict` and `exception` distinguish independent, repeated, corrected, unresolved and temporary claims. Only a reviewer can approve a replacement. |
+| Property key | Normalized `scope` and `aspect` within a resolved entity. Optional for older Candidates. A topic groups related facts independently. |
+| Evidence review | A `needs_review` Candidate with an `evidence review:` reason. A source check failed or the model deferred. Age alone cannot promote it. |
+| Prompt quotation | An explicitly requested, untrusted excerpt with raw source ID, role and timestamp, occupying at most the final recall slot. |
 | AtomCard / L2 | Canonical fact; corrections append a successor and invalidate the old fact |
 | Episode / L2.5 | Event memory; absolute times use aware UTC |
 | Entity / EntityPage / L3 | Entity anchor / versioned, regenerable consolidated page |

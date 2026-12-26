@@ -154,6 +154,14 @@ class TestIsContradiction:
         hook = ModelEscalationHook(llm)
         assert hook.is_contradiction(candidate_assertion="x", existing_assertion="y") is False
 
+    def test_timeout_abstains(self) -> None:
+        class _Timeout:
+            def call_llm(self, *args: object, **kwargs: object) -> str:
+                raise TimeoutError("model timed out")
+
+        hook = ModelEscalationHook(_Timeout())
+        assert hook.is_contradiction(candidate_assertion="x", existing_assertion="y") is None
+
 
 # ---------------------------------------------------------------------------
 # Integration: hook plugged into PromotionWorker fixes the dogfood case
@@ -171,23 +179,24 @@ def memory(tmp_path: Path) -> Memory:
 
 
 def _make_candidate(
+    memory: Memory,
     cid: str,
     *,
     subject_name: str,
-    raw_event_id: str,
     assertion: str = "我们项目用 PostgreSQL 16",
 ) -> object:
     from octop_memory.types import Candidate
 
+    raw = memory.add_raw(content=f"关于 {subject_name}，{assertion}。", event_type="user_message")
     return Candidate(
         id=cid,
-        raw_event_ids=[raw_event_id],
+        raw_event_ids=[raw.id],
         candidate_type="Fact",
         status="pending",
         title="t",
         assertion=assertion,
         verbatim_quote=assertion,
-        quote_event_id=raw_event_id,
+        quote_event_id=raw.id,
         subject_name=subject_name,
         subject_entity_type="Project",
         target_entity_id=None,
@@ -204,18 +213,16 @@ def test_model_suggestion_requires_explicit_approval(memory: Memory) -> None:
     """A shared name prefix alone cannot move a fact or merge its entities."""
     from octop_memory.pipeline.promotion import PromotionWorker
 
-    ev = memory.add_raw(content="raw", event_type="user_message")
-
     # First candidate: subject = "Project" — creates entity "Project"
-    c1 = _make_candidate("c1", subject_name="Project", raw_event_id=ev.id)
+    c1 = _make_candidate(memory, "c1", subject_name="Project")
     memory.add_candidate(c1)  # type: ignore[arg-type]
 
     # The model proposes linking this longer name to the first project.
     # The alias becomes authoritative only after the reviewer confirms it.
     c2 = _make_candidate(
+        memory,
         "c2",
         subject_name="Project database",
-        raw_event_id=ev.id,
         assertion="项目数据库版本是 16",
     )
     memory.add_candidate(c2)  # type: ignore[arg-type]
@@ -256,9 +263,8 @@ def test_hook_uncertain_falls_through_to_new_entity(memory: Memory, reply: str) 
     """Hook returns None → rule path keeps its tentative answer (new entity)."""
     from octop_memory.pipeline.promotion import PromotionWorker
 
-    ev = memory.add_raw(content="raw", event_type="user_message")
-    c1 = _make_candidate("c1", subject_name="Apollo navigation", raw_event_id=ev.id)
-    c2 = _make_candidate("c2", subject_name="Apollo cms", raw_event_id=ev.id)
+    c1 = _make_candidate(memory, "c1", subject_name="Apollo navigation")
+    c2 = _make_candidate(memory, "c2", subject_name="Apollo cms")
     memory.add_candidate(c1)  # type: ignore[arg-type]
     memory.add_candidate(c2)  # type: ignore[arg-type]
 
@@ -286,9 +292,8 @@ def test_hook_failure_does_not_block_promotion(memory: Memory) -> None:
             self.calls += 1
             raise LLMClientError("network down")
 
-    ev = memory.add_raw(content="raw", event_type="user_message")
-    c1 = _make_candidate("c1", subject_name="A", raw_event_id=ev.id)
-    c2 = _make_candidate("c2", subject_name="B", raw_event_id=ev.id)
+    c1 = _make_candidate(memory, "c1", subject_name="A")
+    c2 = _make_candidate(memory, "c2", subject_name="B")
     memory.add_candidate(c1)  # type: ignore[arg-type]
     memory.add_candidate(c2)  # type: ignore[arg-type]
 
