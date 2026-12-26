@@ -28,6 +28,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from typing import Literal
 
 from octop_memory.core import Memory
@@ -498,19 +499,21 @@ def _recall_for_prompt_impl(
     )
     from octop_memory.pipeline.recall.cache import RecallCache
     from octop_memory.pipeline.recall.diversify import select_for_prompt
-    from octop_memory.pipeline.recall.multi_source import gather_candidates
+    from octop_memory.pipeline.recall.fields import dates_instead_of_count
+    from octop_memory.pipeline.recall.multi_source import checked_origins, gather_candidates, scoped_origins
     from octop_memory.pipeline.recall.parser import focused_topic, local_only, needs_subject, parse_query, topic_terms
     from octop_memory.pipeline.recall.relevance import (
         TOPICAL_WEIGHTS,
         apply_relevance,
         asks_for_multiple,
     )
-    from octop_memory.pipeline.recall.rerank import DEFAULT_WEIGHTS, rerank
+    from octop_memory.pipeline.recall.rerank import DEFAULT_WEIGHTS, refine_atoms, rerank
     from octop_memory.pipeline.recall.router import route
-    from octop_memory.pipeline.recall.scope import PromptScope
+    from octop_memory.pipeline.recall.scope import PromptScope, competing_target
     from octop_memory.pipeline.recall.thread_state import (
         push_query_mentions,
         push_recall_hits,
+        top_active_entity,
     )
 
     clock = now or datetime.now(UTC)
@@ -520,7 +523,10 @@ def _recall_for_prompt_impl(
         return RecallResult(snippets=[], rendered="")
     # Re-resolve before accepting a cache hit. A newly ambiguous name
     # or a different thread focus must invalidate the previous result.
-    decision = route(memory, parsed, thread_id=thread_id, context_entity_ids=context_entity_ids, atom_only=atom_only)
+    resolve = partial(
+        route, memory, parsed, thread_id=thread_id, context_entity_ids=context_entity_ids, atom_only=atom_only
+    )
+    decision = resolve()
 
     if decision.unresolved_subject and thread_id:
         memory._clear_active_entities(thread_id)
@@ -532,14 +538,16 @@ def _recall_for_prompt_impl(
         and needs_subject(parsed.text)
     ):
         return RecallResult(snippets=[], rendered="")
-    # An explicit switch still changes focus on a cache hit.
+
+    # Record the explicit turn before any model wait. A late completion
+    # must not restore a subject cleared by a more recent project switch.
     if thread_id is not None and decision.labels:
-        push_query_mentions(
-            memory,
-            thread_id,
-            entity_ids=decision.resolved_entity_ids or decision.topic_ids,
-            when=pin,
-        )
+        push_query_mentions(memory, thread_id, entity_ids=decision.resolved_entity_ids or decision.topic_ids, when=pin)
+
+    parsed = replace(
+        parsed,
+        topic=focused_topic(query, decision.topic) if atom_only else decision.topic,
+    )
 
     # 1. Cache lookup --------------------------------------------------
     # Comparisons embed owner labels in the rendered text. A merge can
@@ -608,7 +616,13 @@ def _recall_for_prompt_impl(
                 return hit
         elif hit is not None and all(s.layer == "atom" for s in hit.snippets):
             live = memory.live_atoms_by_id([s.source_id for s in hit.snippets])
-            eligible = eligible_origins(memory.backend, list(live.values()))
+            eligible = scoped_origins(
+                memory,
+                list(live.values()),
+                parsed,
+                decision.resolved_entity_ids,
+                decision.labels if decision.contextual else None,
+            )
             if all(
                 s.source_id in eligible
                 and live[s.source_id].assertion.strip() == s.text
@@ -622,10 +636,6 @@ def _recall_for_prompt_impl(
         for s in decision.sources
         if (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
     )
-    parsed = replace(
-        parsed,
-        topic=focused_topic(query, decision.topic) if atom_only else decision.topic,
-    )
 
     if not sources:
         return RecallResult(snippets=[], rendered="")
@@ -635,6 +645,7 @@ def _recall_for_prompt_impl(
     # diversify / suppress have headroom. 4x is generous but cheap
     # (single SQLite call returns rows in ms).
     scope = PromptScope.parse(query, decision.topic if decision.topic is not None else query) if atom_only else None
+    manual_evidence: set[str] = set()
     candidates = gather_candidates(
         memory,
         parsed,
@@ -645,52 +656,78 @@ def _recall_for_prompt_impl(
         topic_ids=decision.topic_ids,
         resolved_labels=decision.labels if decision.contextual else None,
         ambiguous_names=decision.ambiguous_names,
+        report_clock=clock if atom_only and weights is None and parsed.time_window and not floor else None,
         prompt_scope=scope,
         raw_scope=_session_scope_keys(thread_id=thread_id, session_id=session_id),
         manual_context=manual_context,
+        manual_evidence=manual_evidence,
         min_token_coverage=floor,
     )
-    atoms = [c.raw_payload for c in candidates if isinstance(c.raw_payload, AtomCard)]
-    if "vector" in sources and atoms:
-        # An Atom may have been retired while we waited for the optional
-        # provider. Discard stale lexical votes as well as vector hits.
-        live = memory.live_atoms_by_id([a.id for a in atoms])
-        atoms = [a for a in atoms if live.get(a.id) == a]
-    allowed = eligible_origins(memory.backend, atoms)
-    origins: dict[str, str] = {}
-    if scope is not None:
-        origins = {key: value for key, value in allowed.items() if value}
-        candidates = [c for c in candidates if c.source_id in allowed and scope.permits(c.text)]
-    else:
-        # Explicit searches can see raw dialogue but must apply the same
-        # withdrawal checks before a durable hit suppresses raw fallback.
-        events = [c.raw_payload for c in candidates if isinstance(c.raw_payload, RawEvent)]
-        visible = {e.id for e in eligible_history(memory.backend, events)}
-        candidates = [
-            c
-            for c in candidates
-            if (c.layer != "atom" or c.source_id in allowed) and (c.layer != "raw" or c.source_id in visible)
-        ]
     if decision.contextual:
         # Do not re-introduce a namesake through cross-owner lexical hits.
         candidates = [c for c in candidates if c.entity_id in decision.resolved_entity_ids]
+    if not atom_only:
+        # A suppressed manual fact may have arrived after raw search.
+        # Visible Atom/Raw duplicates are handled later at selection time.
+        events = [c.raw_payload for c in candidates if isinstance(c.raw_payload, RawEvent)]
+        visible = {e.id for e in eligible_history(memory.backend, events)}
+        visible.difference_update(manual_evidence)
+        if visible:
+            visible.difference_update(manual_recall_policy(memory).get("demoted_raw_ids", ()))
+        # A review can also retire a page's supporting facts during inference.
+        candidates = [
+            c
+            for c in candidates
+            if (c.layer != "raw" or c.source_id in visible)
+            and (c.layer != "page_headline" or (c.entity_id and memory.get_entity_page(c.entity_id) == c.raw_payload))
+        ]
     candidates = _filter_prompt_raw(
         candidates,
         thread_id=thread_id,
         session_id=session_id,
         raw_policy=raw_policy,
     )
-    if not candidates:
-        return RecallResult(snippets=[], rendered="")
-
     # 6. Rerank --------------------------------------------------------
     use_weights = weights or DEFAULT_WEIGHTS
     if atom_only and weights is None and (terms := topic_terms(parsed)):
         apply_relevance(candidates, terms, parsed.text, now=clock)
         use_weights = TOPICAL_WEIGHTS
-    if weights is not None or not asks_for_multiple(parsed.text):
-        origins = {}
+    elif not atom_only and weights is None:
+        # Tool search mixes layers scored by 1/(1+rank). Use the same
+        # scale for semantic hits. Agreement earns one bounded vote.
+        for c in candidates:
+            if c.vector_rank is not None:
+                lexical = 0.0 if c.lexical_rank is None else 1 / (1 + c.lexical_rank)
+                c.retrieval_score = lexical + (1 - lexical) / (1 + c.vector_rank)
+    hybrid = atom_only and weights is None and any(c.vector_rank is not None for c in candidates)
+    origins = {}
+    if atom_only and weights is None and asks_for_multiple(parsed.text):
+        origins = {c.source_id: c.origin_session for c in candidates if c.origin_session}
     ranked = rerank(candidates, weights=use_weights, now=pin)
+    prior_ids: frozenset[str] = frozenset()
+    if (
+        hybrid
+        and scope is not None
+        and not scope.handles
+        and len(ranked) > 1
+        and memory.managed_embedding is not None
+        and (model := memory.managed_embedding.reranker) is not None
+    ):
+        previous = ranked
+        ranked = refine_atoms(previous, parsed.text, model, sw)
+        # A slow local model opens another window for retirement, replacement
+        # or withdrawal, even if it times out. Never display a stale result.
+        allowed = checked_origins(
+            memory,
+            candidates,
+            parsed=parsed,
+            anchor_ids=decision.resolved_entity_ids,
+            resolved_labels=decision.labels if decision.contextual else None,
+        )
+        if ranked is not previous:
+            earlier = [hit.candidate.source_id for hit in previous if hit.candidate.source_id in allowed]
+            prior_ids = frozenset(earlier[:per_entity_cap])
+        ranked = [hit for hit in ranked if hit.candidate.source_id in allowed]
 
     # 7-9. Diversity, suppression and token budget share one accepted set.
     labels = {
@@ -698,15 +735,107 @@ def _recall_for_prompt_impl(
         for eid, name in decision.labels.items()
         if atom_only and len(decision.labels) > 1 and re.fullmatch(r"[\w. -]{1,64}", name)
     }
+    budget = make_budget_state(total_tokens=total_budget_tokens or DEFAULT_TOTAL_TOKENS)
     selected = select_for_prompt(
         ranked,
         cap=per_entity_cap,
         limit=limit,
         threshold=suppress_threshold,
-        budget=make_budget_state(total_tokens=total_budget_tokens or DEFAULT_TOTAL_TOKENS),
+        budget=budget,
         origins=origins,
         labels=labels,
+        prefer_independent=hybrid,
+        named_owners=decision.resolved_entity_ids,
+        prior_ids=prior_ids,
     )
+    if (
+        scope is not None
+        and weights is None
+        and not floor
+        and len(decision.resolved_entity_ids) == 1
+        and decision.labels
+        and not decision.contextual
+        and not sw.incomplete
+        and not sw.expired
+    ):
+        from octop_memory.pipeline.recall.continuation import complete_relation
+
+        complete_relation(
+            memory,
+            selected,
+            parsed=parsed,
+            anchor=decision.resolved_entity_ids[0],
+            participants=context_entity_ids,
+            scope=scope,
+            sw=sw,
+            budget=budget,
+            cap=per_entity_cap,
+            limit=limit,
+            threshold=suppress_threshold,
+            now=pin,
+            manual_context=manual_context,
+        )
+
+    # An abandoned vector reader may still hold the SQL lock. An empty
+    # response needs no more reads unless it set a future pronoun target.
+    pending_mention = bool(thread_id and decision.labels)
+    if not selected and sw.incomplete and not pending_mention:
+        return RecallResult(snippets=[], rendered="")
+
+    # A detail lookup can outlive the name resolution used for the bridge.
+    recheck_route = "vector" in sources or "continuation" in sw.splits
+    if "continuation_timeout" in sw.splits:
+        from octop_memory.pipeline.recall.timeout import TimeoutExceededError, with_deadline
+
+        original = [s.candidate for s in selected]
+        try:
+            current, allowed = with_deadline(
+                lambda: (resolve(), checked_origins(memory, original)),
+                stage="continuation",
+                budget_ms=min(15, sw.remaining_ms),
+            )
+        except TimeoutExceededError:
+            if not pending_mention:
+                return RecallResult(snippets=[], rendered="")
+            # A failed recheck must not authorize a later pronoun. The
+            # pinned-turn comparison below protects more recent mentions.
+            current, allowed = None, {}
+        selected = [s for s in selected if s.candidate.source_id in allowed]
+    else:
+        current = resolve() if recheck_route else decision
+    if current != decision:
+        # An ambiguous name invalidates this turn and any older pronoun
+        # target. Leave a different turn's focus alone.
+        if thread_id and decision.labels:
+            with memory.backend.transaction():
+                head = top_active_entity(memory, thread_id)
+                if (
+                    head
+                    and head.last_seen_at == pin
+                    and head.entity_id in decision.labels
+                    and head.source == "query_mention"
+                ):
+                    memory._clear_active_entities(thread_id)
+        return RecallResult(snippets=[], rendered="")
+
+    # A high relative score cannot turn a different named target or a
+    # calendar date into the requested fact. Leave tools and explicit
+    # overrides alone. A timeout is not evidence of a mismatch.
+    if (
+        hybrid
+        and selected
+        and scope is not None
+        and not scope.handles
+        and not scope.products
+        and not floor
+        and not sw.incomplete
+    ):
+        visible_texts = [s.candidate.text for s in selected]
+        if dates_instead_of_count(query, visible_texts) or (
+            not decision.labels and not decision.resolved_entity_ids and competing_target(query, visible_texts)
+        ):
+            return RecallResult(snippets=[], rendered="")
+
     accepted: list[RecallSnippet] = []
     topics: dict[str, str] = {}
     hit_entity_ids: list[str] = []
@@ -737,7 +866,12 @@ def _recall_for_prompt_impl(
     # Keep the stronger explicit mention across successful retrieval and
     # chained follow-ups. A topical hit alone must never become a mention.
     if thread_id is not None and hit_entity_ids and not decision.unresolved_subject:
-        push_recall_hits(memory, thread_id, entity_ids=hit_entity_ids, when=pin)
+        # An older topical result must not demote a newer explicit mention
+        # of the same person and break the next pronoun follow-up.
+        with memory.backend.transaction():
+            head = top_active_entity(memory, thread_id)
+            if head is None or as_utc(head.last_seen_at) < pin:
+                push_recall_hits(memory, thread_id, entity_ids=hit_entity_ids, when=pin)
 
     # 11. Render + cache ----------------------------------------------
     if not accepted:

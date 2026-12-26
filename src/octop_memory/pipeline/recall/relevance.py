@@ -150,8 +150,9 @@ def _rank_vote(rank: int | None) -> float:
     return 0.0 if rank is None else 5.0 / (5.0 + rank)
 
 
-def _matches(atom: AtomCard, groups: list[frozenset[str]]) -> set[int]:
-    text = " ".join((atom.assertion, atom.verbatim_quote, *atom.search_terms)).lower()
+def _matches(atom: AtomCard, groups: list[frozenset[str]], *, visible_only: bool = False) -> set[int]:
+    body = atom.assertion if visible_only else " ".join((atom.assertion, atom.verbatim_quote, *atom.search_terms))
+    text = body.lower()
     words = set(_WORD.findall(text))
     return {
         i
@@ -160,8 +161,8 @@ def _matches(atom: AtomCard, groups: list[frozenset[str]]) -> set[int]:
     }
 
 
-def matches_topic(atom: AtomCard, terms: tuple[str, ...]) -> bool:
-    return bool(_matches(atom, [frozenset(_forms(term)) for term in terms]))
+def matches_topic(atom: AtomCard, terms: tuple[str, ...], *, visible_only: bool = False) -> bool:
+    return bool(_matches(atom, [frozenset(_forms(term)) for term in terms], visible_only=visible_only))
 
 
 def apply_relevance(
@@ -178,9 +179,12 @@ def apply_relevance(
     idfs = [1.0 + math.log((1.0 + len(candidates)) / (1.0 + df)) if df else 0.0 for df in dfs]
     total = sum(idfs)
     hybrid = any(c.vector_rank is not None for c in candidates)
+    aggregate = hybrid and asks_for_multiple(query)
     signals = [value for question, value in _VALUE_SIGNALS if question.search(query)]
     month = mentioned_month(query, now or datetime.now(UTC))
     for c, hits in zip(candidates, matched, strict=True):
+        if aggregate and hits and isinstance(c.raw_payload, AtomCard):
+            c.visible_terms = frozenset(_matches(c.raw_payload, groups, visible_only=True))
         lexical = _rank_vote(c.lexical_rank)
         semantic = _rank_vote(c.vector_rank)
         coverage = sum(idfs[i] for i in hits) / total if total else 0.0

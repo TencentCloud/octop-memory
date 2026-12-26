@@ -163,6 +163,7 @@ curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plug
   ```
   实际凭据从部署配置注入。SQLite 使用 namespace 表名前缀；PostgreSQL 在共享 `octop_memory` schema 中使用 namespace-first key/index 隔离。同一进程、相同连接配置的 PostgreSQL 实例共享业务池（最多 8 条连接）及 checkpoint/维护池（最多 4 条），不随 agent 数量增加。每池最多等待 30 秒、最多排队 64 个请求；池满超时或队列已满会明确报错。空闲池可收缩到 0，关闭一个实例不影响其它实例。多进程、不同连接配置及宿主自身数据库连接需另计容量。
 - **可选 Atom 语义召回。** SQLite 和 PostgreSQL 都可启用 Atom 语义召回。安装 `chroma` 可选依赖并配置兼容 OpenAI 的 embedding 端点或可信的本地 ONNX 编码器后，Python、CLI 和内置 MCP 服务会使用持久化的 Chroma 索引，命中结果回主库核实。默认关闭。见[配置与历史数据补建](docs/integrations_CN.md#atom-向量检索)。Python 也可手动注入索引和 provider。Qdrant 适配器已有模拟测试。
+- **可选本地排序。** 仅检索 Atom 时，可在本地 ONNX 查询向量中保留少量完整问句信息，也可用本地交叉编码器重排合格的事实。两项分别增加 CPU 开销，均默认关闭，复用已有文档向量。 兼容的均值池化模型会把长度相近的两段输入合批处理。用户同时问某个项目由谁负责、对方有什么要求时，自动召回可沿已核实的关系补充有效事实，已有结果和条数上限不变。
 
 </details>
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
+from threading import Event
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -12,9 +14,11 @@ from octop_memory.pipeline.recall.budget import make_budget_state
 from octop_memory.pipeline.recall.diversify import select_for_prompt
 from octop_memory.pipeline.recall.parser import focused_topic, mentioned_month, parse_query, topic_terms
 from octop_memory.pipeline.recall.relevance import apply_relevance, expanded_terms
-from octop_memory.pipeline.recall.rerank import RankedSnippet, RerankCandidate, score_candidate
+from octop_memory.pipeline.recall.rerank import RankedSnippet, RerankCandidate, refine_atoms, score_candidate
 from octop_memory.pipeline.recall.scope import PromptScope, identifiers
 from octop_memory.pipeline.recall.suppress import near_duplicate
+from octop_memory.pipeline.recall.timeout import Stopwatch
+from octop_memory.types import AtomCard
 
 NOW = datetime(2025, 3, 10, 7, 15, tzinfo=timezone(timedelta(hours=8)))
 
@@ -183,6 +187,210 @@ def test_complementary_sessions_cannot_outrank_strong_evidence_or_break_cap() ->
         origins={"one": "a", "two": "a", "three": "b", "weak": "c"},
     )
     assert [s.candidate.source_id for s in selected] == ["one", "three", "two"]
+
+
+def test_independent_messages_break_close_ties_after_budget_check() -> None:
+    series = []
+    for key, text, score, refs in [
+        ("huge", "abc " * 300, 1.0, ["b"]),
+        ("first", "Flight to Oslo", 0.9, ["a"]),
+        ("related", "Took a direct flight", 0.8, ["a", "x"]),
+        ("another", "Train to Bergen", 0.75, ["b"]),
+        ("weak", "Rental vehicle", 0.2, ["c"]),
+    ]:
+        hit = _hit(key, text, score)
+        hit.candidate.raw_payload = AtomCard(key, "owner", key, refs, text, text, refs[0], [], NOW, "high", "low", NOW)
+        series.append(hit)
+    for diversify, second in [(False, "related"), (True, "another")]:
+        result = select_for_prompt(
+            series,
+            cap=3,
+            limit=5,
+            threshold=0.85,
+            budget=make_budget_state(total_tokens=100),
+            origins={},
+            prefer_independent=diversify,
+        )
+        assert [s.candidate.source_id for s in result][:2] == ["first", second]
+        assert {s.candidate.source_id for s in result} == {"first", "another", "related"}
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_repeated_session_can_add_a_visible_part_of_the_question(visible: bool) -> None:
+    ranked = [
+        _hit("first", "Flight cost", 1.0),
+        _hit("next", "Hotel bill" if visible else "Another flight", 0.9),
+        _hit("other", "Taxi booking", 0.66),
+    ]
+    for i, hit in enumerate(ranked):
+        c = hit.candidate
+        c.vector_rank = i
+        c.raw_payload = AtomCard(
+            c.source_id,
+            "owner",
+            c.source_id,
+            [c.source_id],
+            c.text,
+            "hotel",
+            c.source_id,
+            ["hotel"],
+            NOW,
+            "high",
+            "low",
+            NOW,
+        )
+    apply_relevance([s.candidate for s in ranked], ("flight", "hotel"), "Total for flight and hotel", now=NOW)
+    assert ranked[0].candidate.visible_terms == {0}
+    result = select_for_prompt(
+        ranked,
+        cap=3,
+        limit=2,
+        threshold=0.85,
+        budget=make_budget_state(total_tokens=100),
+        origins={"first": "a", "next": "a", "other": "b"},
+        prefer_independent=True,
+    )
+    assert result[-1].candidate.source_id == ("next" if visible else "other")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["first", "second", "third", "lexical", "vector", "unscored", "unresolved", "other", "shared", "aggregate"],
+)
+def test_only_top_reranked_agreement_can_link_an_independent_message(case: str) -> None:
+    seed = _hit("trip", "A train journey", 0.85)
+    seed.candidate.origin_session = "travel"
+    seed.candidate.lexical_rank = None if case == "vector" else 0
+    seed.candidate.vector_rank = None if case == "lexical" else 0
+    if case != "unscored":
+        seed.factors["rerank"] = 0.8
+    companion = _hit("city", "Destination Oslo", 0.65, "guest" if case == "other" else "owner")
+    companion.candidate.origin_session = "travel"
+    for hit, ref in [(seed, "a"), (companion, "a" if case == "shared" else "b")]:
+        c = hit.candidate
+        c.raw_payload = AtomCard(
+            c.source_id, c.entity_id or "", "trip", [ref], c.text, c.text, ref, [], NOW, "high", "low", NOW
+        )
+    before = [_hit("hotel", "Where to stay", 1), _hit("food", "Breakfast", 0.95)]
+    front = before[: {"second": 1, "third": 2}.get(case, 0)]
+    selected = select_for_prompt(
+        [*front, seed, _hit("date", "Departure time", 0.7), companion],
+        cap=5,
+        limit=len(front) + 2,
+        threshold=0.85,
+        budget=make_budget_state(total_tokens=1000),
+        origins={"trip": "travel", "city": "travel"} if case == "aggregate" else {},
+        prefer_independent=True,
+        named_owners=() if case == "unresolved" else ("owner",),
+    )
+    assert selected[-1].candidate.source_id == ("city" if case in {"first", "second"} else "date")
+
+
+@pytest.mark.parametrize(
+    ("hybrid", "owners", "last"),
+    [(True, ("A", "B"), "b"), (False, ("A", "B"), "a5"), (True, ("A",), "a5"), (True, ("A", "C"), "a5")],
+)
+def test_a_wide_cap_can_preserve_a_second_explicit_owner(hybrid: bool, owners: tuple[str, ...], last: str) -> None:
+    ranked = [
+        _hit("a1", "driver assignment", 1.0, "A"),
+        _hit("a2", "booking form", 0.96, "A"),
+        _hit("a3", "passenger name", 0.88, "A"),
+        _hit("a4", "final destination", 0.84, "A"),
+        _hit("duplicate", "booking form", 0.83, "unasked"),
+        _hit("a5", "arrival time", 0.81, "A"),
+        _hit("other", "departure gate", 0.80, "unasked"),
+        _hit("huge", "description " * 300, 0.79, "C"),
+        _hit("b", "travel companion", 0.76, "B"),
+    ]
+    result = select_for_prompt(
+        ranked,
+        cap=5,
+        limit=5,
+        threshold=0.85,
+        budget=make_budget_state(total_tokens=100),
+        origins={},
+        prefer_independent=hybrid,
+        named_owners=owners,
+    )
+    assert [s.candidate.source_id for s in result] == ["a1", "a2", "a3", "a4", last]
+
+
+def test_second_owner_does_not_displace_a_visible_third_party() -> None:
+    ranked = [
+        _hit("a1", "driver assignment", 1.0, "A"),
+        _hit("other", "departure gate", 0.90, "unasked"),
+        _hit("a2", "arrival time", 0.81, "A"),
+        _hit("b", "travel companion", 0.76, "B"),
+    ]
+    result = select_for_prompt(
+        ranked,
+        cap=2,
+        limit=2,
+        threshold=0.85,
+        budget=make_budget_state(total_tokens=100),
+        origins={},
+        prefer_independent=True,
+        named_owners=("A", "B"),
+    )
+    assert [s.candidate.source_id for s in result] == ["a1", "other"]
+
+
+def test_mixed_search_charges_atom_and_raw_to_one_allowance() -> None:
+    atom = _hit("one", "a" * 40, 1.0)
+    raw = RankedSnippet(RerankCandidate("two", "raw", "b" * 60, NOW), 0.9)
+    small = RankedSnippet(RerankCandidate("three", "raw", "c" * 12, NOW), 0.8)
+    budget = make_budget_state(total_tokens=24)
+    selected = select_for_prompt([atom, raw, small], cap=3, limit=3, threshold=0.85, budget=budget, origins={})
+    assert [s.candidate.source_id for s in selected] == ["one", "three"]
+    assert budget.total_used == 13
+
+
+def test_optional_local_ranking_is_bounded_and_shift_invariant() -> None:
+    items = [_hit(str(i), f"assertion {i}", 1 - i / 50) for i in range(15)]
+    model = Mock()
+    model.score.return_value = [0.0] * 9 + [10.0]
+    result = refine_atoms(items, "query", model, Stopwatch())
+    model.score.assert_called_once_with("query", tuple(hit.candidate.text for hit in items[:10]))
+    assert result[0].candidate.source_id == "9"
+    assert all("rerank" not in s.factors for s in result[10:])
+    model.score.return_value = [-50.0] * 9 + [-40.0]
+    assert refine_atoms(items, "query", model, Stopwatch()) == result
+    assert items[0].score == 1 and items[0].factors == {}
+
+
+@pytest.mark.parametrize("scores", [None, [], [1.0], [1.0, float("nan")], ["bad", 0], RuntimeError("bad graph")])
+def test_optional_local_ranking_fails_as_one_batch(scores: object) -> None:
+    items = [_hit("a", "one", 1), _hit("b", "two", 0.9)]
+    model = Mock()
+    if isinstance(scores, RuntimeError):
+        model.score.side_effect = scores
+    else:
+        model.score.return_value = scores
+    watch = Stopwatch()
+    assert refine_atoms(items, "query", model, watch) is items
+    assert "rerank_failed" in watch.splits
+
+
+def test_late_ranking_cannot_mutate_fallback_results() -> None:
+    release, completed = Event(), Event()
+    items = [_hit("a", "one", 1), _hit("b", "two", 0.9)]
+
+    def blocked(query: str, texts: tuple[str, ...]) -> list[float]:
+        assert query == "query" and texts == ("one", "two")
+        release.wait(timeout=3)
+        completed.set()
+        return [-10.0, 10.0]
+
+    model = Mock()
+    model.score.side_effect = blocked
+    try:
+        watch = Stopwatch(total_budget_ms=50)
+        assert refine_atoms(items, "query", model, watch) is items
+        assert watch.incomplete and "rerank_timeout" in watch.splits and not completed.is_set()
+    finally:
+        release.set()
+    assert completed.wait(timeout=2)
+    assert items[0].candidate.source_id == "a" and not items[0].factors
 
 
 @pytest.mark.parametrize(
@@ -358,3 +566,79 @@ def test_raw_projection_keeps_line_content_but_excludes_image_markup() -> None:
     assert raw_search_text(body + '{"type": "image", "url": "untouched"}') == body.strip()
     assert raw_search_text("  [image]  ") == ""
     assert raw_search_text('A\n{"type":"link","url":"sample"}\nB') == 'A\n{"type":"link","url":"sample"}\nB'
+
+
+@pytest.mark.parametrize("case", ["both", "lexical", "vector", "outside", "other", "disabled", "shared"])
+def test_named_aggregate_keeps_close_dual_ranked_facts(case: str) -> None:
+    first = _hit("first", "Sold the previous camper", 0.95)
+    detail = _hit("detail", "Bought a new camper", 0.75)
+    detail.candidate.lexical_rank = None if case == "vector" else 1
+    detail.candidate.vector_rank = None if case == "lexical" else 3 if case == "outside" else 1
+    for hit, ref in [(first, "a"), (detail, "a" if case == "shared" else "b")]:
+        c = hit.candidate
+        c.origin_session = "travel"
+        c.raw_payload = AtomCard(c.source_id, "owner", "trip", [ref], c.text, c.text, ref, [], NOW, "high", "low", NOW)
+    result = select_for_prompt(
+        [first, _hit("second", "Road trip", 0.9), detail, _hit("other", "Campsite booking", 0.61)],
+        cap=3,
+        limit=3,
+        threshold=0.85,
+        budget=make_budget_state(total_tokens=100),
+        origins={"first": "travel", "detail": "travel", "other": "booking"},
+        prefer_independent=case != "disabled",
+        named_owners=("guest",) if case == "other" else ("owner",),
+    )
+    assert [h.candidate.source_id for h in result] == ["first", "second", "detail" if case == "both" else "other"]
+
+
+@pytest.mark.parametrize("case", ["title", "phrase", "partial", "same", "other", "shared", "lexical", "disabled"])
+def test_cross_session_title_needs_independent_visible_support(case: str) -> None:
+    phrase = "Computer Science" if case in {"phrase", "partial"} else "《远航》"
+    first = _hit("first", f"Finished {phrase} today", 0.90)
+    first.candidate.lexical_rank = 1
+    first.candidate.vector_rank = None if case == "lexical" else 0
+    start = "Started Computer Music" if case == "partial" else f"Started {phrase} this spring"
+    detail = _hit("detail", start, 0.54, "guest" if case == "other" else "owner")
+    for hit, ref in [(first, "a"), (detail, "a" if case == "shared" else "b")]:
+        c = hit.candidate
+        c.origin_session = "same" if case == "same" else c.source_id
+        c.raw_payload = AtomCard(
+            c.source_id, c.entity_id or "", "read", [ref], c.text, c.text, ref, [], NOW, "high", "low", NOW
+        )
+    result = select_for_prompt(
+        [first, _hit("second", "Library loan", 0.68), _hit("other", "Finished a short essay", 0.65), detail],
+        cap=3,
+        limit=3,
+        threshold=0.85,
+        budget=make_budget_state(total_tokens=100),
+        origins={},
+        prefer_independent=case != "disabled",
+    )
+    expected = "detail" if case in {"title", "phrase"} else "other"
+    assert [h.candidate.source_id for h in result] == ["first", "second", expected]
+
+
+@pytest.mark.parametrize("case", ["new", "same", "no_vote", "low", "one_session", "no_rerank"])
+def test_only_corroborate_an_independent_high_ranked_detail_after_two_results(case: str) -> None:
+    seed = _hit("seed", "Ordered a tent", 0.94)
+    detail = _hit("detail", "Collected stakes on Saturday", 0.68)
+    for hit, ref in [(seed, "a"), (detail, "a" if case == "same" else "b")]:
+        c = hit.candidate
+        c.origin_session = "trip"
+        c.raw_payload = AtomCard(c.source_id, "owner", "trip", [ref], c.text, c.text, ref, [], NOW, "high", "low", NOW)
+    detail.candidate.lexical_rank = 0
+    detail.candidate.vector_rank = 3 if case == "low" else 1
+    if case != "no_rerank":
+        detail.factors["rerank"] = 0.2
+    result = select_for_prompt(
+        [seed, _hit("second", "Reading the forecast", 0.75), _hit("other", "Book a train", 0.71), detail],
+        cap=3,
+        limit=3,
+        threshold=0.85,
+        budget=make_budget_state(total_tokens=100),
+        origins={"detail": "trip"} if case == "one_session" else {},
+        prior_ids=frozenset() if case == "no_vote" else frozenset({"detail"}),
+        prefer_independent=True,
+    )
+    expected = "detail" if case == "new" else "other"
+    assert [h.candidate.source_id for h in result] == ["seed", "second", expected]

@@ -12,6 +12,8 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | Bridge | JSON-RPC adapter; OpenClaw uses stdio and Hermes reuses it in-process |
 | octop-memory-harness | Client installer in `plugins/harness`. Registers recall and capture hooks for Claude Code, Codex, Cursor, Kiro, and DSH against an Octop memory MCP. Separate from this library wheel and from `octop-harness` |
 | RawEvent / L0 | Immutable source evidence, subject to capture-policy filtering |
+| Cross-encoder | Optional local classifier that reads the query and one eligible Atom assertion together and scores relevance. It has no authority to admit a fact or validate its truth. |
+| Evidence continuation | A bounded Atom lookup for the second part of a question, following a visible relationship to one person. |
 | Candidate / L1 | Extraction result awaiting review/promotion, with evidence references |
 | AtomCard / L2 | Canonical fact; corrections append a successor and invalidate the old fact |
 | Episode / L2.5 | Event memory; absolute times use aware UTC |

@@ -10,7 +10,7 @@ import os
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -181,26 +181,26 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         else:
             self._backend = backend
 
-        # Vector-search enhancement layer (optional)
-        try:
-            self.managed_embedding = ManagedEmbedding.open(self._backend, settings) if enabled else None
-        except BaseException:
+        # Until the checkpointer is ready the caller has no Memory to close.
+        # Roll back only resources acquired by this constructor.
+        with ExitStack() as opening:
             if isinstance(backend, str):
                 close = getattr(self._backend, "close", None)
                 if close is not None:
-                    close()
-            raise
-        if self.managed_embedding:
-            vector_index = self.managed_embedding.index
-            embedding_provider = self.managed_embedding.provider
-        self._vector_index = vector_index
-        self._embedding_provider = embedding_provider
+                    opening.callback(close)
+            self.managed_embedding = ManagedEmbedding.open(self._backend, settings) if enabled else None
+            if self.managed_embedding:
+                opening.callback(self.managed_embedding.index.close)
+                vector_index = self.managed_embedding.index
+                embedding_provider = self.managed_embedding.provider
+            self._vector_index = vector_index
+            self._embedding_provider = embedding_provider
 
-        self._checkpointer_pool: Any | None = None
-        # Postgres savers are built on first use (see _ensure_checkpointer);
-        # the lock keeps concurrent checkpoint calls from opening two pools.
-        self._checkpointer_lock = threading.Lock()
-        self._checkpointer = self._create_checkpointer()
+            self._checkpointer_pool: Any | None = None
+            # Postgres savers are built on first use. Prevent double opens.
+            self._checkpointer_lock = threading.Lock()
+            self._checkpointer = self._create_checkpointer()
+            opening.pop_all()
 
     def close(self) -> None:
         """Release the configured projection, checkpoint handles and business backend."""
@@ -2699,16 +2699,19 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             # transaction management doesn't conflict with the memory
             # backend's own writes (they may run concurrently from
             # different threads).
-            conn = sqlite3.connect(str(self._backend._db_path), check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
             from octop_memory.storage.backends.sqlite import SQLITE_BUSY_TIMEOUT_MS
 
-            conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            # The switch changes new writes only; both formats remain readable.
-            compact = os.environ.get("OCTOP_MEMORY_CHECKPOINT_DEDUP", "1") != "0"
-            saver = CompactSqliteSaver(conn=conn, compact=compact)
-            saver.setup()
-            return saver
+            with ExitStack() as opening:
+                conn = sqlite3.connect(str(self._backend._db_path), check_same_thread=False)
+                opening.callback(conn.close)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+                # The switch changes new writes only. Both formats remain readable.
+                compact = os.environ.get("OCTOP_MEMORY_CHECKPOINT_DEDUP", "1") != "0"
+                saver = CompactSqliteSaver(conn=conn, compact=compact)
+                saver.setup()
+                opening.pop_all()
+                return saver
 
         return None
 

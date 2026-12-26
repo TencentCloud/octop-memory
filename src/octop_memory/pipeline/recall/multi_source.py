@@ -26,7 +26,7 @@ from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.identity import HUMAN_TYPES
 from octop_memory.domain.raw_search import raw_search_text
-from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.retention import eligible_origins, is_runtime_error
 from octop_memory.domain.topics import topic_id
 from octop_memory.pipeline.recall.aggregate import (
     AggregateQuery,
@@ -63,6 +63,8 @@ from octop_memory.storage.vector.managed import revision
 from octop_memory.types import AtomCard, Episode, RawEvent
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from octop_memory.core import Memory
     from octop_memory.types import EntityPage
 
@@ -81,9 +83,11 @@ def gather_candidates(
     resolved_labels: Mapping[str, str] | None = None,
     prompt_scope: PromptScope | None = None,
     manual_context: dict[str, str] | None = None,
+    manual_evidence: set[str] | None = None,
     min_token_coverage: float = 0.0,
     raw_scope: frozenset[str] = frozenset(),
     ambiguous_names: tuple[str, ...] = (),
+    report_clock: datetime | None = None,
 ) -> list[RerankCandidate]:
     """Run each enabled source, collect ``RerankCandidate``s.
 
@@ -165,6 +169,9 @@ def gather_candidates(
                 if duplicates_manual_context(memory, atom, manual_policy, manual_context):
                     raw_seen_ids.add(atom.quote_event_id)
                     raw_seen_ids.update(atom.raw_event_ids)
+                    if manual_evidence is not None:
+                        manual_evidence.add(atom.quote_event_id)
+                        manual_evidence.update(atom.raw_event_ids)
                     continue
                 # Keep the legacy flat rank for explicit multi-layer search.
                 candidate = from_atom(atom, rank_index=idx + (per_source_limit if vector else 0))
@@ -297,14 +304,16 @@ def gather_candidates(
             # Requires Memory to be configured with vector_index and
             # embedding_provider.
             managed = memory.managed_embedding
-            vector_budget = min(managed.query_budget_ms if managed else DEFAULT_ATOM_BUDGET_MS, stopwatch.remaining_ms)
             vector_query = parsed
+            context = None
             if managed and parsed.topic is not None:
                 required = identifiers(parsed.topic)
                 if required and atom_candidates:
                     missing = required.copy()
-                    for candidate in atom_candidates.values():
-                        missing.difference_update(identifiers(candidate.text))
+                    allowed = checked_origins(memory, list(atom_candidates.values()))
+                    for key, candidate in atom_candidates.items():
+                        if key in allowed and (prompt_scope is None or prompt_scope.permits(candidate.text)):
+                            missing.difference_update(identifiers(candidate.text))
                     if not missing:
                         # Exact handles are verified against the visible assertion.
                         # Never send a satisfied ID lookup to an embedding service.
@@ -317,6 +326,18 @@ def gather_candidates(
                         stopwatch.split("vector_overview")
                         continue
                     vector_query = replace(parsed, text=parsed.topic.strip())
+                    if (
+                        managed.contextual_query
+                        and prompt_scope is not None
+                        and entity_anchor_ids
+                        and not required
+                        and parsed.time_window is None
+                        and not field_lookup(parsed.topic, scoped=True)
+                        and vector_query.text != parsed.text
+                    ):
+                        context = parsed.text
+            # Exact-ID verification above can spend the rest of the request.
+            vector_budget = min(managed.query_budget_ms if managed else DEFAULT_ATOM_BUDGET_MS, stopwatch.remaining_ms)
             try:
                 vector_atoms = vector_with_deadline(
                     partial(
@@ -325,7 +346,12 @@ def gather_candidates(
                         vector_query,
                         limit=per_source_limit,
                         anchor_ids=entity_anchor_ids,
+                        topic_scoped=bool(topic_ids),
+                        context=context,
                         resolved_labels=resolved_labels,
+                        report_clock=report_clock
+                        if not out and prompt_scope is not None and not stopwatch.incomplete
+                        else None,
                     ),
                     budget_ms=vector_budget,
                 )
@@ -371,7 +397,89 @@ def gather_candidates(
         # Unknown source: be loud rather than silent.
         raise ValueError(f"gather_candidates: unknown source {source!r}")
 
-    return out
+    allowed = checked_origins(
+        memory,
+        out,
+        refresh="vector" in sources,
+        parsed=parsed,
+        anchor_ids=entity_anchor_ids,
+        resolved_labels=resolved_labels,
+    )
+    return _admit_atoms(out, prompt_scope, allowed, per_source_limit)
+
+
+def checked_origins(
+    memory: Memory,
+    candidates: Sequence[RerankCandidate],
+    *,
+    refresh: bool = True,
+    parsed: ParsedQuery | None = None,
+    anchor_ids: Sequence[str] = (),
+    resolved_labels: Mapping[str, str] | None = None,
+) -> dict[str, str | None]:
+    """Verify both immutable assertions and separately mutable links after inference."""
+    atoms = [c.raw_payload for c in candidates if isinstance(c.raw_payload, AtomCard)]
+    if refresh and atoms:
+        live = memory.live_atoms_by_id([a.id for a in atoms])
+        topics = {c.source_id: c.topic_scope for c in candidates if c.topic_scope}
+        links = memory.atom_topic_names(list(topics)) if topics else {}
+        atoms = [
+            a
+            for a in atoms
+            if live.get(a.id) == a
+            and (a.id not in topics or any(topic_id(name) == topics[a.id] for name in links.get(a.id, ())))
+        ]
+        return scoped_origins(memory, atoms, parsed, anchor_ids, resolved_labels)
+    return eligible_origins(memory.backend, atoms)
+
+
+def scoped_origins(
+    memory: Memory,
+    atoms: list[AtomCard],
+    parsed: ParsedQuery | None,
+    anchor_ids: Sequence[str],
+    resolved_labels: Mapping[str, str] | None,
+) -> dict[str, str | None]:
+    """Revalidate field ownership after an inference or cache lookup.
+
+    A new name can acquire an owner without changing the original route or
+    the immutable assertion. The caller has already fetched the live Atoms.
+    """
+    if atoms and anchor_ids and parsed is not None:
+        topic = parsed.topic if parsed.topic is not None else parsed.text
+        if lookup := field_lookup(topic, scoped=True):
+            scoped = _scoped_atom_ids(memory, atoms, anchor_ids, lookup, resolved_labels)
+            atoms = [a for a in atoms if a.id in scoped]
+    return eligible_origins(memory.backend, atoms)
+
+
+def _admit_atoms(
+    candidates: list[RerankCandidate],
+    scope: PromptScope | None,
+    allowed: dict[str, str | None],
+    limit: int,
+) -> list[RerankCandidate]:
+    """Spend the semantic quota only after checking both routes against live SQL.
+
+    The same Atom may occur early in one list and late in the other. Trim
+    votes in index order without removing the independent lexical candidate.
+    """
+    kept = [
+        c
+        for c in candidates
+        if c.layer != "atom" or (c.source_id in allowed and (scope is None or scope.permits(c.text)))
+    ]
+    votes: list[tuple[int, RerankCandidate]] = []
+    for c in kept:
+        if c.layer == "atom":
+            c.origin_session = allowed[c.source_id]
+            if c.vector_rank is not None:
+                votes.append((c.vector_rank, c))
+    for rank, (_, c) in enumerate(sorted(votes, key=lambda v: v[0])):
+        c.vector_rank = rank if rank < limit else None
+        if c.lexical_rank is None:
+            c.rank_index = limit + rank
+    return [c for c in kept if c.layer != "atom" or c.lexical_rank is not None or c.vector_rank is not None]
 
 
 # ---------------------------------------------------------------------------
@@ -884,13 +992,94 @@ def _gather_page_headlines(
     return pages
 
 
+_SPEECH = re.compile(
+    r"\b(?:say|said|speak|spoke|tell|told|talk\w*|chat\w*|mention\w*|ask\w*|discuss\w*|"
+    r"wrote|write|record\w*|report\w*|send|sent|messages?|conversation\w*)\b|说|问|提到|告诉|聊|讨论|发过|记录|汇报",
+    re.I,
+)
+
+
+_TIME_UNITS = frozenset(
+    [
+        "hour",
+        "hours",
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "minute",
+        "minutes",
+        "time",
+        "times",
+        "long",
+        "spend",
+        "spent",
+    ]
+)
+
+
+def _reported_event(atom: AtomCard, parsed: ParsedQuery, clock: datetime) -> bool:
+    """A later self-report can describe an earlier event, but cannot date a past conversation."""
+    from octop_memory.pipeline.recall.parser import parse_query
+
+    window = parsed.time_window
+    reported = as_utc(atom.occurred_at)
+    if (
+        not window
+        or not window.end
+        or window.label not in {"yesterday", "day_before_yesterday", "last_weekend", "last_week", "last_month"}
+        or not window.end <= reported <= as_utc(clock)
+        or not re.search(r"\b(?:did|have|had|was) i\b|我(?!们)", parsed.text, re.I)
+        or _SPEECH.search(parsed.text)
+    ):
+        return False
+    # Require the date and subject in one visible clause. Neither the
+    # hidden quote nor the search index can supply missing support.
+    clause = re.split(
+        r"[,.!?;，。\uff01？\uff1b\n]|\b(?:and|but|while|then|whereas|although)\b|但是|但|然而|然后|后来",
+        atom.assertion,
+        maxsplit=1,
+        flags=re.I,
+    )[0]
+    if not re.match(r"\s*(?:(?:I|User)\s|我(?!们|的)|用户(?!的))", clause, re.I) or _SPEECH.search(clause):
+        return False
+    if re.search(r"\b(?:today|tomorrow|this (?:week|month))\b|今天|今日|明天|本周|这周|本月|这个月", clause, re.I):
+        return False
+    subject = tuple(t for t in topic_terms(parsed) if t not in _TIME_UNITS and len(t) >= 2)
+    if action := re.match(r"\s*did i ([a-z]+)\b", parsed.text, re.I):
+        # A yes/no question needs the actor's own action. Seeing another
+        # person bake a cake does not mean the speaker baked it.
+        predicate = clause.split()[1:2]
+        if not predicate or not matches_topic(
+            replace(atom, assertion=predicate[0]), (action[1].lower(),), visible_only=True
+        ):
+            return False
+        # An action alone cannot satisfy its object ("baked bread" vs
+        # "baked a cake"). A query with no object needs only the action.
+        subject = tuple(t for t in subject if t != action[1].lower()) or subject
+    local = reported.astimezone(clock.tzinfo) if clock.tzinfo else reported
+    # Units such as "hours" must not connect two different activities.
+    return parse_query(clause, now=local).time_window == window and matches_topic(
+        replace(atom, assertion=clause),
+        subject,
+        visible_only=True,
+    )
+
+
 def _gather_vector_atoms(
     memory: Memory,
     parsed: ParsedQuery,
     *,
     limit: int,
     anchor_ids: Sequence[str] = (),
+    topic_scoped: bool = False,
+    context: str | None = None,
     resolved_labels: Mapping[str, str] | None = None,
+    report_clock: datetime | None = None,
 ) -> list[AtomCard]:
     """Recall AtomCards via vector semantic search.
 
@@ -909,18 +1098,43 @@ def _gather_vector_atoms(
     if vector_index is None or embedding_provider is None:
         return []
 
+    pair = None
+    if context and hasattr(type(embedding_provider), "embed_query_pair"):
+        try:
+            pair = embedding_provider.embed_query_pair(parsed.text, context)
+        except vector_errors():
+            # A dynamic export can still reject a batch at run time.
+            # Preserve the original single-view fallback, including the
+            # focused vector if the optional second input is invalid.
+            _log.debug("batch encoding unavailable, retrying each view", exc_info=True)
     try:
         encode = getattr(embedding_provider, "embed_query", None)
-        query_vec = encode(parsed.text) if callable(encode) else embedding_provider.embed(parsed.text)
+        if pair is not None:
+            query_vec = pair[0]
+        else:
+            query_vec = encode(parsed.text) if callable(encode) else embedding_provider.embed(parsed.text)
     except vector_errors():
         _log.warning("recall vector embed failed", exc_info=True)
         return []
+    if context and callable(encode):
+        try:
+            # Local-only second view. The residual topic stays dominant:
+            # matching a person's name alone is weak evidence. One ANN
+            # lookup, one configured similarity floor, one semantic vote.
+            full = pair[1] if pair is not None else encode(context)
+            combined = [9 * x + y for x, y in zip(query_vec, full, strict=True)]
+            norm = math.hypot(*combined)
+            if norm and math.isfinite(norm):
+                query_vec = [x / norm for x in combined]
+        except vector_errors():
+            _log.warning("optional context embedding failed, keeping focused query", exc_info=True)
 
     try:
         managed = memory.managed_embedding
         # The index does not know all SQL predicates. Leave bounded headroom
         # for stale or out-of-scope hits without increasing the admitted pool.
-        fetch = limit + min(2 * limit, 64) if managed or anchor_ids or parsed.time_window else limit
+        scoped = bool(anchor_ids or topic_scoped)
+        fetch = limit + min(2 * limit, 64) if managed or scoped or parsed.time_window else limit
         if managed is not None:
             hits = managed.index.semantic_hits(query_vec, fetch, managed.min_similarity, entity_ids=anchor_ids)
         else:
@@ -931,6 +1145,7 @@ def _gather_vector_atoms(
 
     atoms: list[AtomCard] = []
     window = parsed.time_window
+    report: AtomCard | None = None
     hits = hits[:fetch]
     live = memory.live_atoms_by_id([key for key, _ in hits])
     seen: set[str] = set()
@@ -943,17 +1158,36 @@ def _gather_vector_atoms(
         if window:
             occurred = as_utc(atom.occurred_at)
             if (window.start and occurred < window.start) or (window.end and occurred >= window.end):
+                if (
+                    not atoms
+                    and report_clock is not None
+                    and managed
+                    and managed.contextual_query
+                    and not scoped
+                    and atom_id == hits[0][0]
+                    and _reported_event(atom, parsed, report_clock)
+                ):
+                    report = atom
                 continue
         atoms.append(atom)
         seen.add(atom_id)
-    lookup = field_lookup(parsed.topic if parsed.topic is not None else parsed.text, scoped=bool(anchor_ids))
+    lookup = field_lookup(parsed.topic if parsed.topic is not None else parsed.text, scoped=scoped)
+    # Do not broaden a nonempty result or a structured field lookup.
+    if not atoms and report and not lookup:
+        # A participant can also speak in the first person. Only a unique
+        # account owner's Atom may supply a retrospective self-report.
+        owners = memory.list_entities(entity_type="User", limit=2)
+        if len(owners) == 1 and owners[0].id == report.entity_id:
+            atoms.append(report)
     if lookup and atoms:
         if not anchor_ids:
             atoms = [atom for atom in atoms if lookup.evidence(atom.assertion)]
         else:
             allowed = _scoped_atom_ids(memory, atoms, anchor_ids, lookup, resolved_labels)
             atoms = [atom for atom in atoms if atom.id in allowed]
-    return atoms[:limit]
+    # Topic membership, manual suppression and withdrawal checks can all
+    # reject neighbors. Keep the bounded reserve until _admit_atoms.
+    return atoms
 
 
 def _gather_episodes(
