@@ -20,6 +20,8 @@ PUBLIC_FILES = [
     *sorted((ROOT / "docs" / "agent").glob("*.md")),
     *sorted((ROOT / ".github" / "ISSUE_TEMPLATE").glob("*.yml")),
     ROOT / ".github" / "pull_request_template.md",
+    ROOT / "plugins" / "harness" / "README.md",
+    ROOT / "plugins" / "harness" / "README_CN.md",
     ROOT / "plugins" / "openclaw" / "octopmemory" / "README.md",
     ROOT / "plugins" / "hermes" / "octopmemory" / "README.md",
     ROOT / "plugins" / "hermes" / "octopmemory" / "after-install.md",
@@ -65,13 +67,25 @@ def test_maintainer_docs_have_no_chinese_prose(path: Path) -> None:
     [
         (ROOT / "README.md", ROOT / "README_CN.md"),
         (ROOT / "docs" / "integrations.md", ROOT / "docs" / "integrations_CN.md"),
+        (ROOT / "plugins" / "harness" / "README.md", ROOT / "plugins" / "harness" / "README_CN.md"),
     ],
-    ids=["readme", "integrations"],
+    ids=["readme", "integrations", "harness_plugin_readme"],
 )
 def test_user_docs_link_to_their_translation(english: Path, chinese: Path) -> None:
     for source, target in ((english, chinese), (chinese, english)):
         text = source.read_text(encoding="utf-8")
         assert f"]({target.name})" in text or f'href="{target.name}"' in text
+
+
+@pytest.mark.parametrize("filename", ["README.md", "README_CN.md"])
+def test_harness_guides_cover_each_terminal_once(filename: str) -> None:
+    guide = (ROOT / "plugins" / "harness" / filename).read_text(encoding="utf-8")
+    for terminal in ("Claude Code", "Kiro", "DSH", "Codex", "Cursor", "Antigravity"):
+        assert guide.count(f"| {terminal} |") == 1, terminal
+    assert "## Antigravity MCP" in guide
+    assert "octop-memory-harness install --terminals antigravity" in guide
+    assert "OCTOP_MEMORY_TOKEN" in guide
+    assert f"](plugins/harness/{filename}#antigravity-mcp)" in (ROOT / filename).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("path", PUBLIC_FILES, ids=lambda path: path.name)
