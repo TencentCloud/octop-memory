@@ -119,9 +119,13 @@ def _similarity(ta: set[str], tb: set[str]) -> float:
     return inter / union if union else 0.0
 
 
-def near_duplicate(a: str, b: str, threshold: float) -> bool:
+def same_contrast(a: str, b: str) -> bool:
     """A changed number or a polarity reversal can carry the entire answer."""
-    return jaccard(a, b) >= threshold and _CONTRAST.findall(a.lower()) == _CONTRAST.findall(b.lower())
+    return _CONTRAST.findall(a.lower()) == _CONTRAST.findall(b.lower())
+
+
+def near_duplicate(a: str, b: str, threshold: float) -> bool:
+    return jaccard(a, b) >= threshold and same_contrast(a, b)
 
 
 def suppress_duplicates(
@@ -154,8 +158,8 @@ def suppress_duplicates(
             left, right = snippet.candidate.entity_id, prior.candidate.entity_id
             if left != right and left in distinct_owners and right in distinct_owners:
                 continue
-            if _similarity(tokens, prior_tokens) >= threshold and (
-                _CONTRAST.findall(snippet.candidate.text.lower()) == _CONTRAST.findall(prior.candidate.text.lower())
+            if _similarity(tokens, prior_tokens) >= threshold and same_contrast(
+                snippet.candidate.text, prior.candidate.text
             ):
                 loser_for = prior
                 break
@@ -171,5 +175,6 @@ __all__ = [
     "DEFAULT_JACCARD_THRESHOLD",
     "SuppressionResult",
     "jaccard",
+    "same_contrast",
     "suppress_duplicates",
 ]

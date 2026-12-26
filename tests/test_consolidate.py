@@ -315,3 +315,36 @@ class TestIdempotency:
         second = run_consolidation(memory)
         assert second.atoms_deprecated == 0
         assert second.duplicate_clusters_found == 0
+
+
+class TestChangedValues:
+    PAIRS = (
+        ("预发环境的端口是8080", "预发环境的端口是9090"),
+        ("用户喜欢在早上喝咖啡", "用户不喜欢在早上喝咖啡"),
+        (
+            "The staging server in Frankfurt listens on port 8080 for internal API traffic from the gateway",
+            "The staging server in Frankfurt listens on port 8081 for internal API traffic from the gateway",
+        ),
+    )
+
+    @pytest.mark.parametrize(("first", "second"), PAIRS)
+    def test_changed_number_or_negation_is_not_a_rule_duplicate(self, memory: Memory, first: str, second: str) -> None:
+        _entity(memory, entity_id="e1", atom_count=2)
+        _atom(memory, atom_id="a1", entity_id="e1", assertion=first)
+        _atom(memory, atom_id="a2", entity_id="e1", assertion=second)
+
+        stats = run_consolidation(memory)
+
+        assert stats.atoms_deprecated == 0
+        assert {a.id for a in memory.list_atoms(entity_id="e1", include_deprecated=False)} == {"a1", "a2"}
+
+    def test_hook_decides_when_a_number_changed(self, memory: Memory) -> None:
+        _entity(memory, entity_id="e1", atom_count=2)
+        for index, assertion in enumerate(self.PAIRS[0]):
+            _atom(memory, atom_id=f"a{index}", entity_id="e1", assertion=assertion)
+        hook = _MockHook(same=False)
+
+        stats = run_consolidation(memory, llm_hook=hook)
+
+        assert hook.calls == 1
+        assert stats.atoms_deprecated == 0

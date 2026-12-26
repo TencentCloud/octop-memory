@@ -21,7 +21,8 @@ Pipeline per entity (``atom_count >= min_atoms`` only):
    confirmation down to only suspect pairs.
 3. **Confirm**:
    - ``jaccard >= 0.85`` (``suppress.DEFAULT_JACCARD_THRESHOLD``) →
-     near-duplicate, confirmed without an LLM call.
+     near-duplicate, confirmed without an LLM call, unless the numbers
+     or negations differ.
    - else if an ``llm_hook`` is supplied and the budget isn't spent →
      ``llm_hook.same_assertion(...)``; ``None``/``False`` means "not a
      duplicate" (conservative: when unsure, keep both).
@@ -52,7 +53,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
-from octop_memory.pipeline.recall.suppress import DEFAULT_JACCARD_THRESHOLD, jaccard
+from octop_memory.pipeline.recall.suppress import DEFAULT_JACCARD_THRESHOLD, jaccard, same_contrast
 from octop_memory.types import AtomCard, ConfidenceLevel, ImportanceLevel, JournalEntry
 
 if TYPE_CHECKING:
@@ -242,7 +243,8 @@ def _consolidate_entity(
             score = jaccard(a.assertion, b.assertion)
             if score < jaccard_prefilter:
                 continue
-            if score >= DEFAULT_JACCARD_THRESHOLD:
+            # A changed number or negation makes similar wording a different fact.
+            if score >= DEFAULT_JACCARD_THRESHOLD and same_contrast(a.assertion, b.assertion):
                 uf.union(a.id, b.id)
                 continue
             # Grey zone — needs LLM confirmation (conservative when absent).
