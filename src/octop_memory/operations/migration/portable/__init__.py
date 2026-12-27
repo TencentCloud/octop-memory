@@ -45,7 +45,7 @@ from octop_memory.operations.migration.portable.models import (
     PackSummary,
     SourceInfo,
 )
-from octop_memory.operations.migration.portable.packer import pack, read_manifest
+from octop_memory.operations.migration.portable.packer import pack, pack_memory, read_manifest
 from octop_memory.operations.migration.portable.sources import (
     configured_openclaw_db_path,
     configured_openclaw_namespace,
@@ -79,6 +79,7 @@ __all__ = [
     # The four main functions
     "list_sources",
     "pack",
+    "pack_memory",
     # Helper functions
     "read_manifest",
 ]

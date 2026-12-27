@@ -103,6 +103,80 @@ def _snapshot_source(db_path: str, snapshot: Path) -> None:
         raise ValueError(f"failed to snapshot source database {db_path}: {exc}") from exc
 
 
+def pack_memory(
+    memory: Memory,
+    out: Path | str | None = None,
+    *,
+    host_kind: str = "agent",
+    agent_name: str = "",
+    source_label: str = "",
+    schema_version: int = 0,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> PackSummary:
+    """Pack an open :class:`Memory` namespace (SQLite or PostgreSQL) into ``.hmpkg``.
+
+    Callers are responsible for closing *memory*. ``source_label`` is written to
+    ``manifest["source_db_path"]`` and must never contain credentials or DSNs.
+    """
+    packed_at = datetime.now(UTC)
+    ts = packed_at.strftime("%Y%m%d-%H%M")
+    namespace = memory.namespace
+
+    if out is None:
+        out_dir = _DEFAULT_OUT_DIR.expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{namespace}-{ts}.hmpkg"
+    else:
+        out_path = Path(out).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with TemporaryDirectory(prefix="octop-memory-pack-") as temp:
+        tmp_jsonl_gz = Path(temp) / "data.jsonl.gz"
+        if progress:
+            progress(0, -1, "exporting")
+        export_summary = export_namespace(memory, tmp_jsonl_gz, gzip_compress=True)
+        if export_summary.total_rows == 0:
+            raise ValueError(f"nothing to migrate: namespace {namespace!r} has no data.")
+
+        if progress:
+            progress(export_summary.total_rows, export_summary.total_rows, "packing")
+
+        manifest: dict[str, Any] = {
+            "pkg_version": PKG_VERSION,
+            "export_version": EXPORT_VERSION,
+            "source_host_kind": host_kind,
+            "source_namespace": namespace,
+            "source_db_path": source_label,
+            "agent_name": agent_name,
+            "packed_at": packed_at.isoformat(),
+            "tool_version": _TOOL_VERSION,
+            "schema_version": schema_version,
+            "row_counts": export_summary.counts,
+            "total_rows": export_summary.total_rows,
+        }
+
+        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+            zf.write(tmp_jsonl_gz, "data.jsonl.gz")
+
+    file_size = out_path.stat().st_size
+
+    if progress:
+        progress(export_summary.total_rows, export_summary.total_rows, "done")
+
+    return PackSummary(
+        source_namespace=namespace,
+        out_path=str(out_path),
+        total_rows=export_summary.total_rows,
+        file_size_bytes=file_size,
+        row_counts=export_summary.counts,
+        packed_at=packed_at,
+        tool_version=_TOOL_VERSION,
+        schema_version=schema_version,
+        pkg_version=PKG_VERSION,
+    )
+
+
 def pack(
     source: SourceInfo | str,
     out: Path | str | None = None,
@@ -141,18 +215,6 @@ def pack(
         if count == 0:
             raise ValueError(f"nothing to migrate: namespace {src.namespace!r} has no raw_events data.")
 
-    # Determine the output path
-    packed_at = datetime.now(UTC)
-    ts = packed_at.strftime("%Y%m%d-%H%M")
-
-    if out is None:
-        out_dir = _DEFAULT_OUT_DIR.expanduser()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"{src.namespace}-{ts}.hmpkg"
-    else:
-        out_path = Path(out).expanduser()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-
     if progress:
         progress(0, -1, "opening")
 
@@ -161,53 +223,16 @@ def pack(
     with TemporaryDirectory(prefix="octop-memory-pack-") as temp:
         snapshot = Path(temp) / "memory.sqlite"
         _snapshot_source(src.db_path, snapshot)
-        tmp_jsonl_gz = Path(temp) / "data.jsonl.gz"
-        if progress:
-            progress(0, -1, "exporting")
         with closing(Memory(namespace=src.namespace, backend_config={"db_path": str(snapshot)})) as memory:
-            export_summary = export_namespace(memory, tmp_jsonl_gz, gzip_compress=True)
-
-        if progress:
-            progress(export_summary.total_rows, export_summary.total_rows, "packing")
-
-        # Build the manifest
-        manifest: dict[str, Any] = {
-            "pkg_version": PKG_VERSION,
-            "export_version": EXPORT_VERSION,
-            "source_host_kind": src.host_kind,
-            "source_namespace": src.namespace,
-            "source_db_path": src.db_path,
-            "agent_name": src.agent_name,
-            "packed_at": packed_at.isoformat(),
-            "tool_version": _TOOL_VERSION,
-            "schema_version": src.schema_version,
-            "row_counts": export_summary.counts,
-            "total_rows": export_summary.total_rows,
-        }
-
-        # Assemble the .hmpkg (zip container)
-        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            # Write manifest.json
-            zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
-            # Write data.jsonl.gz
-            zf.write(tmp_jsonl_gz, "data.jsonl.gz")
-
-    file_size = out_path.stat().st_size
-
-    if progress:
-        progress(export_summary.total_rows, export_summary.total_rows, "done")
-
-    return PackSummary(
-        source_namespace=src.namespace,
-        out_path=str(out_path),
-        total_rows=export_summary.total_rows,
-        file_size_bytes=file_size,
-        row_counts=export_summary.counts,
-        packed_at=packed_at,
-        tool_version=_TOOL_VERSION,
-        schema_version=src.schema_version,
-        pkg_version=PKG_VERSION,
-    )
+            return pack_memory(
+                memory,
+                out=out,
+                host_kind=src.host_kind,
+                agent_name=src.agent_name,
+                source_label=src.db_path,
+                schema_version=src.schema_version,
+                progress=progress,
+            )
 
 
 def read_manifest(pkg_path: Path | str) -> dict[str, Any]:
@@ -230,4 +255,4 @@ def extract_data_stream(pkg_path: Path | str) -> io.IOBase:
     return gzip.open(io.BytesIO(gz_bytes), "rt", encoding="utf-8")
 
 
-__all__ = ["extract_data_stream", "pack", "read_manifest"]
+__all__ = ["extract_data_stream", "pack", "pack_memory", "read_manifest"]
