@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
 from octop_memory.pipeline.page.headline import coerce_headline, truncate_headline
 from octop_memory.pipeline.page.prompts import PAGE_REGEN_VERSION, render_page_regen_prompt
 from octop_memory.pipeline.page.user_notes import (
@@ -127,16 +128,24 @@ def regenerate_page(
     expected_version = existing.mutation_version
     _, preserved_notes = extract_user_notes(existing.summary_markdown)
 
-    atoms = memory.list_atoms(
-        entity_id=entity_id,
-        include_deprecated=False,
-        limit=max_atoms,
+    # No shared subject can be inferred from unassigned manual writes.
+    # Keep the notes and the optimistic update guard, without a model call.
+    unassigned = entity_id == UNASSIGNED_ENTITY_ID
+    atoms = (
+        []
+        if unassigned
+        else memory.list_atoms(
+            entity_id=entity_id,
+            include_deprecated=False,
+            limit=max_atoms,
+        )
     )
 
     # Empty entity is a degenerate case — produce an empty page rather
     # than calling the LLM. Still counts as a success.
     if not atoms:
-        empty_md = merge_user_notes("", preserved_notes)
+        reason = "unassigned facts" if unassigned else "empty entity"
+        empty_md = existing.summary_markdown if unassigned else merge_user_notes("", preserved_notes)
         updated = _apply_success(
             memory,
             entity_id=entity_id,
@@ -144,7 +153,7 @@ def regenerate_page(
             headline="",
             topics=[],
             when=when,
-            note=f"empty entity (no atoms); {PAGE_REGEN_VERSION}",
+            note=f"{reason}; {PAGE_REGEN_VERSION}",
             expected_mutation_version=expected_version,
         )
         if not updated:
@@ -152,13 +161,14 @@ def regenerate_page(
         return PageRegenResult(
             entity_id=entity_id,
             success=True,
-            reason="empty entity",
+            reason=reason,
             summary_markdown=empty_md,
         )
 
     prompt = render_page_regen_prompt(
         canonical_name=entity.canonical_name,
         entity_type=entity.entity_type,
+        is_owner=entity.is_owner,
         atoms_json=_atoms_to_prompt_json(atoms),
     )
 

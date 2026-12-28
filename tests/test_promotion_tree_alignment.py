@@ -25,42 +25,24 @@ def _make_memory() -> Memory:
     return Memory("test", backend="sqlite", backend_config={"db_path": ":memory:"})
 
 
-def _seed_raw(mem: Memory, raw_id: str = "raw-1") -> str:
-    """Write a raw event and return its id, for use by the candidate's evidence check."""
-    from octop_memory.types import RawEvent
-
-    raw = RawEvent(
-        id=raw_id,
-        host="test",
-        session_id="s1",
-        thread_id=None,
-        user=None,
-        timestamp=datetime.now(UTC),
-        event_type="user_message",
-        content="test event",
-        payload={},
-    )
-    mem.backend.save_raw(raw)
-    return raw_id
-
-
 def _make_candidate(
+    mem: Memory,
     *,
-    subject_name: str = "张伟",
-    assertion: str = "张伟负责后端架构",
+    subject_name: str,
+    assertion: str,
     entity_type: str = "Person",
-    raw_event_ids: list[str] | None = None,
 ) -> Candidate:
+    raw = mem.add_raw(content=assertion, event_type="user_message", host="test", session_id="s1")
     now = datetime.now(UTC)
     return Candidate(
         id=str(uuid.uuid4()),
-        raw_event_ids=raw_event_ids if raw_event_ids is not None else ["raw-1"],
+        raw_event_ids=[raw.id],
         candidate_type="Fact",
         status="pending",
         title=assertion[:80],
         assertion=assertion,
         verbatim_quote=assertion,
-        quote_event_id=(raw_event_ids[0] if raw_event_ids else "raw-1"),
+        quote_event_id=raw.id,
         subject_name=subject_name,
         subject_entity_type=entity_type,
         target_entity_id=None,
@@ -82,9 +64,8 @@ def _make_candidate(
 class TestPromotionLeafUnderEntityBranch:
     def test_promoted_leaf_has_entity_branch_as_parent(self) -> None:
         mem = _make_memory()
-        _seed_raw(mem)
         worker = PromotionWorker(mem)
-        cand = _make_candidate(subject_name="张伟", assertion="张伟负责后端架构")
+        cand = _make_candidate(mem, subject_name="张伟", assertion="张伟负责后端架构")
         result = worker.promote([cand])
         assert result.promoted == 1
 
@@ -102,11 +83,10 @@ class TestPromotionLeafUnderEntityBranch:
 
     def test_multiple_promotions_same_entity_share_one_branch(self) -> None:
         mem = _make_memory()
-        _seed_raw(mem)
         worker = PromotionWorker(mem)
         cands = [
-            _make_candidate(subject_name="张伟", assertion="张伟负责后端架构"),
-            _make_candidate(subject_name="张伟", assertion="张伟擅长 Python"),
+            _make_candidate(mem, subject_name="张伟", assertion="张伟负责后端架构"),
+            _make_candidate(mem, subject_name="张伟", assertion="张伟擅长 Python"),
         ]
         result = worker.promote(cands)
         assert result.promoted == 2
@@ -125,11 +105,10 @@ class TestPromotionLeafUnderEntityBranch:
 
     def test_different_entities_get_separate_branches(self) -> None:
         mem = _make_memory()
-        _seed_raw(mem)
         worker = PromotionWorker(mem)
         cands = [
-            _make_candidate(subject_name="张伟", assertion="张伟负责后端"),
-            _make_candidate(subject_name="李娜", assertion="李娜负责前端"),
+            _make_candidate(mem, subject_name="张伟", assertion="张伟负责后端"),
+            _make_candidate(mem, subject_name="李娜", assertion="李娜负责前端"),
         ]
         result = worker.promote(cands)
         assert result.promoted == 2
@@ -220,9 +199,8 @@ class TestGetNodeByAtomId:
 class TestCreateEntityCreatesEntityBranch:
     def test_promotion_creates_branch_for_new_entity(self) -> None:
         mem = _make_memory()
-        _seed_raw(mem)
         worker = PromotionWorker(mem)
-        cand = _make_candidate(subject_name="新实体名称", assertion="新实体的第一条事实")
+        cand = _make_candidate(mem, subject_name="新实体名称", assertion="新实体名称负责代码审查")
         result = worker.promote([cand])
         assert result.promoted == 1
 

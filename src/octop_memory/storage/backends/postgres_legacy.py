@@ -34,6 +34,8 @@ from typing import Any
 
 from psycopg import sql
 
+from octop_memory.storage.backends.topics import topic_rows
+
 logger = logging.getLogger(__name__)
 
 LEGACY_SCHEMA = "harness_memory"
@@ -290,21 +292,52 @@ def _blocked_nodes(cur: Any, ns: str, rows: dict[str, int]) -> list[str]:
 def _copy_table(cur: Any, table: str, ns: str) -> tuple[int, int]:
     """Copy one table; returns ``(source rows, inserted rows)`` from one statement's snapshot."""
     cols = sql.SQL(", ").join(sql.Identifier(c) for c in _copy_columns(cur, table))
+    # Older databases have only a single leaf.topic. The destination may
+    # have already completed its one-time upgrade before an explicit merge.
+    # Recover links from this INSERT's returned leaves, never from skipped
+    # rows that may already have been edited or untagged in the new store.
+    legacy_leaves = table == "memory_nodes" and not _table_exists(cur, LEGACY_SCHEMA, "atom_topics")
+    links = sql.SQL("")
+    if legacy_leaves:
+        links = sql.SQL("""
+            LEFT JOIN (
+                SELECT n.atom_id, n.topic FROM ins n
+                JOIN octop_memory.atoms a ON a.namespace = n.namespace AND a.id = n.atom_id
+                WHERE n.level = 'leaf' AND n.topic IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM octop_memory.atom_topics t
+                                  WHERE t.namespace = n.namespace AND t.atom_id = n.atom_id)
+            ) leaves ON TRUE
+        """)
     cur.execute(
         sql.SQL(
             "WITH src AS (SELECT namespace, {cols} FROM {legacy} WHERE namespace = %s), "
             "ins AS (INSERT INTO {current} (namespace, {cols}) SELECT namespace, {cols} FROM src "
-            "ON CONFLICT DO NOTHING RETURNING 1) "
-            "SELECT (SELECT count(*) FROM src) AS total, (SELECT count(*) FROM ins) AS inserted"
+            "ON CONFLICT DO NOTHING RETURNING {returned}) "
+            "SELECT * FROM (SELECT (SELECT count(*) FROM src) AS total, (SELECT count(*) FROM ins) AS inserted) counts "
+            "{links}"
         ).format(
+            returned=sql.SQL("namespace, level, atom_id, topic" if legacy_leaves else "1"),
+            links=links,
             cols=cols,
             legacy=_ident(LEGACY_SCHEMA, table),
             current=_ident(CURRENT_SCHEMA, table),
         ),
         (ns,),
     )
-    row = cur.fetchone()
-    return int(row["total"]), int(row["inserted"])
+    batch = cur.fetchmany(500)
+    counts = int(batch[0]["total"]), int(batch[0]["inserted"])
+    if legacy_leaves and batch[0]["atom_id"] is not None:
+        with cur.connection.cursor() as writer:
+            while batch:
+                rows = [(ns, *edge) for row in batch for edge in topic_rows(row["atom_id"], [row["topic"]])]
+                if rows:
+                    writer.executemany(
+                        """INSERT INTO octop_memory.atom_topics(namespace, atom_id, topic_id, name, position)
+                           VALUES (%s, %s, %s, %s, %s)""",
+                        rows,
+                    )
+                batch = cur.fetchmany(500)
+    return counts
 
 
 def _copy(cur: Any, ns: str, tables: Sequence[str], *, mode: str) -> dict[str, Any]:

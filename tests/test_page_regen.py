@@ -30,7 +30,7 @@ from octop_memory.pipeline.promotion import promote_candidates
 from octop_memory.ports.llm._protocol import LLMClientError
 from octop_memory.ports.llm.mock import MockLLMClient
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
-from octop_memory.types import Candidate, Entity, EntityPage, RawEvent
+from octop_memory.types import Candidate, Entity, EntityPage
 
 
 def _now() -> datetime:
@@ -62,29 +62,22 @@ def _seed_entity_with_atoms(memory: Memory, *, name: str = "Octop Memory") -> st
     )
     memory.add_entity(entity)
 
-    raw = RawEvent(
-        id=f"raw-{suffix}",
-        host="dogfood",
-        session_id="s1",
-        thread_id=None,
-        user=None,
-        timestamp=when,
-        event_type="user_message",
-        content="x",
-        payload={},
-    )
-    memory.add_raw_batch([raw])
-
+    messages = [
+        memory.add_raw(content=f"{name} uses PostgreSQL", event_type="user_message", host="dogfood", session_id="s1"),
+        memory.add_raw(
+            content=f"{name} supports offline search", event_type="user_message", host="dogfood", session_id="s1"
+        ),
+    ]
     candidates = [
         Candidate(
             id=f"c-{suffix}-{i}",
-            raw_event_ids=[f"raw-{suffix}"],
+            raw_event_ids=[raw.id],
             candidate_type="Fact",
             status="pending",
             title=f"fact-{i}",
-            assertion=f"{name} fact #{i}",
-            verbatim_quote=f"{name} fact #{i}",
-            quote_event_id=f"raw-{suffix}",
+            assertion=raw.content,
+            verbatim_quote=raw.content,
+            quote_event_id=raw.id,
             subject_name=name,
             subject_entity_type="Project",
             target_entity_id=None,
@@ -93,10 +86,10 @@ def _seed_entity_with_atoms(memory: Memory, *, name: str = "Octop Memory") -> st
             recommended_action="promote",
             promotion_reason="",
             extractor_version="v2.1",
-            created_at=when,
+            created_at=raw.timestamp,
             session_id="s1",
         )
-        for i in range(2)
+        for i, raw in enumerate(messages)
     ]
     for c in candidates:
         memory.add_candidate(c)
