@@ -134,6 +134,15 @@ def _build_raw_event(d: dict[str, Any]) -> RawEvent:
     )
 
 
+def _owner(d: dict[str, Any], *, prefix: str = "") -> bool:
+    """Accept v1 User and explicit Person roles without truthy string coercion."""
+    kind = d.get(f"{prefix}entity_type")
+    owner = d.get(f"{prefix}is_owner", kind == "User")
+    if not isinstance(owner, bool) or (owner and kind not in ("Person", "User")) or (kind == "User" and not owner):
+        raise ValueError("inconsistent person role")
+    return owner
+
+
 def _build_candidate(d: dict[str, Any]) -> Candidate:
     return Candidate(
         id=str(d["id"]),
@@ -146,6 +155,7 @@ def _build_candidate(d: dict[str, Any]) -> Candidate:
         quote_event_id=str(d.get("quote_event_id") or ""),
         subject_name=str(d.get("subject_name") or ""),
         subject_entity_type=str(d.get("subject_entity_type") or "Fact"),  # type: ignore[arg-type]
+        subject_is_owner=_owner(d, prefix="subject_"),
         target_entity_id=d.get("target_entity_id"),
         confidence=str(d.get("confidence") or "medium"),  # type: ignore[arg-type]
         importance=str(d.get("importance") or "medium"),  # type: ignore[arg-type]
@@ -183,6 +193,7 @@ def _build_entity(d: dict[str, Any]) -> Entity:
     return Entity(
         id=str(d["id"]),
         entity_type=str(d["entity_type"]),  # type: ignore[arg-type]
+        is_owner=_owner(d),
         canonical_name=str(d["canonical_name"]),
         aliases=list(d.get("aliases") or []),
         atom_count=int(d.get("atom_count") or 0),
@@ -198,6 +209,7 @@ def _build_alias(d: dict[str, Any]) -> Alias:
         alias=str(d["alias"]),
         entity_id=str(d["entity_id"]),
         entity_type=str(d["entity_type"]),  # type: ignore[arg-type]
+        is_owner=_owner(d),
         created_by=created_by,
         created_at=_dt(d["created_at"]),  # type: ignore[arg-type]
     )
@@ -280,7 +292,18 @@ def _apply_row(
             return True, False
 
         if table == "atoms":
-            memory.add_atom(_build_atom(data))
+            atom = _build_atom(data)
+            if "topics" not in data:
+                # Legacy imports use the same candidate-based recovery as
+                # the database upgrade. Never guess from arbitrary Fact names.
+                memory.add_atom(atom)
+                return True, False
+            topics = data["topics"]
+            if not isinstance(topics, list) or not all(isinstance(t, str) and t.strip() for t in topics):
+                raise ValueError("atoms: topics must be a list of non-empty strings")
+            with memory.backend.transaction():
+                memory.add_atom(atom)
+                memory.set_atom_topics(atom.id, topics)
             return True, False
 
         if table == "entities":

@@ -26,20 +26,30 @@ from octop_memory.application.path_projection import (
     PathRef,
     excerpt_metadata,
     parse_path,
+    raw_event_path,
+    raw_to_path,
     render_atom_md,
     render_page_md,
     render_raw_md,
     slice_lines,
 )
-from octop_memory.domain.retention import is_runtime_error
+from octop_memory.domain.retention import (
+    OriginReader,
+    ReplyParentReader,
+    eligible_history,
+    eligible_origins,
+    extraction_evidence,
+    is_runtime_error,
+)
 from octop_memory.pipeline.episode import EpisodeExtractor
 from octop_memory.pipeline.extractor import CandidateExtractor
 from octop_memory.pipeline.page.regenerator import regenerate_dirty
 from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
-from octop_memory.pipeline.recall import recall_for_prompt
-from octop_memory.pipeline.recall.cache import RecallCache
-from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
+from octop_memory.pipeline.recall import recall_with_status
+from octop_memory.pipeline.recall.evidence import PromptEvidencePolicy, search_evidence
+from octop_memory.pipeline.recall.observations import is_observation
+from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS, TimeoutExceededError, with_deadline
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
 from octop_memory.ports.llm.reasoning import configure_reasoning
@@ -124,9 +134,6 @@ class MemoryRuntime:
         # session_id → ids of raw events already fed to the extractor.
         # See _MAX_TRACKED_SESSIONS for why this exists.
         self._extracted_ids: OrderedDict[str, set[str]] = OrderedDict()
-        # Per-runtime recall cache; only consulted when the caller
-        # supplies a thread_id (cache keys are (thread_id, query)).
-        self._recall_cache = RecallCache()
 
     @property
     def llm(self) -> LLMClient:
@@ -243,6 +250,38 @@ class MemoryRuntime:
             "host_files": self._host_files.stats(),
         }
 
+    def prompt_evidence_policy(self) -> PromptEvidencePolicy | None:
+        """Resolve the host's restrictions for an explicit prompt evidence request."""
+        recall = self._recall_cfg()
+        privacy = {**self._privacy_cfg(), "redact_secrets": True}
+        roles = self._capture_cfg()["include_roles"]
+        if (
+            recall["raw_policy"] not in ("always", "fallback")
+            or recall["host_files_policy"] not in ("include", "off")
+            or privacy["store_raw_content"] is not True
+            or not isinstance(roles, (list, tuple))
+        ):
+            return None
+
+        def permits(event: RawEvent) -> bool:
+            # Old imports may predate both the capture policy and redaction.
+            # Screen the complete message before exposing even a short excerpt.
+            role = "user" if event.event_type == "user_message" else "assistant"
+            return (
+                role in roles
+                and not event.payload.get("content_redacted")
+                and _prepare_content(event.content, privacy) == event.content
+                and "[REDACTED]" not in event.content
+                and "[memory] Earlier in this workspace" not in event.content
+                and "## Memory Recall" not in event.content
+            )
+
+        return PromptEvidencePolicy(
+            mode=recall["raw_policy"],
+            min_coverage=_coerce_ratio(recall.get("min_token_coverage")),
+            permits=permits,
+        )
+
     def memory_search(self, params: dict[str, Any], *, active_search: bool = False) -> dict[str, Any]:
         """Run multi-source recall and return ``memory_search``-shaped hits.
 
@@ -250,12 +289,11 @@ class MemoryRuntime:
         our additive ``thread_id`` extension::
 
             { query: string!, maxResults?: int>=1, minScore?: number,
-              corpus?: "memory" | "wiki" | "all" | "sessions",
-              thread_id?: string, atomOnly?: boolean }
+              corpus?: "memory" | "wiki" | "all" | "sessions" | "evidence",
+              thread_id?: string, session_id?: string, atomOnly?: boolean }
 
         ``thread_id`` enables the M4 thread features: co-reference
-        resolution against the active-entity stack ("那个项目怎么样")
-        and the per-thread recall cache. The TS shell passes the
+        resolution against the active-entity stack ("那个项目怎么样"). The TS shell passes the
         session key it received at tool-registration time.
 
         Automatic prefetch sets ``atomOnly=True`` to restrict retrieval to
@@ -268,7 +306,8 @@ class MemoryRuntime:
                 ...
               ],
               total: int,
-              empty_reason: str | null
+              empty_reason: str | null,
+              warning?: str
             }
         """
         query = params.get("query")
@@ -286,12 +325,16 @@ class MemoryRuntime:
         # error — agents will pass it through).
         _ = params.get("minScore")
         corpus = params.get("corpus") or recall_cfg["default_corpus"]
-        if corpus not in {"memory", "wiki", "all", "sessions"}:
+        explicit_evidence = params.get("corpus") == "evidence"
+        if not explicit_evidence and corpus not in {"memory", "wiki", "all", "sessions"}:
             raise ValueError(f"memory_search: unknown corpus {corpus!r}")
         thread_id = params.get("thread_id")
         if thread_id is not None and not isinstance(thread_id, str):
             raise ValueError("memory_search: 'thread_id' must be a string or null")
         thread_id = thread_id or None
+        session_id = params.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            raise ValueError("memory_search: 'session_id' must be a string or null")
         atom_only = params.get("atomOnly", False)
         if not isinstance(atom_only, bool):
             raise ValueError("memory_search: 'atomOnly' must be a boolean")
@@ -301,7 +344,50 @@ class MemoryRuntime:
         host_files_policy = recall_cfg["host_files_policy"]
         raw_policy = recall_cfg["raw_policy"]
 
+        if explicit_evidence:
+            # Only a deliberate tool invocation can access original dialogue.
+            # Never widen automatic injection, a files-only profile or a raw ban.
+            if (
+                atom_only
+                or raw_policy not in {"fallback", "always"}
+                or host_files_policy == "only"
+                or not self._privacy_cfg()["store_raw_content"]
+            ):
+                return {"hits": [], "total": 0, "empty_reason": "raw_disabled"}
+            scope = frozenset(key for key in (thread_id, session_id) if key)
+            try:
+                records = with_deadline(
+                    lambda: search_evidence(
+                        self._memory,
+                        query,
+                        limit=max_results,
+                        scope=scope,
+                        min_coverage=_coerce_ratio(recall_cfg.get("min_token_coverage")),
+                    ),
+                    stage="evidence",
+                    budget_ms=DEFAULT_TOTAL_BUDGET_MS,
+                )
+            except TimeoutExceededError:
+                return {"hits": [], "total": 0, "empty_reason": "timeout"}
+            except SearchIndexUpgradeRequired as exc:
+                return {"hits": [], "total": 0, "empty_reason": str(exc), "warning": str(exc)}
+            hits = [
+                {
+                    "path": raw_to_path(event),
+                    "snippet": snippet,
+                    **_observation_range(event, snippet),
+                    "layer": "raw",
+                    "role_hint": "user" if event.event_type == "user_message" else "assistant",
+                    "occurred_at": event.timestamp.isoformat(),
+                    "source_id": event.id,
+                    "score": None,
+                }
+                for event, snippet in records
+            ]
+            return {"hits": hits, "total": len(hits), "empty_reason": None if hits else "no_matches"}
+
         upgrade_hint = None
+        incomplete = False
 
         # Layer 1: SQLite-backed atom / raw recall. Skipped when
         # the agent explicitly asks for sessions/host files, or when the
@@ -316,12 +402,15 @@ class MemoryRuntime:
             managed = self._memory.managed_embedding
             if managed is not None and (active_search or not atom_only):
                 budget_ms += managed.query_budget_ms
-            result = recall_for_prompt(
+            result, incomplete = recall_with_status(
                 self._memory,
                 query,
                 thread_id=thread_id,
+                session_id=session_id,
                 limit=max_results * 3,
-                cache=self._recall_cache,
+                # Another session or process can edit the same namespace.
+                # Explicit lookups must see the current evidence.
+                cache=None,
                 total_budget_ms=budget_ms,
                 raw_policy=raw_policy,
                 atom_only=atom_only,
@@ -373,11 +462,18 @@ class MemoryRuntime:
         if len(hits) > max_results:
             hits = hits[:max_results]
 
+        warning = upgrade_hint
+        if incomplete and not atom_only:
+            timeout = (
+                "Memory search timed out. Results may be incomplete. "
+                "Check missing items separately before giving a total or concluding nothing was saved."
+            )
+            warning = f"{upgrade_hint} {timeout}" if upgrade_hint else timeout
         return {
             "hits": hits,
             "total": len(hits),
-            "empty_reason": None if hits else (upgrade_hint or "no_matches"),
-            **({"warning": upgrade_hint} if upgrade_hint else {}),
+            "empty_reason": None if hits else (warning or "no_matches"),
+            **({"warning": warning} if warning else {}),
         }
 
     def memory_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -706,7 +802,28 @@ class MemoryRuntime:
             keep_rules=keep_rules,
             skip_rules=skip_rules,
         )
-        result = extractor.extract(new_events, session_id=session_id)
+        # Include preceding turns when identifying an acknowledgement that
+        # arrived after the last incremental cursor. The cursor still advances
+        # over every raw event once extraction succeeds.
+        hidden: set[str] = set()
+        source = self._memory.backend
+        # A user may have withdrawn a short, exact statement in another
+        # session before the original session was extracted or retried.
+        ids = [event.id for event in new_events if event.user and event.event_type == "user_message"]
+        # A delayed assistant response may quote a previously processed
+        # statement. The old parent can acquire a withdrawal receipt after
+        # the cursor advances, including from a different session.
+        parents: dict[str, str] = {}
+        if incremental and seen and isinstance(source, ReplyParentReader):
+            replies = [event.id for event in new_events if event.event_type == "assistant_message"]
+            if replies:
+                parents = source.reply_parent_ids(replies)
+                ids = list(dict.fromkeys([*ids, *parents.values()]))
+        if ids and isinstance(source, OriginReader):
+            hidden = {key for key, ref in source.recall_origins(ids).items() if ref.withdrawn}
+        eligible = {event.id for event in extraction_evidence(events, hidden_ids=hidden, reply_parents=parents)}
+        evidence = [event for event in new_events if event.id in eligible]
+        result = extractor.extract(evidence, session_id=session_id)
         response["warnings"] = result.warnings
         response["cap_warning"] = result.cap_warning
         response["llm_calls"] = result.llm_calls
@@ -773,7 +890,7 @@ class MemoryRuntime:
                     keep_rules=keep_rules,
                     skip_rules=skip_rules,
                 )
-                ep_result = ep_extractor.extract(new_events, session_id=session_id)
+                ep_result = ep_extractor.extract(evidence, session_id=session_id)
                 if ep_result.episodes:
                     self._memory.add_episodes(ep_result.episodes)
                 response["episodes"] = {
@@ -912,7 +1029,9 @@ class MemoryRuntime:
         if ref.kind == "atom":
             assert ref.id is not None
             atom = self._memory.get_atom(ref.id)
-            if atom is None:
+            # Links may have been issued before a retraction. Apply policy
+            # before rendering or slicing, just as for a new search.
+            if atom is None or atom.id not in eligible_origins(self._memory.backend, [atom]):
                 raise _NotFoundError(f"atom {ref.id!r} not found")
             return render_atom_md(atom), {
                 "id": atom.id,
@@ -933,7 +1052,7 @@ class MemoryRuntime:
         if ref.kind == "raw":
             assert ref.id is not None
             event = self._memory.get_raw(ref.id)
-            if event is None:
+            if event is None or not eligible_history(self._memory.backend, [event]):
                 raise _NotFoundError(f"raw event {ref.id!r} not found")
             return render_raw_md(event), {
                 "id": event.id,
@@ -980,6 +1099,23 @@ class _HostFileUnavailableError(Exception):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _observation_range(event: RawEvent, snippet: str) -> dict[str, Any]:
+    """Locate a page quotation in the actual Markdown returned by memory_get."""
+    if not is_observation(event.content):
+        return {}
+    result: dict[str, Any] = {"evidence_kind": "page_observation"}
+    quote = snippet.strip()
+    if quote:
+        body = render_raw_md(event)
+        offset = body.find(quote)
+        # The image-free search projection can join non-adjacent lines.
+        # Never invent a location when that happens.
+        if offset >= 0:
+            result["from_line"] = len(body[: offset + 1].splitlines())
+            result["lines"] = len(quote.splitlines())
+    return result
 
 
 def _build_llm_client(llm_cfg: dict[str, Any]) -> LLMClient:
@@ -1189,6 +1325,14 @@ def _prepare_payload(
         for key in list(next_payload):
             if _looks_secret_key(key):
                 next_payload.pop(key, None)
+    # The extractor sees speaker metadata separately from message content.
+    # Keep an invalid marker when redacted: absence could imply an owner turn.
+    speaker = next_payload.get("speaker")
+    if isinstance(speaker, dict):
+        safe = {key: speaker[key] for key in ("name", "role", "entity_type") if isinstance(speaker.get(key), str)}
+        if privacy_cfg.get("store_raw_content") is False or _redact_payload_strings(safe, privacy_cfg) != safe:
+            safe = {}
+        next_payload["speaker"] = safe
     return _redact_payload_strings(next_payload, privacy_cfg)
 
 
@@ -1250,22 +1394,14 @@ def _hit_layer(hit: dict[str, Any]) -> str:
 
 
 def _project_snippet_path(snip: Any) -> str:
-    """Project a ``RecallSnippet`` onto a virtual path string.
-
-    M4's :class:`RecallSnippet` only carries ``layer`` + ``source_id`` +
-    ``timestamp_iso``. We use those to build the same path strings as
-    :mod:`path_projection` produces from full rows. For atom snippets the
-    path is ``atom/<source_id>.md``; for raw snippets we synthesize the
-    date from ``timestamp_iso`` (matching :func:`raw_to_path`).
-    """
+    """Project atoms by atom ID, pages by entity ID and events by date and ID."""
     layer = getattr(snip, "layer", "raw")
     source_id = getattr(snip, "source_id", "")
     timestamp_iso = getattr(snip, "timestamp_iso", "")
-    if layer == "atom":
-        return f"atom/{source_id}.md"
-    # The current runtime recall path emits atom/raw snippets.
+    if layer in {"atom", "page"}:
+        return f"{layer}/{source_id}.md"
     date = (timestamp_iso[:_ISO_DATE_LEN]) if len(timestamp_iso) >= _ISO_DATE_LEN else "unknown"
-    return f"raw/{date}/{source_id}.md"
+    return raw_event_path(date, source_id)
 
 
 __all__ = [
