@@ -16,7 +16,7 @@ import pytest
 from octop_memory import Memory, MemoryService
 from octop_memory.operations.migration.export import export_namespace
 from octop_memory.operations.migration.import_ import import_namespace
-from octop_memory.operations.migration.portable import SourceInfo, adopt, pack
+from octop_memory.operations.migration.portable import SourceInfo, adopt, pack, pack_memory, read_manifest
 from octop_memory.operations.migration.rename import apply_rename, plan_rename
 
 
@@ -222,3 +222,43 @@ def test_manual_review_does_not_retire_a_namesake(destination: Memory, named: bo
         assert candidate.subject_is_owner and candidate.subject_entity_type == "Person"
         assert candidate.target_entity_id == account.id
         assert candidate.payload["topics"] == ["Drinks"]
+
+
+def test_pack_memory_exports_without_credentials_and_round_trips(destination: Memory, tmp_path: Path) -> None:
+    destination.store("Remember green tea.", topic="Drinks")
+    out = tmp_path / "open-memory.hmpkg"
+    phases: list[str] = []
+
+    summary = pack_memory(
+        destination,
+        out=out,
+        host_kind="agent",
+        agent_name="main",
+        progress=lambda _done, _total, phase: phases.append(phase),
+    )
+
+    assert summary.source_namespace == destination.namespace
+    assert summary.total_rows > 0
+    assert phases[0] == "exporting"
+    assert phases[-1] == "done"
+
+    manifest = read_manifest(out)
+    assert manifest["source_namespace"] == destination.namespace
+    assert manifest["source_db_path"] == ""
+    assert manifest["agent_name"] == "main"
+    assert "postgres://" not in json.dumps(manifest)
+    assert "postgresql://" not in json.dumps(manifest)
+
+    target = tmp_path / "adopted.sqlite"
+    report = adopt(out, "openclaw:adopted", target_db_path=target)
+    assert not report.errors
+    with closing(_sqlite(target, "adopted")) as restored:
+        assert [a.assertion for a in restored.atoms_for_topic("Drinks")] == ["Remember green tea."]
+
+
+def test_pack_memory_rejects_empty_namespace(tmp_path: Path) -> None:
+    with closing(_sqlite(tmp_path / "empty.sqlite", "empty_ns")) as memory:
+        out = tmp_path / "empty.hmpkg"
+        with pytest.raises(ValueError, match="nothing to migrate"):
+            pack_memory(memory, out=out)
+        assert not out.exists()
