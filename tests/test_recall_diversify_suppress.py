@@ -69,6 +69,11 @@ class TestJaccard:
     def test_identical(self) -> None:
         assert jaccard("hello world", "hello world") == 1.0
 
+    def test_mixed_words_and_unicode_case(self) -> None:
+        assert jaccard("v2项目 ÉCOLE", "项 目 école") == 1.0
+        assert jaccard("foo_bar!", "FOO BAR") == 0
+        assert jaccard("🔎", "🔎") == 0
+
     def test_disjoint(self) -> None:
         assert jaccard("foo bar", "baz qux") == 0.0
 
@@ -90,6 +95,19 @@ class TestJaccard:
 
 
 class TestSuppressDuplicates:
+    def test_subset_at_threshold_in_both_orders(self) -> None:
+        for left, right in [("one two three", "one two"), ("one two", "one two three")]:
+            a = _ranked(sid="a", score=2, entity_id=None, text=left)
+            b = _ranked(sid="b", score=1, entity_id=None, text=right)
+            assert suppress_duplicates([a, b], threshold=2 / 3).dropped == [(b, a)]
+            assert suppress_duplicates([a, b], threshold=0.67).kept == [a, b]
+
+    def test_zero_threshold_includes_empty_tokens(self) -> None:
+        a = _ranked(sid="a", score=2, entity_id=None, text="")
+        b = _ranked(sid="b", score=1, entity_id=None, text="abc")
+        assert suppress_duplicates([a, b], threshold=0).dropped == [(b, a)]
+        assert suppress_duplicates([a, b]).kept == [a, b]
+
     def test_keeps_unique(self) -> None:
         ranked = [
             _ranked(sid="a", score=10, entity_id="E1", text="hello world"),

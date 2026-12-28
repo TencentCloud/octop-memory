@@ -11,11 +11,14 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from octop_memory.domain.retention import eligible_origins
+from octop_memory.storage.backends import RecallBatchBackend
 from octop_memory.storage.driver_errors import vector_errors
 
 if TYPE_CHECKING:
+    from octop_memory.storage.vector import EmbeddingProvider
     from octop_memory.storage.vector.chroma import ChromaVectorIndex
-    from octop_memory.storage.vector.embeddings import OpenAIEmbeddingProvider
+    from octop_memory.storage.vector.onnx import OnnxReranker
     from octop_memory.types import AtomCard
 
 _log = logging.getLogger(__name__)
@@ -36,9 +39,11 @@ def revision(text: str) -> str:
 class ManagedEmbedding:
     source: AtomProjectionSource
     index: ChromaVectorIndex
-    provider: OpenAIEmbeddingProvider
+    provider: EmbeddingProvider
     min_similarity: float
     query_budget_ms: int
+    contextual_query: bool = False
+    reranker: OnnxReranker | None = None
 
     @classmethod
     def open(cls, source: object, config: dict[str, Any]) -> ManagedEmbedding:
@@ -58,16 +63,54 @@ class ManagedEmbedding:
             raise ValueError("embedding.min_similarity must be in [-1,1] and query_budget_ms must be positive")
         if not timeout > 0 or not math.isfinite(timeout):
             raise ValueError("embedding.timeout_seconds must be finite and positive")
-        base_url = str(config.get("base_url", "https://api.openai.com/v1")).rstrip("/")
-        key_name = config.get("api_key_env", "OPENAI_API_KEY")
-        key = os.environ.get(key_name)
-        if not key:
-            raise ValueError(f"missing embedding credential in environment variable {key_name}")
-        provider = OpenAIEmbeddingProvider(
-            api_key=key, model=model, vector_size=size, base_url=base_url, timeout=timeout
-        )
+        provider: EmbeddingProvider
+        kind = config.get("provider", "openai")
+        if "pooling" in config and kind != "onnx":
+            raise ValueError("embedding.pooling requires local ONNX")
+        contextual = config.get("contextual_query", False)
+        if type(contextual) is not bool or (contextual and kind != "onnx"):
+            raise ValueError("embedding.contextual_query must be boolean and requires local ONNX when enabled")
+        endpoint: object
+        if kind == "onnx":
+            from octop_memory.storage.vector.onnx import OnnxEmbeddingProvider
+
+            local = OnnxEmbeddingProvider(
+                model,
+                size,
+                max_length=config.get("max_length", 256),
+                query_max_length=config.get("query_max_length"),
+                threads=config.get("threads", 2),
+                revision=str(config.get("revision", "1")),
+                query_prefix=config.get("query_prefix", ""),
+                document_prefix=config.get("document_prefix", ""),
+                pooling=config.get("pooling", "mean"),
+            )
+            provider = local
+            endpoint = local.identity
+        elif kind in ("openai", "openai-compatible", "openai_compatible"):
+            base_url = str(config.get("base_url", "https://api.openai.com/v1")).rstrip("/")
+            key_name = config.get("api_key_env", "OPENAI_API_KEY")
+            key = os.environ.get(key_name)
+            if not key:
+                raise ValueError(f"missing embedding credential in environment variable {key_name}")
+            provider = OpenAIEmbeddingProvider(
+                api_key=key, model=model, vector_size=size, base_url=base_url, timeout=timeout
+            )
+            endpoint = base_url
+        else:
+            raise ValueError("embedding.provider must be openai or onnx")
+        reranker = None
+        if (settings := config.get("reranker")) is not None:
+            from octop_memory.storage.vector.onnx import OnnxReranker
+
+            if not isinstance(settings, dict) or set(settings) - {"model", "threads"}:
+                raise ValueError("embedding.reranker requires a local model and optional threads")
+            path = settings.get("model")
+            if not isinstance(path, str) or not path.strip():
+                raise ValueError("embedding.reranker.model must be a local ONNX model directory")
+            reranker = OnnxReranker(path, threads=settings.get("threads", 2))
         store = source.embedding_store_id(uuid.uuid4().hex)
-        identity = json.dumps([store, base_url, model, size, config.get("revision", "1")])
+        identity = json.dumps([store, endpoint, model, size, config.get("revision", "1")])
         index = ChromaVectorIndex(
             "atoms-" + revision(identity)[:48], persist_directory=config.get("directory", "~/.octop-memory/chroma")
         )
@@ -76,19 +119,53 @@ class ManagedEmbedding:
         except BaseException:
             index.close()
             raise
-        return cls(source, index, provider, minimum, budget)
+        return cls(source, index, provider, minimum, budget, contextual, reranker)
 
     def publish(self, atom: AtomCard, vector: list[float]) -> bool:
         """Recheck the immutable Atom after inference and after publishing a derived record."""
         live = self.source.get_atom(atom.id)
-        if live is None or live.deprecated_at is not None or live.assertion != atom.assertion:
+        if live is None or live.assertion != atom.assertion or atom.id not in eligible_origins(self.source, [live]):
             return False
-        self.index.upsert(atom.id, vector, {"revision": revision(atom.assertion), "entity_id": atom.entity_id})
+        self.index.upsert(atom.id, vector, {"revision": revision(atom.assertion), "entity_id": live.entity_id})
+        published_owner = live.entity_id
         live = self.source.get_atom(atom.id)
-        if live is None or live.deprecated_at is not None:
+        if live is None or live.assertion != atom.assertion or atom.id not in eligible_origins(self.source, [live]):
             self.index.remove(atom.id)
             return False
+        if live.entity_id != published_owner:
+            self.index.set_owners({atom.id: live.entity_id})
         return True
+
+    def _current(self, ids: list[str]) -> list[AtomCard]:
+        if isinstance(self.source, RecallBatchBackend):
+            return list(self.source.live_atoms_by_id(ids).values())
+        return [a for key in ids if (a := self.source.get_atom(key)) is not None]
+
+    @staticmethod
+    def _check_progress(ids: list[str], previous: frozenset[str]) -> frozenset[str]:
+        page = frozenset(ids)
+        if page == previous:
+            raise RuntimeError("no progress reading the vector index")
+        return page
+
+    def refresh_owner(self, source_id: str) -> None:
+        """After a committed merge, repair moved IDs and retire duplicates."""
+        offset = 0
+        page: frozenset[str] = frozenset()
+        try:
+            while ids := self.index.indexed_ids(offset, 128, entity_id=source_id):
+                page = self._check_progress(ids, page)
+                current = self._current(ids)
+                valid = eligible_origins(self.source, current)
+                moved = {a.id: a.entity_id for a in current if a.id in valid and a.entity_id != source_id}
+                self.index.set_owners(moved)
+                for key in ids:
+                    if key not in valid:
+                        self.index.remove(key)
+                # Removed or moved rows no longer participate in the filter.
+                offset += len(valid) - len(moved)
+        except vector_errors():
+            _log.warning("owner projection refresh failed, run embedding sync", exc_info=True)
 
     def sync(self, batch_size: int = 128, *, status_only: bool = False) -> dict[str, int]:
         """Reconcile a generation in bounded batches. Committed fingerprints survive interrupts."""
@@ -97,16 +174,25 @@ class ManagedEmbedding:
         counts = dict(indexed=0, current=0, removed=0, failed=0, pending=0, stale=0)
         after = ""
         while atoms := self.source.scan_live_atoms(after, limit=batch_size):
-            revisions = self.index.revisions([atom.id for atom in atoms])
+            allowed = eligible_origins(self.source, atoms)
+            state = self.index.projection_state([atom.id for atom in atoms])
             for atom in atoms:
+                # Never send a legacy withdrawal request to the embedding provider.
+                if atom.id not in allowed:
+                    continue
                 digest = revision(atom.assertion)
-                if revisions.get(atom.id) == digest:
+                previous, owner = state.get(atom.id, ("", ""))
+                if previous == digest and owner == atom.entity_id:
                     counts["current"] += 1
                     continue
                 if status_only:
                     counts["pending"] += 1
                     continue
                 try:
+                    if previous == digest:
+                        self.index.set_owners({atom.id: atom.entity_id})
+                        counts["indexed"] += 1
+                        continue
                     vector = self.provider.embed(atom.assertion)
                     if self.publish(atom, vector):
                         counts["indexed"] += 1
@@ -116,11 +202,13 @@ class ManagedEmbedding:
                     counts["pending"] += 1
             after = atoms[-1].id
         offset = 0
+        page: frozenset[str] = frozenset()
         while ids := self.index.indexed_ids(offset, batch_size):
+            page = self._check_progress(ids, page)
             kept = len(ids)
+            valid = eligible_origins(self.source, self._current(ids))
             for atom_id in ids:
-                live = self.source.get_atom(atom_id)
-                if live is None or live.deprecated_at is not None:
+                if atom_id not in valid:
                     if status_only:
                         counts["stale"] += 1
                         continue

@@ -12,12 +12,12 @@ Imports a .hmpkg file into a target host. Supports:
 from __future__ import annotations
 
 import logging
-import shutil
 import sys
 import zipfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 from octop_memory.core import Memory
@@ -33,7 +33,7 @@ from octop_memory.operations.migration.portable.models import (
     PKG_VERSION,
     AdoptSummary,
 )
-from octop_memory.operations.migration.portable.packer import extract_data_stream, read_manifest
+from octop_memory.operations.migration.portable.packer import _snapshot_source, extract_data_stream, read_manifest
 from octop_memory.operations.migration.portable.sources import (
     configured_openclaw_db_path,
     configured_openclaw_namespace,
@@ -291,16 +291,28 @@ def adopt(
     if progress:
         progress(0, -1, "checking")
 
-    # Open the target Memory (dry_run also needs to check the already-migrated state)
-    resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
-    target_memory = Memory(
-        namespace=target_namespace,
-        backend="sqlite",
-        backend_config={"db_path": str(resolved_db_path)},
-    )
-
-    # Idempotency detection: check whether it has already been migrated
-    already_at = _check_already_adopted(target_memory, source_namespace, packed_at)
+    # Opening Memory can run schema migrations. Keep dry runs on a private
+    # copy, and capture the pre-upgrade database (including committed WAL
+    # rows) before opening a real target. An idempotent retry must leave the
+    # previous recovery snapshot untouched.
+    if not dry_run:
+        resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
+    backup_path: Path | None = None
+    with TemporaryDirectory(prefix="octop-memory-adopt-", dir=None if dry_run else resolved_db_path.parent) as temp:
+        snapshot = Path(temp) / "snapshot.sqlite"
+        if resolved_db_path.exists() and resolved_db_path.stat().st_size > 0:
+            _snapshot_source(str(resolved_db_path), snapshot)
+        target_memory = Memory(
+            namespace=target_namespace,
+            backend="sqlite",
+            backend_config={"db_path": str(snapshot if dry_run else resolved_db_path)},
+        )
+        already_at = _check_already_adopted(target_memory, source_namespace, packed_at)
+        if dry_run or already_at:
+            target_memory.close()
+        elif snapshot.exists():
+            backup_path = resolved_db_path.with_suffix(".pre-migrate.bak")
+            snapshot.replace(backup_path)
     if already_at:
         print(
             f"[portable] already adopted at {already_at}, skipping.",
@@ -356,16 +368,6 @@ def adopt(
             dry_run=True,
         )
 
-    # Back up the target db (if it already has non-empty data)
-    backup_path: Path | None = None
-    if resolved_db_path.exists() and resolved_db_path.stat().st_size > 0:
-        backup_path = resolved_db_path.with_suffix(".pre-migrate.bak")
-        try:
-            shutil.copy2(str(resolved_db_path), str(backup_path))
-        except OSError as exc:
-            print(f"[portable] warning: failed to create backup {backup_path}: {exc}", file=sys.stderr)
-            backup_path = None
-
     if progress:
         progress(0, manifest.get("total_rows", -1), "importing")
 
@@ -404,15 +406,16 @@ def adopt(
                 on_conflict=on_conflict,
             )
         except _PKG_ERRORS as exc:
-            # Import failed, roll back
+            # Never overwrite database pages underneath a live SQLite handle.
+            target_memory.close()
             if backup_path and backup_path.exists():
                 try:
-                    shutil.copy2(str(backup_path), str(resolved_db_path))
+                    _snapshot_source(str(backup_path), resolved_db_path)
                     print(
                         f"[portable] import failed, restored the target db from backup {backup_path}.",
                         file=sys.stderr,
                     )
-                except OSError as restore_exc:
+                except (OSError, ValueError) as restore_exc:
                     print(
                         f"[portable] failed to restore backup: {restore_exc}, backup file: {backup_path}",
                         file=sys.stderr,
@@ -420,8 +423,9 @@ def adopt(
             raise ValueError(
                 f"import failed: {exc}\n" + (f"backup file: {backup_path}" if backup_path else "")
             ) from exc
-
+        _write_migration_journal(target_memory, manifest, host_rewrite, dry_run=False)
     finally:
+        target_memory.close()
         if tmp_rewritten and tmp_rewritten.exists():
             try:
                 tmp_rewritten.unlink()
@@ -435,9 +439,6 @@ def adopt(
                     rewritten.unlink()
                 except OSError:
                     logger.warning("failed to remove rewritten file %s", rewritten, exc_info=True)
-
-    # Write the migration_in journal entry
-    _write_migration_journal(target_memory, manifest, host_rewrite, dry_run=False)
 
     # Clean up expired backups (older than 24h)
     if backup_path and backup_path.exists():
