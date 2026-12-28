@@ -418,6 +418,12 @@ def test_mcp_search_corpora_and_paginated_get(backend, control, tmp_path, reques
         assert [hit["layer"] for hit in raw["hits"]] == ["raw"]
         captured = _mcp_call(client, reader, "memory_search", query="slate", corpus="raw")
         assert captured["hits"][0]["snippet"] == raw_text
+        evidence = _mcp_call(
+            client, reader, "memory_search", query="What label was used at the cobalt meeting?", corpus="evidence"
+        )
+        assert evidence["hits"][0]["source_id"] == captured["hits"][0]["source_id"]
+        assert evidence["hits"][0]["layer"] == "raw"
+        assert raw_text in _mcp_call(client, reader, "memory_get", path=evidence["hits"][0]["path"])["content"]
         raw_doc = _mcp_call(client, reader, "memory_get", path=captured["hits"][0]["path"])
         assert raw_text in raw_doc["content"]
 
@@ -427,6 +433,34 @@ def test_mcp_search_corpora_and_paginated_get(backend, control, tmp_path, reques
         assert page["from_line"] == page["to_line"] == 2
         assert page["content"] == page["excerpt"] == doc["content"].splitlines()[1]
         assert page == _mcp_call(client, reader, "memory_get", path=path, from_line=2, lines=1)
+
+        observation = "RootWebArea 'Installations | Haven'\n" + "[15] heading 'Menu'\n" * 50
+        observation += "[24] button 'Reassign seat'\n  [25] StaticText 'Seats left: 12'"
+        _mcp_call(client, writer, "memory_capture", source="test", content=observation, extract=False)
+        evidence = _mcp_call(
+            client,
+            reader,
+            "memory_search",
+            query='I am working with our Haven portal. What is next to "Reassign seat"?',
+            corpus="evidence",
+        )["hits"][0]
+        assert evidence["evidence_kind"] == "page_observation"
+        focused = _mcp_call(
+            client,
+            reader,
+            "memory_get",
+            path=evidence["path"],
+            from_line=evidence["from_line"],
+            lines=evidence["lines"],
+        )
+        assert "Seats left: 12" in focused["content"]
+        assert focused["total_lines"] > evidence["lines"]
+
+        _mcp_call(
+            client, writer, "memory_capture", source="test", content="Please forget that " + raw_text, extract=False
+        )
+        for name in ("raw", "all", "evidence"):
+            assert _mcp_call(client, reader, "memory_search", query="slate", corpus=name)["hits"] == []
 
 
 @pytest.mark.parametrize("alias", ["relative", "symlink", "hardlink"])
@@ -1005,6 +1039,23 @@ def test_delegated_codex_review_only_reads_the_credential_and_turns_evidence(bac
         }
         for token, turn in [(other, "turn"), (writer, "different")]:
             assert _mcp_result(client, token, "memory_codex_review_evidence", **{**args, "turn_id": turn})["isError"]
+
+        local = {**batch, "octop_model_review": False, "session_id": "codex:local"}
+        local_ids = _mcp_call(client, writer, "memory_capture", **local)["user_event_ids"]
+        policy = _mcp_call(client, writer, "memory_codex_related", event_ids=local_ids)["policy"]
+        delegated = _mcp_call(client, writer, "memory_codex_review_evidence", **args, include_related=True)
+        # Octop validates a whole batch against these four relations. One extra
+        # enum value would discard durable facts alongside a one-off instruction.
+        assert delegated["policy"] == policy
+        assert "Omit temporary overrides" in policy
+        assert "only new, repeat, change or conflict" in policy
+        _mcp_call(client, writer, "memory_capture", source="codex", content="Forget " + phrase, extract=False)
+        for tool, params in (
+            ("memory_codex_related", {"event_ids": local_ids}),
+            ("memory_codex_review_evidence", {**args, "include_related": True}),
+        ):
+            denied = _mcp_result(client, writer, tool, **params)
+            assert denied["isError"] and phrase not in str(denied)
 
 
 def test_usage_accounting_failure_does_not_reject_a_valid_request(control, tmp_path, monkeypatch):

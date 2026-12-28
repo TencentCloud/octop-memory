@@ -135,8 +135,17 @@ def test_unmarked_legacy_text_is_retained_without_value_keyword_checks(memory: M
 @pytest.mark.parametrize("extractor_type", [CandidateExtractor, EpisodeExtractor])
 def test_unknown_legacy_source_is_left_to_the_extraction_model(extractor_type: type) -> None:
     llm = MockLLMClient(default_response='{"candidates": [], "episodes": []}')
-    extractor_type(llm=llm).extract([failure_event()])
-    assert llm.calls
+    # A diary needs a user turn. Unknown legacy assistant text still
+    # reaches both models as context when the owner is present.
+    owner = replace(failure_event(), id="owner", event_type="user_message", content="I am debugging login.")
+    extractor_type(llm=llm).extract([owner, failure_event()])
+    assert llm.calls and "token_expired" in llm.calls[0].prompt
+
+
+def test_legacy_assistant_only_text_cannot_seed_a_personal_diary() -> None:
+    llm = MockLLMClient(default_response='{"episodes":[]}')
+    assert not EpisodeExtractor(llm=llm).extract([failure_event()]).episodes
+    assert not llm.calls
 
 
 @pytest.mark.parametrize("content", [FAILURE, FAILURE + "\n已验证修复", "A structured runtime diagnostic"])

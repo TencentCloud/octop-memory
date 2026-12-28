@@ -112,6 +112,7 @@ CandidateStatus = Literal[
     "conflict",
     "extractor_failed",
 ]
+# "User" remains an accepted input/wire spelling for an owner Person.
 EntityType = Literal[
     "User",
     "Person",
@@ -120,6 +121,18 @@ EntityType = Literal[
     "Task",
     "Fact",
 ]
+
+
+def _person_role(kind: EntityType, owner: bool) -> tuple[EntityType, bool]:
+    if type(owner) is not bool:
+        raise ValueError("owner flag must be boolean")
+    if kind == "User":
+        return "Person", True
+    if owner and kind != "Person":
+        raise ValueError("only a Person may be the account owner")
+    return kind, owner
+
+
 ConfidenceLevel = Literal["low", "medium", "high"]
 ImportanceLevel = Literal["low", "medium", "high"]
 RecommendedAction = Literal[
@@ -144,7 +157,7 @@ class CodexFact:
     scope: str = ""
     aspect: str = ""
     value: str = ""
-    relation: Literal["new", "repeat", "change", "conflict"] = "new"
+    relation: Literal["new", "repeat", "change", "conflict", "exception"] = "new"
     target_id: str | None = None
 
 
@@ -157,12 +170,11 @@ class Candidate:
     terminal (``promoted`` / ``rejected``); ``needs_review`` and ``conflict``
     sit in a queue waiting for user decision.
 
-    Anti-dilution rule (D25 / design §8.6): when ``importance == "high"``,
-    ``assertion`` must equal ``verbatim_quote`` — extractor is forbidden to
-    paraphrase. ``verbatim_quote`` is the exact user phrase (≤200 chars) and
-    ``quote_event_id`` points to the raw event it came from. Negation /
-    qualifier words ("不"/"先"/"暂"/"not"/"won't") must be preserved in
-    ``assertion`` even for low importance.
+    ``assertion`` is a standalone statement at any importance. Preserve
+    qualifications and negation in meaning. ``verbatim_quote`` is the original
+    passage (up to 200 display characters), and ``quote_event_id`` identifies
+    its source. New generic drafts can carry an exact longer span in
+    ``payload`` or flag a model deferral for explicit review.
 
     ``id`` and ``target_entity_id`` are assigned by the worker, NOT by the
     LLM (deterministic ids, no hallucinated entity refs).
@@ -189,6 +201,19 @@ class Candidate:
     decided_by: DecidedBy | None = None
     session_id: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
+    subject_is_owner: bool = False
+
+    def __post_init__(self) -> None:
+        self.subject_entity_type, self.subject_is_owner = _person_role(self.subject_entity_type, self.subject_is_owner)
+
+
+@dataclass(frozen=True)
+class Topic:
+    """An independent, namespace-local label shared by zero or more active atoms."""
+
+    id: str
+    name: str
+    atom_count: int
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +279,10 @@ class Entity:
     atom_count: int
     created_at: datetime
     last_promoted_at: datetime | None = None
+    is_owner: bool = False
+
+    def __post_init__(self) -> None:
+        self.entity_type, self.is_owner = _person_role(self.entity_type, self.is_owner)
 
 
 @dataclass
@@ -272,6 +301,10 @@ class Alias:
     entity_type: EntityType
     created_by: DecidedBy
     created_at: datetime
+    is_owner: bool = False
+
+    def __post_init__(self) -> None:
+        self.entity_type, self.is_owner = _person_role(self.entity_type, self.is_owner)
 
 
 # ---------------------------------------------------------------------------

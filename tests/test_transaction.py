@@ -180,4 +180,5 @@ class TestMemoryStoreAtomicity:
         assert mem.get(node.id) is not None
         # The entity and journal entry should also exist.
         entities = mem.list_entities()
-        assert any(e.canonical_name == "测试主题" for e in entities)
+        assert entities and all(e.canonical_name != "测试主题" for e in entities)
+        assert [a.id for a in mem.atoms_for_topic("测试主题")] == [node.atom_id]

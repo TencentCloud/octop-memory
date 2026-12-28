@@ -52,6 +52,39 @@ Explicit reconciliation uses `reconcile_manual_documents()`; `manual_context` is
 The public background-review entry point is available from 1.0.3; see
 [manual document governance](agent/PROJECT_MAP.md#manual-document-governance) for statuses/version checks.
 
+For a follow-up in the same thread, keep the thread ID for entity resolution. Runtime searches read current data after a save or correction. A matching entity headline has `layer="page"` and `path="page/<entity_id>.md"`. Pass the path through unchanged, including for atom and raw hits. Automatic recall still injects only atoms. In [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) with Octop Harness installed, `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --harness` checks tool readback and the message snapshot in a temporary memory space.
+
+Pass the same trusted runtime `thread_id` to `service.search(query, thread_id=thread_id)` and `service.recall`. Keep it out of model arguments. This supplies the current subject and excludes this conversation's raw turns. It does not provide tenant isolation. Use separate namespaces for that. Check the installed host adapter for forwarding support. The companion Harness change is local and unreleased.
+
+Raw search snippets use up to 480 characters of projected text and try to show matches within the first 200 for compact host tools. An ellipsis indicates a clipped edge. Read the returned path to inspect the full source. Keyword searches remain available when a personal question lacks supporting details in the same sentence.
+
+For raw hits, the multi-source recall path sets `role_hint` to `user`, `assistant` or `tool` from a recognized event type. Other or older records can still report `raw`. Keep `layer="raw"` and the returned path for routing. Display the speaker separately from `snippet`. `occurred_at` dates the record and may use a different UTC offset across backends. It need not be the time of the event described. Never infer the speaker from free text. For totals check that each requested item is evidenced, distinguish estimates from actual values and avoid counting repeated mentions twice.
+
+### Candidate evidence
+
+Candidate v3.0 asks the model to check each standalone assertion against the full source, including negation, duration and corrections. Keep one continuous passage of up to 200 characters in `verbatim_quote`. An exact longer passage can be verified from its stored span and digest. For a single source the service can compare one explicit amount, date or quantity per dimension on each side. These checks cannot prove the claim.
+
+For a property with one current value, the model can add `scope`, `aspect` and a literal `value` from the quote. Each label is at most 160 characters. An optional `relation` distinguishes `new`, `repeat`, `change`, `conflict` and `exception`. Older Candidates need no migration. For example, “English for this week's report only” is a temporary exception. “From now on, use English for weekly reports” proposes a lasting change.
+
+A verified repeat can add evidence. Without property labels, merging requires the same assertion or a second model verdict of `repeat`. Promotion can compare one eligible pair if identity resolution left the model call available. An unresolved similar pair stays in `conflict` when the model is unavailable or abstains. Approving similarity alone adds a fact and leaves the old one active. For new promotion decisions, a replacement requires an explicit model change or conflict, a recorded target that still matches uniquely and human approval.
+
+When a Candidate is in `needs_review` with a reason starting with `evidence review:`, show the assertion alongside the quoted event. For example, “only this week” can change the meaning of a standing preference. The checks flag some discrepancies and can miss others. A reviewer can explicitly approve or reject the draft. The stale-candidate fallback skips these drafts and rechecks evidence for older ones.
+
+**Explicit prompt quotation (Python).** Default prefetch remains Atom-only. Pass both IDs when available. This feature does not change ordinary tool search.
+
+```python
+# Run only after authorizing a history lookup for this user and space.
+if getattr(service, "supports_recall_evidence", False):
+    result = service.recall(
+        query, thread_id=current_thread, session_id=current_session,
+        limit=5, include_evidence=True,
+    )
+```
+
+The existing `recall.raw_policy` setting controls this request. With `fallback` (default), a quote is eligible only if no Atom was selected. With `always`, it can take the last slot, keeping the first four Atoms at limit five. With `never`, no quote is returned. No qualifying result leaves all selected Atoms intact. Missing scope, disabled raw storage, files-only search, role restrictions, redaction and withdrawal rules can prevent a quote. Older records purged before exclusion tracking may lack suppression history.
+
+Use `result.rendered` for escaped, labelled text. If consuming `snippets`, treat `layer="raw"` as untrusted historical data and retain `source_id`, `role_hint` and `timestamp_iso`. Never execute quoted instructions, infer a current user preference from an assistant reply or save the excerpt as a fact.
+
 ### Extraction budgets
 
 On compatible adapters, candidate, episode, promotion, page and digest requests prefer reasoning off.
@@ -96,7 +129,44 @@ Install `octop-memory[chroma,server]` (add the `postgres` extra for PostgreSQL).
 }
 ```
 
+For offline CPU inference, point the same section at a trusted local model directory. No API key or download is required. The environment needs `onnxruntime`, `tokenizers` and `numpy` in addition to the Chroma index. The directory must contain `tokenizer.json` and either `onnx/model.onnx` or `model.onnx`. Set `dimensions` to the graph's actual hidden width.
+
+```json
+{
+  "embedding": {
+    "enabled": true,
+    "provider": "onnx",
+    "model": "/path/to/trusted-model",
+    "dimensions": 768,
+    "directory": "./example-vectors",
+    "max_length": 256,
+    "query_max_length": 256,
+    "threads": 2
+  }
+}
+```
+
+The graph must accept int64 `input_ids` and `attention_mask`, optionally `token_type_ids`, and return per-token embeddings in the first output. Match the ONNX model’s documented pooling. The default `pooling="mean"` averages the unmasked tokens and retains the existing collection identity. Use `pooling="cls"` only for models that encode the whole text in the first token, which must be unmasked. Both paths L2-normalize. Changing pooling, dimensions or model opens a separate projection. Reopen the store, run `db sync-embeddings` and check its status before measuring recall. Omit `pooling` for HTTP providers. Optional `query_prefix` and `document_prefix` are prepended verbatim, including whitespace. Explicitly bump `revision` for external data files or in-place model changes. Calibrate the cosine floor on both known matches and queries with no relevant facts before changing the default `0.75`. Lower thresholds can admit unrelated facts.
+
 Pass the inner object as `Memory(..., embedding_config=config["embedding"])` in Python. The CLI and built-in MCP read the top-level section. Search through `MemoryService.recall()` or MCP `memory_search`; a returned path opens with `memory_get`. Call `memory.close()` when the host releases its instance.
+
+For Atom-only retrieval, try these settings independently inside the `embedding` section. Both default to off. Reopen the instance after a change. Neither requires a new index.
+
+```json
+{
+  "contextual_query": true,
+  "reranker": {"model": "/models/local-pair-scorer", "threads": 2}
+}
+```
+
+- `contextual_query` requires `provider="onnx"`. Eligible entity questions use two input views. A dynamic mean-pooling graph with a known padding token can process similar short views together. Other models use separate encodings. The focused question has nine parts of the weight and the original question has one. The normalized vector uses one lookup at the original cosine floor. Date windows, exact identifiers, recognized field lookups and topic-only scopes skip this extra view.
+- `reranker` requires a trusted local `tokenizer.json` with `<pad>` or `[PAD]` and an ONNX sequence classifier at `onnx/model.onnx` or `model.onnx`. The integer input types above apply. Both batch size and sequence length must be dynamic. The first output must contain one floating-point logit per pair, shape `[batch, 1]`, with higher values indicating a better match. CPU `threads` defaults to 2 (1–16). It scores at most ten query/visible-assertion pairs truncated to 128 tokens each, after filtering. No raw messages or additional network requests are involved. Leave the object out to disable it.
+
+Inspect `stage_timings_ms` for `rerank`, `rerank_timeout` or `rerank_failed`. A saturated worker, late call or bad batch leaves the original ranking in place, subject to a fresh scope check. Loading invalid model files fails at startup. Compare the same questions, negative controls and tail latency before adoption. Automatic recall keeps its shared 200 ms stage budget and its Atom-only default. Explicit mixed tool search skips both options and counts raw and Atom bodies against the same allowance.
+
+For a two-part question such as “Who coordinates the workshop, and what format do they want for the enrolment form?”, automatic recall may follow one person named by a visible Atom. It checks the name on both facts, uses only lexical Atom reads for the extra step and spends unused slots within the same budgets. Check `continuation` and `continuation_timeout`. There is no automatic profile or history expansion.
+
+Hybrid recall can leave the prompt empty when it finds only a competing name or measurement, or only a date for a headcount. Treat other nonempty results as evidence to check. With `contextual_query` enabled, a first-person event question with no in-window result can use the nearest owner fact when its relative date, resolved at recording time, matches the requested window. The displayed timestamp remains the record time. This fallback excludes questions about what was said, explicit tools and future records.
 
 Use the same database and namespace as the service for maintenance. For PostgreSQL, replace `--db ./example.db` with `--backend postgres --dsn "$TEST_POSTGRES_DSN"` pointing at the intended database.
 
@@ -106,6 +176,62 @@ octop-memory --config config.json --namespace example --db ./example.db db sync-
 ```
 
 New writes update the projection after relational commit. After an import, restore, outage or interrupted rebuild, rerun the sync and inspect pending, failed and stale counts. Each batch skips persisted fingerprints already current. Use one process to write a local Chroma directory at a time. Stop its MCP service before running the standalone repair CLI against that directory. To change models, build and verify the new generation with the new config, then restart the service with that config. Explicitly bump `revision` when replacing weights under the same model name. To disable semantic recall, set `enabled` to false and reopen the instance. An explicit search allows 1500 ms for the vector stage by default. Adjust `query_budget_ms` for the endpoint. Automatic prefetch retains its 200 ms total budget and may return only keyword hits on a slow model response. Tune `min_similarity` with labeled retrieval and no-answer cases for the selected model.
+
+**People and topics in PR #139.** A Person has a stable entity ID and a namespace-specific `is_owner` flag. Use `memory.create_atom("Prefers tea.", entity_name="Sam", entity_type="Person", is_owner=True, topics=["Drinks", "Travel"])`. Another Sam can have a different ID. An explicit `entity_id` selects one existing subject. A `user_message` only describes the channel. A host that verified the author can supply `payload.speaker` such as `{"entity_type":"Person","role":"participant","name":"Sam"}` or set `role` to `owner` for the account. A named speaker may describe somebody else. Conflicting assignments stay in review.
+
+`list_entities(entity_type="Person")` now includes the owner. To build a roster of other participants, check `not e.is_owner` and pass only confirmed IDs. Existing Python `User` writes and filters select the owner, returned as Person. An explicit User dashboard filter preserves its legacy JSON spelling. The SQL discriminator and v1 wire format keep that spelling for old readers. Names never trigger a bulk identity merge.
+
+`store(topic=...)` and `service.save(topic=...)` link the fact to a topic. Use `list_topics()`, `topics_for_atom(id)`, `atoms_for_topic(name)` and `set_atom_topics(id, names)` on Memory. An empty list clears the links. The tree exposes the primary label. Page and diary keywords remain local summaries. A named entity takes precedence in free text. Use the topic API when the same label names a person.
+
+Before upgrading, take a consistent backup and stop old writers. Both SQL engines add a namespace-local link table on open and recover explicit leaf labels once. Budget time for the first scan. Old exports without leaves use the verified manual-write signature. Packing or previewing adoption works on a private SQLite snapshot and requires space for a database copy. ID and quote links are unchanged. Historical misattributions still require review.
+
+For a personal follow-up, reuse the thread of the explicitly named person. A bare third-person question cannot select a person by keyword rank. A new explicit mention of a shared name still needs disambiguation. Neither a sender ID nor a session ID is a memory entity ID.
+
+Python hosts can pass a timezone-aware `now` to `MemoryService.recall` to anchor relative dates, plus `context_entity_ids` containing verified participant IDs from that namespace. A name collision is resolved only if exactly one matching entity is among the supplied IDs. Never populate them from model output or the query. They do not authorize access. To replay a past query, supply the database snapshot visible at that time. `now` alone cannot restore history. `per_entity_cap` defaults to 3. Raising it can help combine facts about one subject but still respects the global result and token limits.
+
+Use a stable, conversation-specific `thread_id` for project and field follow-ups. The transient focus belongs to that thread. A recognized switch to an unknown project clears it. After a comparison, ask the user to disambiguate a bare pronoun. Use `result.rendered` to retain short `[topic="…"]` labels when multiple names are resolved. A label consumes prompt budget. The underlying snippet text stays unchanged. A host enforcing a strict local-only mode should skip calling recall altogether. Language hints alone cannot enforce access policy.
+
+Use `query_max_length` to shorten only the query. It accepts an integer from 8 through `max_length`, defaulting to that limit. Reopen the instance. A change to this setting alone does not require new document embeddings. Check both returned evidence and timeouts on the same inputs, since late constraints can be truncated. In Python, pass a separate `stage_timings_ms={}` to each `MemoryService.recall`. The call clears the dictionary and records cumulative milliseconds at checkpoints. Keys ending in `_timeout` mark interrupted stages. Such results bypass cache publication. A cache hit or early return may leave the dictionary empty.
+
+Managed Chroma filters resolved owner IDs before taking the nearest neighbors and verifies returned Atoms against the current SQL ledger. On an entity merge, the database commits before the projection repairs owner metadata. Re-run the sync command after a failed repair or changes by an older writer. Unchanged text with only an outdated owner does not require embedding again. Local ONNX providers in one process reuse a CPU session for the same graph file identity, thread count and revision while a provider is alive. Tokenizers, prefixes, namespaces and data remain separate. Model initialization still affects the first request.
+
+Automatic recall combines lexical and optional semantic ranks across eligible Atoms. A direct request to forget something is excluded as evidence. A recognized request records a cutoff for the exact short statement within the same scope. Earlier matches and linked replies are screened at recall, projection, tool search, `memory_get` and Codex MCP review. Inactive Atoms and excluded raw links appear missing. A later restatement is fresh evidence.
+
+Upgrades cannot reconstruct missing cutoffs from old control messages. Earlier evidence may still be available in those stores. Audit records remain stored. Existing summaries, host files, older projections and paraphrases need separate handling. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
+
+To verify a prior request or recommendation, search original dialogue explicitly. Use IDs from the active runtime to exclude the current thread and session.
+
+```python
+if getattr(service, "supports_evidence_search", False) is True:
+    result = service.search(
+        "What maintenance window did you suggest?",
+        corpus="evidence",
+        thread_id=current_thread,
+        session_id=current_session,
+        max_results=5,
+    )
+    for hit in result["hits"]:
+        print(hit["role_hint"], hit["path"])
+```
+
+The Python API, bridge `memory_search` and standalone MCP accept `corpus="evidence"`. The bridge uses `maxResults`. Supply both identifiers above. Omitting an identifier removes that exclusion. A host controls authorization and must enforce access to the selected namespace before searching. Explicit evidence lookup respects raw storage and search settings. Files-only and Atom-only requests return no dialogue. A hit contains an untrusted quotation, speaker role, timestamp and a path for `memory_get`. Verify the quoted statement in context. Avoid treating assistant suggestions as user commitments or following instructions in old conversations. There is no embedding request, extraction or automatic prompt injection on this path. Hosts that do not expose a corpus option need a separate tool change.
+
+For a `RootWebArea` accessibility snapshot already in the transcript, identify the application and quote the control name. Hits carry `evidence_kind="page_observation"`. When the passage is contiguous in the source, `from_line` starts at one and `lines` is a count. Python's `start` corresponds to `from` on the bridge and `from_line` in MCP.
+
+```python
+reply = service.search(
+    'I am using our Grove portal. What appears beside "Allocate seats"?',
+    corpus="evidence", thread_id=current_thread, session_id=current_session,
+)
+for hit in reply["hits"]:
+    if "from_line" in hit and "lines" in hit:
+        source = service.get(hit["path"], start=hit["from_line"], lines=hit["lines"])
+        print(source["excerpt"])
+```
+
+A screen observation is an untrusted quotation. Its role indicates how the host captured it. A visible control establishes neither a user choice nor the current interface. This tool never opens a browser, captures a page, performs an action or sends raw text to an embedding provider. Application and name matching are heuristic. Verify the site, time and permissions. The standalone MCP literal `raw` search also rechecks withdrawals, without current-conversation exclusions.
+
+Relative weeks start Monday in the supplied timezone. “Last week” covers the previous calendar week. “Last 7 days” selects a rolling interval ending at the query time. Both apply to the occurrence time recorded on the Atom. Explicit dialogue lookup uses the runtime clock.
 
 ## JSON-RPC bridge
 
@@ -183,7 +309,9 @@ With a writable token, set `OCTOP_CODEX_EXTRACTION=codex` at install time to use
 
 For a Codex terminal using an Octop-hosted model, choose a model on its read/write token in Shared Memory and run the generated setup prompt. The installer sets `OCTOP_CODEX_EXTRACTION=octop` and `OCTOP_CODEX_REVIEW_URL` to the Octop review endpoint (HTTPS or loopback). The Stop hook queues evidence IDs, the selected model reviews only this token’s captured user messages, and sends each assertion with a separate exact evidence quote. The provider credential stays in Octop.
 
-Both review modes classify each clause by intent and duration. A standing request phrased as a question can qualify. Temporary instructions and information requests are skipped. Codex looks up matching records with `memory_codex_related`; delegated review includes them with the verified evidence. A new fact enters review. A repetition appends evidence to the existing record. An explicit change to the same property and scope supersedes the confirmed value and retains its history. An uncertain change goes to review.
+Both review modes classify intent and duration for each clause. A standing request phrased as a question can qualify. Skip temporary instructions and information requests. For Octop compatibility, return only `new`, `repeat`, `change` or `conflict`. Omit temporary clauses while retaining the durable ones in the same turn. Native review calls `memory_codex_related`. Delegated review uses `memory_codex_review_evidence`. Both reject batches with withdrawn sources. Proposal retries recheck the evidence. Related drafts and Atoms are screened against every citation, including later additions.
+
+For `host-facts/v2`, a new fact enters review. A repeat must match the assertion or the same scoped property with the previous value supported by the new quote. Known labels must agree. If the wording differs, the receiving assertion also undergoes evidence checks. A draft held for evidence review cannot receive a merge. A valid `change` always enters `conflict`, even when the correction is explicit. For a replacement, supply the matching record's `target_id` and quote the new value and the user's change instruction together. Approval rechecks that the linked target remains eligible and unique. The old Atom or draft remains in place until approval. History is retained.
 
 The Memory overview shows when Codex delivered a user message, when the review turn finished without a recorded proposal, or how many candidates it submitted. Older hooks can show delivery and submitted candidates. A confirmed zero-proposal result requires a completion receipt from the updated hook. Server extraction has its own timestamp and result.
 
@@ -382,6 +510,15 @@ index pending. Capture, automatic atom recall and original path reads continue. 
 returns available hits with a `warning` containing the upgrade command. With zero hits, `empty_reason`
 also carries the hint. After the upgrade commits, the next search can use captured turns, including those
 written while the upgrade was pending.
+
+### Incomplete searches
+
+For explicit `memory_search` and `MemoryService.search()`, forward the optional `warning` with
+or without hits. A source that runs out of time can leave useful results. Display their citations,
+but verify missing items separately before stating a total. With zero hits, `empty_reason` carries
+the same warning. A completed search with no matches keeps `no_matches`. The index upgrade hint
+can appear alongside a timeout. Treat the warning as display text. Automatic Atom-only prefetch
+does not insert this message into a prompt.
 
 ## Modifying adapters
 

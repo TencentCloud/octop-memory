@@ -86,7 +86,11 @@ _DATE_RE = r"\d{4}-\d{2}-\d{2}"
 
 _ATOM_RE = re.compile(rf"^atom/({_ID_RE})\.md$")
 _PAGE_RE = re.compile(rf"^page/({_ID_RE})\.md$")
-_RAW_RE = re.compile(rf"^raw/({_DATE_RE})/({_ID_RE})\.md$")
+# Host-supplied transcript IDs can contain colons or path separators.
+# Preserve older colon-separated references. Encode other opaque IDs as
+# a single reversible UTF-8 segment, distinct from simple identifiers.
+_RAW_ID = rf"{_ID_RE}(?::{_ID_RE})*"
+_RAW_RE = re.compile(rf"^raw/({_DATE_RE})/({_RAW_ID}|~[0-9a-f]+)\.md$")
 _HOST_DAILY_RE = re.compile(rf"^memory/({_DATE_RE})(?:-({_ID_RE}))?\.md$")
 
 
@@ -110,7 +114,13 @@ def parse_path(path: str) -> PathRef:
 
     # Most-specific patterns first.
     if m := _RAW_RE.match(path):
-        return PathRef(kind="raw", raw_path=path, date=m.group(1), id=m.group(2))
+        event_id = m.group(2)
+        if event_id.startswith("~"):
+            try:
+                event_id = bytes.fromhex(event_id[1:]).decode("utf-8")
+            except ValueError as exc:
+                raise PathError("Invalid encoded raw event ID") from exc
+        return PathRef(kind="raw", raw_path=path, date=m.group(1), id=event_id)
     if m := _ATOM_RE.match(path):
         return PathRef(kind="atom", raw_path=path, id=m.group(1))
     if m := _PAGE_RE.match(path):
@@ -164,6 +174,12 @@ def page_to_path(page: EntityPage) -> str:
     return f"page/{page.entity_id}.md"
 
 
+def raw_event_path(date: str, event_id: str) -> str:
+    """Use the same path projection for raw search hits and full events."""
+    segment = event_id if re.fullmatch(_RAW_ID, event_id) else "~" + event_id.encode("utf-8").hex()
+    return f"raw/{date}/{segment}.md"
+
+
 def raw_to_path(event: RawEvent) -> str:
     """Format a :class:`RawEvent` as a virtual path.
 
@@ -171,7 +187,7 @@ def raw_to_path(event: RawEvent) -> str:
     user timezone yet — host_daily files do, but that's the host's job).
     """
     date = event.timestamp.strftime("%Y-%m-%d")
-    return f"raw/{date}/{event.id}.md"
+    return raw_event_path(date, event.id)
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +352,7 @@ __all__ = [
     "excerpt_metadata",
     "page_to_path",
     "parse_path",
+    "raw_event_path",
     "raw_to_path",
     "render_atom_md",
     "render_page_md",

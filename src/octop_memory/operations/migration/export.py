@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO, TypeGuard
 
 from octop_memory.core import Memory
+from octop_memory.domain.identity import legacy_type
 from octop_memory.operations.migration import EXPORT_TABLES, EXPORT_VERSION
 
 if TYPE_CHECKING:
@@ -84,22 +85,37 @@ def _iter_table_rows(memory: Memory, table: str) -> Iterator[dict[str, Any]]:
         # Avoid reusing `row` across branches — mypy strict infers the
         # first loop variable type and rejects later reassignments.
         for cand in memory.list_candidates(limit=10**9):
-            yield _coerce(dataclasses.asdict(cand))
+            # Keep the v1 wire marker so older readers retain the account
+            # role even when they ignore the new boolean fields.
+            candidate_data = dataclasses.asdict(cand)
+            candidate_data["subject_entity_type"] = legacy_type(cand.subject_entity_type, cand.subject_is_owner)
+            yield _coerce(candidate_data)
         return
 
     if table == "atoms":
+        # One lookup for the namespace, including deprecated atoms. Avoid
+        # computing per-topic aggregate counts for each individual atom.
+        links = memory.backend.atom_topic_names()
         for atom in memory.list_atoms(include_deprecated=True, limit=10**9):
-            yield _coerce(dataclasses.asdict(atom))
+            # Explicit links can differ from the original extraction, even
+            # when all topics have been removed. Keep an explicit empty list.
+            atom_row = dataclasses.asdict(atom)
+            atom_row["topics"] = links.get(atom.id, [])
+            yield _coerce(atom_row)
         return
 
     if table == "entities":
         for entity_row in memory.list_entities(limit=10**9):
-            yield _coerce(dataclasses.asdict(entity_row))
+            entity_data = dataclasses.asdict(entity_row)
+            entity_data["entity_type"] = legacy_type(entity_row.entity_type, entity_row.is_owner)
+            yield _coerce(entity_data)
         return
 
     if table == "aliases":
         for alias_row in memory.list_aliases(limit=10**9):
-            yield _coerce(dataclasses.asdict(alias_row))
+            alias_data = dataclasses.asdict(alias_row)
+            alias_data["entity_type"] = legacy_type(alias_row.entity_type, alias_row.is_owner)
+            yield _coerce(alias_data)
         return
 
     if table == "entity_pages":
