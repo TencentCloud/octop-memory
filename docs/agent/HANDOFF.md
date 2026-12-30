@@ -6,6 +6,16 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Candidate field correction (unreleased).** ⚠️ Recall/write path change.
+A whole batch could fail on roles or recommended actions. `pipeline/extractor/`
+clarifies the schema and can retry these fields once within the existing budget.
+All candidates from a field retry require review, even if the model recommends
+promotion. Evidence and identity checks still apply. Both backend tests cover
+recovery, cursor retention on failure and no duplicate writes on service restart.
+An isolated sample of previously rejected sessions parsed successfully, including
+one empty selection. The model did not need the new field retry in this sample.
+Measure downstream answer quality separately before attributing a score change.
+
 **Shared native-host memory (unreleased).** ⚠️ Recall/write path change.
 Antigravity previously registered only MCP tools. Hermes and OpenClaw used independent
 stores. Antigravity now includes turn hooks on first install. Both native plugins

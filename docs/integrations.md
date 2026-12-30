@@ -174,6 +174,9 @@ In Octop, `extract_max_tokens=0` resets the setting. The host owns model routing
 controls and request timeouts. Its adapter can provide model output and context limits.
 Reasoning may consume part of the completion allowance. Explicit length detection permits one
 increase within the retry allowance before bounded splitting. A manual limit never grows.
+When every item in a batch fails validation for an incompatible non-person role
+or an invalid or missing `recommended_action`, one remaining attempt can re-extract
+the batch. Corrected candidates require review, even if the model recommends promotion.
 A failed candidate pass keeps the cursor unchanged. Episode failures occur after that commit.
 Monitor `last_extract_run.budget_retries`, `batch_splits`, `episode_failed` and `failure_reason`.
 Budget adjustments can increase total cost and latency. They cannot guarantee a valid response.

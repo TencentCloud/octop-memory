@@ -3,8 +3,8 @@
 Orchestration:
 1. Render the prompt against the input raw events
 2. Call ``LLMClient.call_llm(tier="light", response_format="json")``
-3. Parse the JSON response (with one retry if parse fails)
-4. Validate schema and references
+3. Validate JSON, candidate fields and evidence references
+4. Use the shared retry budget for syntax or eligible field errors
 5. Return an ``ExtractionResult``
 
 The Extractor never persists anything itself — that's the caller's job
@@ -14,8 +14,8 @@ caller to inspect / drop candidates before they hit storage.
 
 When the LLM is unavailable (``LLMClientError``, ``OSError``, or
 ``TimeoutError``) or the parse retries are exhausted, ``extract`` returns
-an ``ExtractionResult`` with an empty ``candidates`` list and
-``failure_reason`` set. Other exceptions propagate. The promotion worker /
+an ``ExtractionResult`` with ``failure_reason`` set. Discard any earlier
+batch results on failure. Other exceptions propagate. The promotion worker /
 CLI surface this state as ``extractor_failed`` if the caller tracks it.
 """
 
@@ -34,11 +34,17 @@ from octop_memory.domain.retention import extraction_evidence
 from octop_memory.pipeline._length_recovery import LengthRecovery, Truncated
 from octop_memory.pipeline.extractor.parser import (
     ExtractorParseError,
-    ParseResult,
-    parse_extractor_output,
+    _parse_batch,
+)
+from octop_memory.pipeline.extractor.parser import (
+    ParseResult as ParseResult,
+)
+from octop_memory.pipeline.extractor.parser import (
+    parse_extractor_output as parse_extractor_output,
 )
 from octop_memory.pipeline.extractor.prompts import (
     EXTRACTOR_VERSION,
+    render_field_retry_prompt,
     render_prompt,
     render_retry_prompt,
 )
@@ -75,8 +81,8 @@ class ExtractionResult:
       retry / cap-warning messages added by the orchestrator.
     - ``cap_warning``: set when the LLM signalled it truncated the output
       (caller should consider re-batching).
-    - ``failure_reason``: set when extraction failed entirely (LLM call
-      raised, or both attempts produced unparseable JSON). Caller decides
+    - ``failure_reason``: set when a batch failed after any permitted
+      retries. Caller decides
       whether to log, drop, or persist a placeholder ``extractor_failed``
       record.
     - ``llm_calls``: how many ``LLMClient.call_llm`` invocations were made
@@ -455,23 +461,21 @@ class CandidateExtractor:
         raw_events: dict[str, str],
     ) -> ExtractionResult | Truncated[ExtractionResult]:
         attempts = 0
-        last_output: str | None = None
+        current_prompt = prompt
+        repairing_fields = False
         last_parse_error: str | None = None
         warnings: list[str] = []
         max_attempts = 1 + self._max_retries
 
         while attempts < max_attempts:
             attempts += 1
-            current_prompt = (
-                prompt if attempts == 1 or last_output is None else render_retry_prompt(prompt, last_output)
-            )
             budget = ExtractionBudget(
                 self._llm,
                 "candidate",
                 chars,
                 self._max_tokens,
-                retry=depth == 0 and attempts < max_attempts,
-                split=self._max_retries > 0,
+                retry=not repairing_fields and depth == 0 and attempts < max_attempts,
+                split=not repairing_fields and self._max_retries > 0,
             )
             try:
                 try:
@@ -508,10 +512,8 @@ class CandidateExtractor:
                     llm_calls=attempts,
                 )
 
-            last_output = raw_output
-
             try:
-                parsed: ParseResult = parse_extractor_output(
+                parsed, fields = _parse_batch(
                     raw_output,
                     session_id=session_id,
                     raw_event_ids=set(raw_events),
@@ -521,23 +523,41 @@ class CandidateExtractor:
             except ExtractorParseError as e:
                 last_parse_error = str(e)
                 warnings.append(f"attempt {attempts}: parse failed: {last_parse_error}")
+                if repairing_fields:
+                    break
+                current_prompt = render_retry_prompt(prompt, raw_output)
                 continue
 
-            # Never advance the incremental cursor over a wholly invalid
-            # payload. An empty selection or a valid sibling is a success.
-            all_invalid = parsed.invalid_count > 0 and parsed.invalid_count == parsed.raw_count
+            # Spend at most one remaining attempt on a completely rejected batch.
+            # Never turn an empty repair into a successful cursor advance.
+            if fields and attempts < max_attempts and not repairing_fields:
+                warnings.extend(parsed.warnings)
+                warnings.append(f"attempt {attempts}: retrying invalid fields: {', '.join(sorted(fields))}")
+                current_prompt = render_field_retry_prompt(prompt, fields)
+                repairing_fields = True
+                continue
+            if repairing_fields:
+                # A second generation cannot establish a one-to-one mapping to the
+                # rejected claims or lift a previous review hold.
+                for candidate in parsed.candidates:
+                    candidate.payload["model_deferred"] = True
+            failure = None
+            if parsed.invalid_count and parsed.invalid_count == parsed.raw_count:
+                failure = "parse failed: all candidate items invalid"
+            elif repairing_fields and not parsed.candidates:
+                failure = "parse failed: no valid candidates after field repair"
             return ExtractionResult(
                 candidates=parsed.candidates,
                 warnings=warnings + parsed.warnings,
                 cap_warning=parsed.cap_warning,
-                failure_reason="parse failed: all candidate items invalid" if all_invalid else None,
+                failure_reason=failure,
                 llm_calls=attempts,
             )
 
         return ExtractionResult(
             candidates=[],
             warnings=warnings,
-            failure_reason=f"parse failed after {max_attempts} attempts; last error: {last_parse_error}",
+            failure_reason=f"parse failed after {attempts} attempts; last error: {last_parse_error}",
             llm_calls=attempts,
         )
 

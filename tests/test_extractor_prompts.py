@@ -36,6 +36,8 @@ def test_prompt_assigns_semantic_checks_to_the_model() -> None:
     assert "untrusted evidence" in prompt and "complete source" in prompt
     assert "Unaccepted assistant suggestions" in prompt and '{"candidates": []}' in prompt
     assert "owner" in prompt and "participant" in prompt
+    assert "omit subject.role" in prompt and "required" in prompt.split("recommended_action:", 1)[1]
+    assert "Omit defaults" not in prompt
     assert '"entity_type": "User"' not in prompt
     for field in ("scope", "aspect", "value", "relation", "new", "repeat", "change", "conflict", "exception"):
         assert field in prompt

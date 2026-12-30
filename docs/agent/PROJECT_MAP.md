@@ -443,7 +443,17 @@ when output capacity is unknown, or 16,384 with known capacity. A model's smalle
 estimated remaining context always take precedence when supplied. These bounds apply per request.
 
 When all reported output tokens went to reasoning, the built-in handler stops without splitting. On other explicit length stops, a root batch can double its limit once if its retry budget allows.
-Candidate JSON repair and growth share the same retry allowance. A host opting into
+Candidate JSON repair, field correction and growth share the same retry allowance.
+If every returned item fails on a recognized role attached to a non-person entity
+or an invalid or missing `recommended_action`, the extractor can spend one remaining
+attempt on the same input batch. The follow-up prompt contains fixed guidance for the
+failed fields and no rejected output. The response goes through the same validation
+and must yield a candidate. Mark every candidate from this pass as `model_deferred`
+to prevent automatic promotion. This last attempt cannot grow or split. Ordinary empty
+selections, intentional exclusions, valid siblings, invalid evidence references and
+conflicting legacy identities do not trigger field correction.
+
+A host opting into
 `supports_extraction_budget` receives the plan via `extraction_budget`, resolves each actual route,
 calls `plan` with its constraints, reports `success` or `truncated` and charges growth against
 its transport retry limit. Legacy clients receive ordinary integer `max_tokens`. Generic clients

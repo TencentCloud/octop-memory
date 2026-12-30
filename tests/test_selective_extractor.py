@@ -292,6 +292,69 @@ def test_invalid_batch_preserves_the_cursor_without_retrying_or_discarding_good_
     assert len(memory.list_candidates()) == 1
 
 
+@pytest.mark.parametrize("empty_repair", [False, True], ids=["still_invalid", "empty"])
+def test_field_repair_commits_only_after_recovering_a_grounded_candidate(memory: Memory, empty_repair: bool) -> None:
+    raw = memory.add_raw("Studio keeps the original receipts.", event_type="user_message", session_id="records")
+    invalid = _item(raw, subject={"name": "Studio", "entity_type": "Project", "role": "owner"})
+    fixed = _item(raw, recommended_action="needs_review")
+    missing = fixed.copy()
+    del missing["recommended_action"]
+    steps = iter(("invalid", "retry", "missing", "fixed", "episode"))
+    llm = MockLLMClient(
+        key_fn=lambda _: next(steps),
+        responses={
+            "invalid": json.dumps({"candidates": [invalid]}),
+            "retry": json.dumps({"candidates": [] if empty_repair else [invalid]}),
+            "missing": json.dumps({"candidates": [missing]}),
+            "fixed": json.dumps({"candidates": [fixed]}),
+            "episode": '{"episodes":[]}',
+        },
+    )
+    service = MemoryService(memory, llm=llm)
+    failed = service.extract("records", promote=False, regen_pages=False)
+    assert failed["failure_reason"] and failed["llm_calls"] == len(llm.calls) == 2
+    assert not memory.list_candidates() and not memory.get_meta("extracted_ids/v1/records")
+
+    result = service.extract("records", promote=False, regen_pages=False)
+    assert not result["failure_reason"] and result["events_extracted"] == result["candidates"] == 1
+    assert result["llm_calls"] == 3 and result["episodes"]["llm_calls"] == 1
+    assert all(raw.id in call.prompt and raw.content in call.prompt for call in llm.calls[:4])
+    restarted = MemoryService(memory, llm=llm)
+    assert restarted.extract("records", promote=False, regen_pages=False)["events_extracted"] == 0
+    assert len(llm.calls) == 5
+    [candidate] = memory.list_candidates()
+    assert candidate.recommended_action == "needs_review" and candidate.verbatim_quote == raw.content
+    assert candidate.quote_event_id == raw.id and candidate.raw_event_ids == [raw.id]
+
+
+@pytest.mark.parametrize("field", ["role", "action"])
+def test_field_repair_cannot_authorize_automatic_promotion(memory: Memory, field: str) -> None:
+    raw = memory.add_raw("Studio stores receipts in the archive.", event_type="user_message", session_id="archive")
+    invalid = _item(raw, recommended_action="store")
+    if field == "role":
+        invalid = _item(
+            raw,
+            subject={"name": "Studio", "entity_type": "Project", "role": "owner"},
+            recommended_action="needs_review",
+        )
+    repaired = _item(raw, recommended_action="promote", payload={"model_deferred": False})
+    steps = iter(("invalid", "repaired", "episode"))
+    llm = MockLLMClient(
+        key_fn=lambda _: next(steps),
+        responses={
+            "invalid": json.dumps({"candidates": [invalid]}),
+            "repaired": json.dumps({"candidates": [repaired]}),
+            "episode": '{"episodes":[]}',
+        },
+    )
+    result = MemoryService(memory, llm=llm).extract("archive", promote=True, regen_pages=False)
+    assert not result["failure_reason"] and result["llm_calls"] == len(llm.calls) == 3
+    assert result["promotion"]["needs_review"] == 1 and result["promotion"]["promoted"] == 0
+    [held] = memory.list_candidates()
+    assert held.status == "needs_review" and held.payload["model_deferred"] is True
+    assert evidence_risk(held, raw) == "model_deferred" and not memory.list_atoms()
+
+
 @pytest.mark.parametrize("items", [[], [{"basis": "proposed"}], [{"retention": "temporary"}, {"retention": "private"}]])
 def test_deliberate_skips_are_successful_and_need_no_retry(items: list[dict[str, object]]) -> None:
     result = _extract([_event("A passing thought.")], *items)
