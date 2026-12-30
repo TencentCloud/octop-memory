@@ -144,8 +144,9 @@ def stop_hook(tmp_path):
                 if len(requests) == 1:
                     result = {"isError": True, "content": [{"type": "text", "text": "synthetic Question"}]}
             self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"result": result}).encode())
+            self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": data["id"], "result": result}).encode())
 
     def stop(*, sync=True, **overrides):
         payload = {"hook_event_name": "Stop", "session_id": "session", "transcript_path": str(path), **overrides}

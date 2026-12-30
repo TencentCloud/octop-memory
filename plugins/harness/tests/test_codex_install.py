@@ -177,7 +177,8 @@ def test_stop_requests_one_review_only_with_evidence(codex_install, tmp_path, mo
     mock_fetch.write_text(
         "globalThis.fetch = async (_url, init) => {"
         "require('node:fs').appendFileSync(process.env.TEST_RECEIPTS, init.body + '\\n');"
-        "return new Response(JSON.stringify({result:{structuredContent:{accepted:0}}})); };"
+        "return Response.json({jsonrpc:'2.0', id:JSON.parse(init.body).id, "
+        "result:{structuredContent:{accepted:0}}}); };"
     )
 
     def stop(active, evidence):

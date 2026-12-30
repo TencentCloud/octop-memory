@@ -53,7 +53,8 @@ def recall(tmp_path):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            self.wfile.write(f"event: message\ndata: {json.dumps(reply)}\n\n".encode())
+            response = {"jsonrpc": "2.0", "id": data["id"], **reply}
+            self.wfile.write(f"event: message\ndata: {json.dumps(response)}\n\n".encode())
 
     def run(host="codebuddy", *, endpoint="/mcp/", limit=None, **event):
         for name, content in json.loads(installer._host_manifest(host)).items():
