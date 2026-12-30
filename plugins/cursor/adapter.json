@@ -1,0 +1,15 @@
+{
+  "id": "cursor",
+  "label": "Cursor",
+  "installer": "terminal",
+  "transport": "http-mcp",
+  "before_turn": "beforeSubmitPrompt",
+  "after_turn": "stop",
+  "extraction": "server",
+  "menu": 5,
+  "hooks_dir": "~/.cursor/hooks",
+  "scripts": [
+    "cursor/stop-capture.mjs",
+    "cursor/user-prompt-recall.mjs"
+  ]
+}

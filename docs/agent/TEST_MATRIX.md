@@ -56,7 +56,7 @@ credential isolation, draft versus published choices, version acknowledgements a
 | Hybrid admission and optional pair scoring | Run `uv run pytest -q -rs tests/test_semantic_admission.py tests/test_recall_quality.py tests/test_recall_router_cache_timeout.py` on both backends. Include withdrawn identifiers, topic and owner changes during inference, manual evidence, mixed tool budgets, repeated citations, expired deadlines and malformed pair scores. Verify lexical-only, managed, contextual and reranked modes against identical histories, floors and per-owner caps. Inspect stage failures and compare displayed sources and negative cases. Check the actual host version and accepted configuration separately. |
 | Complementary evidence and ownership | Run `uv run pytest -q -rs tests/test_recall_followup_evidence.py tests/test_recall_reported_events.py tests/test_recall_inference_updates.py tests/test_recall_quality.py tests/test_semantic_admission.py` with SQLite and isolated PostgreSQL. Include namesakes, field ownership, wrong events, rival values, deadlines and partial evidence. Pair questions by history, compare first two slots, full and any coverage, strict support, negative injection, model calls and p50/p95. |
 | Atom-only automatic injection | `uv run pytest tests/test_backend_parity.py -k AtomOnlyRecall -q -rs` with dedicated real PG; verify raw-only/page-only stores inject nothing, atoms remain available, explicit search still returns evidence, bridge atomOnly mode and cache separation. Run `tests/test_hermes_adapter.py`, OpenClaw `npm test`, `npm run typecheck`, and `npm run build` for prefetch/prompt consumers |
-| Extraction / batching / parsing | `uv run pytest tests/test_extraction_rules.py tests/test_extractor.py tests/test_extract_session.py tests/test_extractor_parser.py tests/test_extractor_prompts.py tests/test_bridge_extract.py -q`; verify default budgets, preservation of oversized single events, and stopping after a failed batch |
+| Extraction / batching / parsing | `uv run pytest tests/test_extraction_rules.py tests/test_extractor.py tests/test_extract_session.py tests/test_extractor_parser.py tests/test_extractor_prompts.py tests/test_selective_extractor.py tests/test_bridge_extract.py -q -rs` with dedicated PostgreSQL. Check both languages in the prompt example through parsing and Atom search terms. Check field correction and review holds on both stores, disabled retries, mixed validity, untrusted references, empty repairs, shared truncation budgets and stopping after a failed batch. |
 | Output truncation | `uv run pytest tests/test_llm_openai_compat.py tests/test_reasoning_policy.py tests/test_extraction_budget.py tests/test_extractor.py tests/test_episode.py tests/test_extract_cursor_failure_retry.py tests/test_extract_session.py tests/test_migration_backfill.py -q -rs` with a dedicated `TEST_POSTGRES_DSN`. Verify task defaults, override isolation, reasoning-only termination and cursor retry, adaptive P95 isolation, explicit and context caps, zero retries, HTTP 200/502 length, ordered and lossless splits, retry bounds, failed sibling rollback, backfill retry after a later batch fails, and no duplicate writes on a fresh runtime. |
 | Durable cursor / atomic commit / retry | `uv run pytest tests/test_extract_cursor_persistence.py tests/test_extract_cursor_failure_retry.py -q -rs`; the latter shares SQLite/real-PG assertions for first/second candidate write failure, cursor failure, rollback, same-process/reopen retry, and no duplicates after normal commit |
 | Candidate evidence and conflict review | Run `uv run pytest tests/test_evidence_guard.py tests/test_evidence_values.py tests/test_account_reconciliation.py tests/test_extractor*.py tests/test_extraction_rules.py tests/test_proposal_relations.py tests/test_promotion*.py tests/test_backend_parity.py::TestPromotionMetering -q -rs` with a dedicated `TEST_POSTGRES_DSN`. Verify legacy payloads, long quotes, single typed values, model deferral and call accounting. Check labelled and unlabelled repeats, abstention, approval without a target and revalidation of a unique replacement target. |
@@ -65,6 +65,8 @@ credential isolation, draft versus published choices, version acknowledgements a
 | Promotion metering | With dedicated PostgreSQL run `uv run pytest tests/test_backend_parity.py::TestPromotionMetering tests/test_promotion_llm_hook.py tests/test_service.py -q -rs`. Verify mixed batches on both backends, invalid replies, client failure and a second extraction with no new events. |
 | Promotion | `uv run pytest tests/test_promotion.py tests/test_promotion_fallback.py tests/test_promotion_llm_hook.py tests/test_promotion_tree_alignment.py -q` |
 | Hermes configuration / provider contract | `uv run pytest tests/test_hermes_adapter.py tests/test_hermes_contract.py tests/test_hermes_install.py -q`. Set `HERMES_SOURCE` to a real Hermes checkout and run `uv run pytest tests/test_hermes_e2e.py -q -rs` to verify the provider against the host base class. Explicit tools find and read a captured turn. Prefetch stays empty until a matching atom is stored, then returns its path and assertion. |
+| Host adapter compatibility | Run `uv run pytest tests/test_host_adapters.py plugins/harness/tests -q` with Node, the Hermes suites with HERMES_SOURCE and the OpenClaw plugin build, typecheck and tests. Build both Python distributions from checkout and sdist. In isolated homes install from a legacy wheel, upgrade and uninstall with both interfaces. Compare global and project registration, preservation of unrelated files, token handling and menu slots. Check Wally ZIP contents and use a separate service UID when deploying on shared volumes. |
+| CodeBuddy and Wally Open server mode | Run `uv run pytest tests/test_server.py tests/test_wally_capture.py plugins/harness/tests -q` with Node and both MCP backends. Test the installed hooks and Wally ZIP in new and resumed sessions. Check original message pairs, retry, delayed completion, mode and token changes, owner isolation, disablement and service outage. Verify one candidate, no injection before review, read/write cannot promote, separate approval and cross-client Atom recall without reinjection into raw evidence. Record Wally's database separately. |
 | Terminal client installer | `uv run pytest plugins/harness/tests -q` covers ingest batching, offset advance, credential-free scripts, and Codex tool registration, hook order on reinstall, read-only capture, extraction-mode selection, and cleanup. The standalone server suite checks fact batches, separate assertions and exact quotes, atomic rejection, legacy proposals, token ownership, retries, caller-bound Stop receipts, late or repeated completions, and candidate-only visibility on SQLite and PostgreSQL. For a Codex smoke test, check the originating chat’s tool catalog after install and after reload. In Codex extraction mode, check that a silent review can submit a candidate or skip while the dashboard receives its completion receipt. Real Windows and DSH runs are separate |
 | Runtime-error isolation / historical governance | `uv run pytest tests/test_runtime_error_retention.py tests/test_bridge_server.py tests/test_backend_parity.py -q -rs`; real PG covers structured-only filtering, unknown-source review lists, arbitrary explicit-save wording, absence of intent exceptions, raw fallback, promotion, manual protection, idempotency, rollback |
 | Manual-document governance | `uv run pytest tests/test_manual_documents.py tests/test_backend_parity.py -q -rs`; dedicated-PG `-k ManualDocument` shares SQLite assertions for conflict/replacement candidates, original evidence, raw fallback, snapshots, idempotency, rollback. Unit cases cover invalid/inconclusive evidence, stale adoption, cache invalidation, continuation, and save/extract/promote not blocking on review |
@@ -75,6 +77,8 @@ credential isolation, draft versus published choices, version acknowledgements a
 | Lifecycle GC, Episode-only evidence and legacy tree-leaf repair (SQLite / PostgreSQL) | `uv run pytest tests/test_lifecycle_gc.py tests/test_idle_maintenance.py tests/test_backend_parity.py -k "Gc or gc or idle_maintenance" -q -rs` with dedicated `TEST_POSTGRES_DSN` |
 | EntityPage concurrency / revision migration | `uv run pytest tests/test_core.py tests/test_sqlite.py tests/test_page_regen.py tests/test_entity_page_schema.py tests/test_page_user_notes.py tests/test_page_trigger.py tests/test_backend_parity.py tests/test_postgres.py -q -rs`; set dedicated `TEST_POSTGRES_DSN`. `-k PageRegenerationConcurrency` covers user edits, atom dirtying, concurrent generation/upsert, success/failure orders, equal timestamps, two-connection commits, legacy columns. `-k 'LegacyPageBackend or ConcurrentPageRevisionMigration or PageRevisionBootstrap'` covers old signatures, guarded-call non-degradation, four-connection migration, reopening a migrated PG schema with an active read transaction |
 | Connections / transactions / file descriptors | `uv run pytest tests/test_sqlite.py tests/test_fd_pressure.py tests/test_postgres_pool.py tests/test_backend_parity.py -q -rs`; use dedicated `TEST_POSTGRES_DSN` and confirm PG cases ran |
+| Native remote backends | Run `pytest tests/test_remote_memory.py tests/test_hermes_remote.py tests/test_cli_openclaw.py tests/test_server.py -q -rs` with a dedicated PostgreSQL server. Build and test the TS plugin. Install each native plugin with an isolated home and a distinct token. Verify no database or credential leaks on missing files, no duplicate raw on retries, no cross-space results, server review before cross-host recall and restoration of the local backend. |
+| Antigravity lifecycle | Run `pytest plugins/harness/tests/test_antigravity_capture.py plugins/harness/tests/test_antigravity_install.py`. Test tools-only upgrades, read-only recall, repeated model callbacks, missing or incomplete transcripts, successful Stop and a second conversation. Inspect actual client hook loading separately from fixture replay. |
 | Antigravity MCP registration | Run `pytest plugins/harness/tests/test_antigravity_install.py`. Exercise a real Antigravity client with a read-only token, a paraphrase without a keyword hit, and `memory_get` on the returned Atom path. |
 | Configured embedding projection | Install the Chroma extra and run `tests/test_managed_embeddings.py` with a dedicated `TEST_POSTGRES_DSN`. Run `python -m evals.recall.embedding` with `OCTOP_EMBEDDING_CONFIG` for real Chinese keyword/hybrid, Python and MCP comparisons. |
 | Native-index feasibility | Run `python -m evals.recall.native_indexes` with sqlite-vec and a dedicated `TEST_POSTGRES_DSN` with pgvector enabled. The probe checks actual query plans and top-three IDs on 1,000 synthetic vectors. |
@@ -99,6 +103,43 @@ Codex delegated review is covered by `test_delegated_codex_review_only_reads_the
 
 The manual-document session-context duplicate test, `TestLexicalFieldRecall`, and `TestRecallAdmission` run real backend reads with
 a fixed elapsed clock and synchronous source calls to verify lexical semantics independently of machine load. The timeout cases in `tests/test_recall_router_cache_timeout.py` exercise real deadlines.
+
+## Selective writing and scoped recall (unreleased)
+
+Use a dedicated `TEST_POSTGRES_DSN` and confirm that the PostgreSQL parameters ran.
+These focused checks exercise the library. Test host forwarding and replay separately.
+
+```bash
+uv run pytest -q -rs tests/test_capture_short_replies.py tests/test_capture_restrictions.py \
+  tests/test_selective_extractor.py tests/test_extractor_prompts.py tests/test_extraction_rules.py \
+  tests/test_fact_receipts.py tests/test_fact_coexistence.py \
+  tests/test_conflict_review.py tests/test_conflict_review_cli.py
+uv run pytest -q -rs tests/test_withdrawal_selectors.py tests/test_scoped_withdrawals.py \
+  tests/test_withdrawn_gc.py tests/test_withdrawn_maintenance.py tests/test_withdrawn_migration.py
+uv run pytest -q -rs tests/test_employment.py tests/test_role_versions.py tests/test_schedule.py \
+  tests/test_permission_focus.py tests/test_prompt_boundaries.py tests/test_unassigned_recall.py \
+  tests/test_exact_object_scope.py tests/test_relation_evidence.py tests/test_evidence_coverage.py
+```
+
+- Compare a grounded reply with chatter, interrupted turns and a stricter capture minimum.
+  Check mixed batches, cursor retry, receipt extension and stale approvals. Inspect conflict
+  results for IDs and codes only. Confirm no decision, journal or model call during inspection.
+- Compare a literal first-person typo correction with an ordinary change, a different
+  session, multiple sources, manual approval and Codex. Verify the original event exclusion,
+  separate corrected preference and unchanged administrative history.
+- Withdraw a secondary citation during inference. Repeat after raw purge, Atom cleanup,
+  restart and protected import. Check old paths, page regeneration, roll-ups and replayable
+  IDs. Corrupt a policy record and verify rollback. Keep a second owner as a negative control.
+- Test both sides of an effective date and a one-week exception. Pair public and private
+  requests, opposing permissions and near-identical project identifiers. Verify both
+  retained and added evidence after a timeout or retirement. Count complete answers
+  separately from source hits.
+- Run `uv run --extra chroma pytest tests/test_managed_embeddings.py -q -rs`.
+  Reopen the same collection with `embedding.prompt_fallback_only` omitted, false and
+  true. Reject non-booleans. Count query calls on an eligible lexical hit, a complete
+  miss, an excluded hit and a timeout. Confirm the shared deadline, unchanged explicit
+  MCP and multi-source behavior and unchanged index identity. Measure startup and write
+  costs separately from prompt latency.
 
 ## PostgreSQL and real host environments
 

@@ -16,15 +16,20 @@ from typing import Any, Concatenate
 from octop_memory.domain.datetime import as_utc, parse_datetime_utc
 from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX
 from octop_memory.domain.identity import legacy_type
-from octop_memory.domain.retention import OriginInput, RecallOrigin, origin_policy, withdrawal_receipts
+from octop_memory.domain.retention import OriginInput, RecallOrigin, withdrawal_receipts
 from octop_memory.domain.topics import topic_id
 from octop_memory.storage.backends import (
     _UNSET,
+    LEGACY_BODY_LIMIT,
+    RETENTION_PREFIXES,
     CodexReviewEvidence,
     SearchIndexUpgradeRequired,
     _Unset,
     prompt_exclusion_key,
+    pruned_origin_key,
     purged_references,
+    purged_withdrawals,
+    recall_with_origins,
     reply_exclusions,
 )
 from octop_memory.storage.backends import topics as topic_store
@@ -1061,11 +1066,15 @@ class SqliteMemoryBackend:
 
     def _save_withdrawals(self, events: Sequence[RawEvent]) -> None:
         if receipts := withdrawal_receipts(events):
-            self._conn.executemany(
-                f"INSERT INTO {self._ns}_meta(key,value) VALUES(?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)",
-                receipts,
-            )
+            self.advance_restrictions(receipts)
+
+    def advance_restrictions(self, receipts: list[tuple[str, str]]) -> None:
+        """Caller holds the writer transaction or the raw insert lock."""
+        self._conn.executemany(
+            f"INSERT INTO {self._ns}_meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)",
+            receipts,
+        )
 
     @locked_sqlite_operation
     def claim_capture_keys(
@@ -1198,7 +1207,7 @@ class SqliteMemoryBackend:
         """GC: delete events with ``timestamp < before``. Returns rows deleted."""
         return self._delete_raw_rows("timestamp < ?", (before.isoformat(),))
 
-    def _delete_raw_rows(self, predicate: str, params: Sequence[Any]) -> int:
+    def _delete_raw_rows(self, predicate: str, params: Sequence[Any], *, orphan: bool = False) -> int:
         """Keep reply policy, removal and pruning in one snapshot and transaction."""
         table = f"{self._ns}_raw_events"
 
@@ -1210,30 +1219,52 @@ class SqliteMemoryBackend:
                         WHERE id IN (SELECT value FROM json_each(?))
                           AND (coalesce(session_id,'') <> '' OR coalesce(thread_id,'') <> '')
                     )
-                    SELECT r.id, r.host, r.session_id, r.thread_id, r.event_type FROM scopes p JOIN {table} r
+                    SELECT r.id, r.host, r.session_id, r.thread_id, r.event_type, r.user AS actor,
+                           CASE WHEN json_type(r.payload,'$.turn_id')='text'
+                                THEN trim(json_extract(r.payload,'$.turn_id')) END AS turn_id
+                    FROM scopes p JOIN {table} r
                       ON p.host=r.host AND p.session_id IS r.session_id AND p.thread_id IS r.thread_id
                     WHERE r.event_type IN ('user_message','assistant_message')
                     ORDER BY atom_utc(r.timestamp), r.event_type DESC, r.id""",
                 (json.dumps(ids),),
             )
 
-        with self.transaction():
-            parents = self._conn.execute(
-                f"SELECT id FROM {table} WHERE ({predicate}) AND event_type='user_message'", params
+        def links(keys: list[str]) -> dict[str, str]:
+            return dict(
+                self._conn.execute(
+                    f"SELECT key, value FROM {self._ns}_meta WHERE key IN (SELECT value FROM json_each(?))",
+                    (json.dumps(keys),),
+                )
             )
-            exclusions = reply_exclusions(self, [r["id"] for r in parents], turns)
+
+        with self.transaction():
+            victims = dict(self._conn.execute(f"SELECT id,event_type FROM {table} WHERE {predicate}", params))
+            cited: set[str] = set()
+            if victims and not orphan:
+                cited = purged_references(
+                    self._conn.execute(
+                        f"""SELECT quote_event_id,raw_event_ids FROM {self._ns}_atoms
+                        UNION ALL SELECT quote_event_id,raw_event_ids FROM {self._ns}_candidates
+                        UNION ALL SELECT quote_event_id,raw_event_ids FROM {self._ns}_episodes"""
+                    )
+                ).intersection(victims)
+            exclusions = reply_exclusions(self, victims, cited, turns, self.get_raw_events_by_ids, links)
             if exclusions:
                 self._conn.executemany(
                     f"INSERT INTO {self._ns}_meta(key,value) VALUES (?,?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE excluded.value <> '1'",
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE excluded.value = 'withdrawn'",
                     exclusions.items(),
                 )
             deleted = self._conn.execute(f"DELETE FROM {table} WHERE {predicate} RETURNING id", params)
             while batch := deleted.fetchmany(512):
-                self._conn.execute(
-                    f"DELETE FROM {self._ns}_meta WHERE key IN (SELECT value FROM json_each(?))",
-                    (json.dumps([prompt_exclusion_key(r["id"]) for r in batch]),),
+                keys = [prompt_exclusion_key(r["id"]) for r in batch]
+                keys.extend(pruned_origin_key(r["id"]) for r in batch if r["id"] not in cited)
+                cleared = self._conn.execute(
+                    f"DELETE FROM {self._ns}_meta WHERE key IN (SELECT value FROM json_each(?)) RETURNING key,value",
+                    (json.dumps(keys),),
                 )
+                if markers := purged_withdrawals(cleared):
+                    self._conn.executemany(f"INSERT OR IGNORE INTO {self._ns}_meta(key,value) VALUES (?,?)", markers)
             return int(deleted.rowcount)
 
     # ------------------------------------------------------------------
@@ -1676,6 +1707,20 @@ class SqliteMemoryBackend:
         return {row["id"]: self._row_to_atom(row) for row in rows}
 
     @locked_sqlite_operation
+    def uncontested_sources(self, events: list[str], candidates: list[str]) -> bool:
+        """A source used by any other draft or retained hold needs review."""
+        refs = json.dumps(events)
+        found = self._conn.execute(
+            f"""SELECT 1 FROM {self._ns}_candidates c
+                WHERE c.id NOT IN (SELECT value FROM json_each(?))
+                AND (c.quote_event_id IN (SELECT value FROM json_each(?)) OR EXISTS (
+                    SELECT 1 FROM json_each(c.raw_event_ids) WHERE value IN (SELECT value FROM json_each(?))
+                )) LIMIT 1""",
+            (json.dumps(candidates), refs, refs),
+        ).fetchone()
+        return not found and not any(self.get_meta(prompt_exclusion_key(eid)) for eid in events)
+
+    @locked_sqlite_operation
     def blocked_evidence_ids(self, event_ids: Sequence[str]) -> set[str]:
         """Return only matching source IDs, including non-primary references."""
         by_key = {prompt_exclusion_key(event_id): event_id for event_id in event_ids}
@@ -1698,15 +1743,23 @@ class SqliteMemoryBackend:
         prior = "CASE WHEN substr(p.timestamp,-6)='+00:00' THEN p.timestamp ELSE atom_utc(p.timestamp) END"
         reply = "CASE WHEN substr(r.timestamp,-6)='+00:00' THEN r.timestamp ELSE atom_utc(r.timestamp) END"
         rows = self._conn.execute(
-            f"""SELECT r.id, (SELECT p.id FROM {table} p
-                    WHERE p.session_id IS r.session_id AND p.thread_id IS r.thread_id
-                      AND p.host=r.host AND p.event_type='user_message'
-                      AND {prior} <= {reply}
-                    ORDER BY {prior} DESC, p.id DESC LIMIT 1) AS parent
-                FROM {table} r WHERE r.id IN (SELECT value FROM json_each(?))
+            f"""SELECT r.id, (SELECT id FROM (
+                        SELECT p.id, {prior} AS stamp,
+                               CASE WHEN json_type(p.payload,'$.turn_id')='text'
+                                    THEN nullif(trim(json_extract(p.payload,'$.turn_id')),'') END AS parent_turn,
+                               CASE WHEN json_type(r.payload,'$.turn_id')='text'
+                                    THEN nullif(trim(json_extract(r.payload,'$.turn_id')),'') END AS reply_turn
+                        FROM {table} p
+                        WHERE p.session_id IS r.session_id AND p.thread_id IS r.thread_id
+                          AND p.host=r.host AND p.event_type='user_message'
+                          AND (p.user=r.user OR nullif(p.user,'') IS NULL OR nullif(r.user,'') IS NULL)
+                          AND {prior} <= {reply}
+                    ) pairs ORDER BY coalesce(parent_turn=reply_turn,0) DESC, stamp DESC, id DESC LIMIT 1) AS parent
+                FROM json_each(?) req JOIN {table} r ON r.id=req.key
+                WHERE NOT EXISTS (SELECT 1 FROM {self._ns}_meta m WHERE m.key=req.value)
                     AND r.event_type='assistant_message'
                     AND (coalesce(r.session_id,'') <> '' OR coalesce(r.thread_id,'') <> '')""",
-            (json.dumps(list(reply_ids)),),
+            (json.dumps({eid: pruned_origin_key(eid) for eid in reply_ids}),),
         )
         return {r["id"]: r["parent"] for r in rows if r["parent"]}
 
@@ -1722,13 +1775,31 @@ class SqliteMemoryBackend:
                 )
             )
 
+        def guarded_texts(ids: list[str], legacy: list[str]) -> dict[str, str]:
+            return dict(
+                self._conn.execute(
+                    f"""SELECT id,substr(content,1,?) FROM {self._ns}_raw_events
+                        WHERE event_type='user_message' AND id IN (SELECT value FROM json_each(?))
+                        AND ((id IN (SELECT value FROM json_each(?))
+                              AND EXISTS (SELECT 1 FROM {self._ns}_meta WHERE key GLOB 'withdrawal/field/v1/*'))
+                             OR instr(content,'私人原因') OR instr(content,'私密原因')
+                             OR instr(content,'隐私原因') OR instr(content,'保密原因')
+                             OR content LIKE '%private reason%')""",
+                    (LEGACY_BODY_LIMIT + 1, json.dumps(ids), json.dumps(legacy)),
+                )
+            )
+
         rows = self._conn.execute(
             "SELECT id,host,user,session_id,thread_id,timestamp,event_type,CASE WHEN event_type='user_message' "
-            "THEN substr(content,1,513) ELSE '' END AS hint "
+            "THEN substr(content,1,513) ELSE '' END AS hint, "
+            "CASE WHEN event_type='user_message' AND json_type(payload,'$.speaker')='object' "
+            "THEN json_extract(payload, '$.speaker') END AS speaker, "
+            "json_type(payload,'$.private_detail_omitted')='true' AS omitted "
             f"FROM {self._ns}_raw_events WHERE id IN (SELECT value FROM json_each(?))",
             (json.dumps(list(event_ids)),),
         )
-        return origin_policy(
+        return recall_with_origins(
+            event_ids,
             (
                 OriginInput(
                     r["id"],
@@ -1739,10 +1810,13 @@ class SqliteMemoryBackend:
                     parse_datetime_utc(r["timestamp"]),
                     r["hint"],
                     r["event_type"],
+                    json.loads(r["speaker"]) if r["speaker"] else None,
+                    bool(r["omitted"]),
                 )
                 for r in rows
             ),
             lookup,
+            guarded_texts,
         )
 
     @locked_sqlite_operation
@@ -2709,13 +2783,30 @@ class SqliteMemoryBackend:
         with self.transaction():
             return self._delete_with_evidence(f"DELETE FROM {ns}_candidates WHERE id IN ({subquery})", params)
 
-    def _delete_with_evidence(self, sql: str, params: Sequence[Any]) -> int:
+    def _delete_with_evidence(self, sql: str, params: Sequence[Any], *, atoms: bool = False) -> int:
         """A purged rejection or retirement must not accidentally enable a raw quotation."""
-        deleted = self._conn.execute(sql + " RETURNING raw_event_ids, quote_event_id", params)
+        returning = " RETURNING raw_event_ids, quote_event_id" + (", entity_id" if atoms else "")
+        deleted = self._conn.execute(sql + returning, params)
+        if atoms:
+            rows = deleted.fetchall()
+            refs = purged_references(rows)
+            # Without a page snapshot, removing the last trace of a retired
+            # contributor invalidates the legacy page's provenance.
+            if rows:
+                self._conn.execute(
+                    f"""UPDATE {self._ns}_entity_pages AS p
+                        SET dirty=1, mutation_version=mutation_version+1, updated_at=?
+                        WHERE entity_id IN (SELECT value FROM json_each(?))
+                          AND NOT EXISTS (SELECT 1 FROM {self._ns}_meta
+                                          WHERE key='page_sources/v1/' || p.entity_id AND value <> '')""",
+                    (datetime.now(UTC).isoformat(), json.dumps(sorted({row["entity_id"] for row in rows}))),
+                )
+        else:
+            refs = purged_references(deleted)
         self._conn.executemany(
             f"INSERT OR IGNORE INTO {self._ns}_meta(key, value) SELECT ?, '1' "
             f"WHERE EXISTS (SELECT 1 FROM {self._ns}_raw_events WHERE id=?)",
-            [(prompt_exclusion_key(eid), eid) for eid in purged_references(deleted)],
+            [(prompt_exclusion_key(eid), eid) for eid in refs],
         )
         return int(deleted.rowcount)
 
@@ -2746,7 +2837,7 @@ class SqliteMemoryBackend:
             self._conn.execute(
                 f"DELETE FROM {ns}_memory_nodes WHERE level = 'leaf' AND atom_id IN ({subquery})", params
             )
-            return self._delete_with_evidence(f"DELETE FROM {ns}_atoms WHERE id IN ({subquery})", params)
+            return self._delete_with_evidence(f"DELETE FROM {ns}_atoms WHERE id IN ({subquery})", params, atoms=True)
 
     @locked_sqlite_operation
     def delete_stale_atom_leaves(self, *, limit: int, dry_run: bool = False) -> int:
@@ -2805,7 +2896,25 @@ class SqliteMemoryBackend:
         params = (cutoff_iso, limit)
         if dry_run:
             return int(self._conn.execute(f"SELECT COUNT(*) FROM ({victims})", params).fetchone()[0])
-        return self._delete_raw_rows(f"id IN ({victims})", params)
+        return self._delete_raw_rows(f"id IN ({victims})", params, orphan=True)
+
+    @locked_sqlite_operation
+    def role_cutoffs(self, keys: list[str]) -> dict[str, str]:
+        return dict(
+            self._conn.execute(
+                f"SELECT key,value FROM {self._ns}_meta WHERE key IN (SELECT value FROM json_each(?))",
+                (json.dumps(keys),),
+            )
+        )
+
+    @locked_sqlite_operation
+    def migration_receipts(self) -> dict[str, str]:
+        """Read only this namespace's retention families, never general host metadata."""
+        return {
+            row["key"]: row["value"]
+            for prefix in RETENTION_PREFIXES
+            for row in self._conn.execute(f"SELECT key,value FROM {self._ns}_meta WHERE key GLOB ?", (prefix + "*",))
+        }
 
     @locked_sqlite_operation
     def get_meta(self, key: str) -> str | None:

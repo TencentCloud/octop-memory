@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -93,21 +92,6 @@ def _out(capsys) -> dict:
     return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
 
 
-def test_events_are_batched_with_stable_session_and_eof(monkeypatch, tmp_path, capsys):
-    path = _transcript(tmp_path, 401)
-    _code, calls = _run(monkeypatch, tmp_path, _line_parser(), path, responses=[_ok(), _ok(), _ok()])
-    payload = _out(capsys)
-
-    assert payload["ok"] is True
-    assert payload["batches"] == 3
-    assert [len(call["events"]) for call in calls] == [200, 200, 1]
-    assert payload["offset"] == path.stat().st_size
-    assert {call["session_id"] for call in calls} == {"sess-1"}
-    # Absolute-position keys: unique across batches.
-    keys = [event["payload"]["src_key"] for call in calls for event in call["events"]]
-    assert len(keys) == len(set(keys)) == 401
-
-
 @pytest.fixture
 def capture_server():
     requests = []
@@ -139,7 +123,9 @@ def capture_server():
 
 @pytest.mark.parametrize("case", ["missing", "empty", "partial", "invalid", "installed", "token_without_url"])
 @pytest.mark.parametrize("token_header", ["Authorization", "X-Memory-Token"])
-def test_node_capture_keeps_file_or_environment_connection_together(tmp_path, capture_server, case, token_header):
+def test_node_capture_keeps_file_or_environment_connection_together(
+    tmp_path, monkeypatch, capture_server, case, token_header
+):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required for the terminal hook transport")
@@ -172,14 +158,12 @@ def test_node_capture_keeps_file_or_environment_connection_together(tmp_path, ca
         + "\n",
         encoding="utf-8",
     )
-    env = {
-        **os.environ,
-        "OCTOP_MEMORY_MCP_URL": "http://127.0.0.1:1/wrong/" if case == "installed" else endpoint,
-        "OCTOP_MEMORY_MCP_TOKEN": "environment-token",
-        "OCTOP_TOKEN_HEADER": token_header,
-        "OCTOP_PYTHON": sys.executable,
-        "NO_PROXY": "127.0.0.1",
-    }
+    monkeypatch.setenv("OCTOP_MEMORY_MCP_URL", "http://127.0.0.1:1/wrong/" if case == "installed" else endpoint)
+    monkeypatch.setenv("OCTOP_MEMORY_MCP_TOKEN", "environment-token")
+    monkeypatch.setenv("OCTOP_TOKEN_HEADER", token_header)
+    monkeypatch.setenv("OCTOP_PYTHON", sys.executable)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     script = """
         import fs from 'node:fs';
         const client = await import(process.argv[1]);
@@ -193,7 +177,6 @@ def test_node_capture_keeps_file_or_environment_connection_together(tmp_path, ca
     """
     completed = subprocess.run(
         [node, "--input-type=module", "-e", script, (lib_dir / "octop-memory-client.mjs").as_uri(), str(transcript)],
-        env=env,
         check=False,
         capture_output=True,
         text=True,
@@ -223,6 +206,21 @@ def test_node_capture_keeps_file_or_environment_connection_together(tmp_path, ca
     assert len(body["params"]["arguments"]["events"]) == 1
 
 
+def test_events_are_batched_with_stable_session_and_eof(monkeypatch, tmp_path, capsys):
+    path = _transcript(tmp_path, 401)
+    _code, calls = _run(monkeypatch, tmp_path, _line_parser(), path, responses=[_ok(), _ok(), _ok()])
+    payload = _out(capsys)
+
+    assert payload["ok"] is True
+    assert payload["batches"] == 3
+    assert [len(call["events"]) for call in calls] == [200, 200, 1]
+    assert payload["offset"] == path.stat().st_size
+    assert {call["session_id"] for call in calls} == {"sess-1"}
+    # Absolute-position keys: unique across batches.
+    keys = [event["payload"]["src_key"] for call in calls for event in call["events"]]
+    assert len(keys) == len(set(keys)) == 401
+
+
 def test_codex_parser_classifies_native_tool_outputs():
     kinds = ("function_call_output", "local_shell_call_output", "custom_tool_call_output")
     transcript = "\n".join(
@@ -231,7 +229,17 @@ def test_codex_parser_classifies_native_tool_outputs():
     )
     events = octop_ingest._PARSERS["codex"](transcript).events
     assert [(e.event_type, e.payload["role"]) for e in events] == [("tool_result", "tool")] * len(kinds)
-    assert (LIB / "transcript.py").read_bytes() == (PLUGIN_ROOT / "octopmemory_harness" / "transcript.py").read_bytes()
+    sys.path.insert(0, str(PLUGIN_ROOT))
+    try:
+        from octopmemory_harness import archive, transcript
+        from octopmemory_harness.hook_scripts.lib import transcript as shipped
+    finally:
+        sys.path.pop(0)
+    assert transcript._PARSERS is shipped._PARSERS
+    assert transcript.parse_codex_text is shipped.parse_codex_text
+    assert archive._iter_records is shipped._iter_records
+    assert Path(shipped.__file__).resolve() == LIB / "transcript.py"
+    assert set(shipped._PARSERS) == set(octop_ingest._PARSERS)
 
 
 def test_codex_only_requests_evidence_for_the_hook_turn(monkeypatch, tmp_path, capsys):

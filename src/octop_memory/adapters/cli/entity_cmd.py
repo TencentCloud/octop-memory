@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import closing
+from dataclasses import asdict
+from pathlib import Path
 from typing import Any, get_args
 
 import click
@@ -126,11 +129,65 @@ def show_cmd(ctx: click.Context, entity_id: str) -> None:
 
 
 @entity_group.command("dream")
-@click.option("--limit", default=20, type=click.IntRange(min=1))
+@click.option("--limit", default=20, show_default=True, type=click.IntRange(min=1))
+@click.option(
+    "--review-conflicts",
+    is_flag=True,
+    help="Inspect up to 100 recorded conflicts instead of running the entity audit. No models or automatic approval.",
+)
+@click.option(
+    "--candidate-id",
+    "candidate_ids",
+    multiple=True,
+    metavar="ID",
+    help="With --review-conflicts, select a candidate by ID. Repeat up to --limit times. Defaults to recent conflicts.",
+)
 @click.pass_context
-def dream_cmd(ctx: click.Context, limit: int) -> None:
-    """Audit a batch of live atoms. Inspect findings with journal list --action entity_review."""
+def dream_cmd(ctx: click.Context, limit: int, review_conflicts: bool, candidate_ids: tuple[str, ...]) -> None:
+    """Audit live atoms. Inspect findings with journal list --action entity_review.
+
+    Conflict review reports IDs and reason codes only. It does not change
+    candidates, facts, cursors or journal entries. Standard database
+    initialization and migrations still run when opening the store.
+    """
+    if review_conflicts:
+        _inspect_conflicts(ctx, limit, candidate_ids)
+        return
+    if candidate_ids:
+        raise click.UsageError("--candidate-id requires --review-conflicts.")
     from octop_memory.pipeline.lifecycle.dreaming import run_entity_dreaming
 
     scanned = run_entity_dreaming(get_memory(ctx), limit=limit)
     click.echo(json.dumps({"atoms_scanned": scanned}) if ctx.obj.get("output_json") else f"Reviewed {scanned} atoms.")
+
+
+def _inspect_conflicts(ctx: click.Context, limit: int, candidate_ids: tuple[str, ...]) -> None:
+    from octop_memory.pipeline.lifecycle.conflict_review import review_conflicts
+    from octop_memory.storage.driver_errors import REPORTABLE_ERRORS
+
+    if limit > 100:
+        raise click.UsageError("--review-conflicts requires --limit between 1 and 100.")
+    if len(candidate_ids) > limit or any(not key.strip() for key in candidate_ids):
+        raise click.UsageError("Supply at most --limit nonempty candidate IDs.")
+    if ctx.obj["backend"] == "sqlite" and not Path(ctx.obj["db"]).expanduser().is_file():
+        raise click.ClickException("Conflict review requires an existing SQLite database.")
+
+    # Use the normal host configuration without opening an embedding provider or index.
+    try:
+        with (
+            click.Context(ctx.command, parent=ctx, obj={**ctx.obj, "embedding": None}) as review_ctx,
+            closing(get_memory(review_ctx)) as memory,
+        ):
+            rows = review_conflicts(memory, candidate_ids=candidate_ids or None, limit=limit)
+    except REPORTABLE_ERRORS as exc:
+        # Driver and validation errors may contain source text or credentials.
+        raise click.ClickException("Conflict review failed. Check database access and schema compatibility.") from exc
+    if ctx.obj.get("output_json"):
+        click.echo(json.dumps([asdict(row) for row in rows], indent=2))
+        return
+    if not rows:
+        click.echo("No matching conflict candidates.")
+    for row in rows:
+        # Escape control characters in imported identifiers.
+        identifier = json.dumps(row.candidate_id)[1:-1]
+        click.echo(f"{identifier}  {row.verdict}  {row.reason}")

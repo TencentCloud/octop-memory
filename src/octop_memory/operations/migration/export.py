@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, TextIO, TypeGuard
 
 from octop_memory.core import Memory
 from octop_memory.domain.identity import legacy_type
-from octop_memory.operations.migration import EXPORT_TABLES, EXPORT_VERSION
+from octop_memory.operations.migration import EXPORT_TABLES, EXPORT_VERSION, protection
 
 if TYPE_CHECKING:
     from octop_memory.storage.backends.postgres import PostgresMemoryBackend
@@ -252,8 +252,11 @@ def _open_output(path: Path, *, gzip_compress: bool) -> Iterator[TextIO]:
             yield fp
 
 
-def _write_record(fp: TextIO, table: str, data: Any) -> None:
-    fp.write(json.dumps({"v": EXPORT_VERSION, "table": table, "data": data}, ensure_ascii=False))
+def _write_record(fp: TextIO, table: str, data: Any, *, version: int) -> None:
+    record = json.dumps({"v": version, "table": table, "data": data}, ensure_ascii=False)
+    if table == "__header__" and len(record.encode()) > protection.HEADER_LIMIT:
+        raise ValueError("migration header too large")
+    fp.write(record)
     fp.write("\n")
 
 
@@ -283,7 +286,14 @@ def export_namespace(
     silently produce empty dumps.
     """
     out = Path(out_path).expanduser()
+    if any(table not in EXPORT_TABLES for table in tables):
+        raise ValueError("unknown export table")
+    policy = protection.snapshot(memory)
+    version = protection.PROTECTED_VERSION if policy else EXPORT_VERSION
     summary = ExportSummary(namespace=memory.namespace, out_path=out, counts={t: 0 for t in tables})
+    if policy:
+        protection.require_sources(tables)
+        summary.counts[protection.RECEIPTS] = len(policy)
 
     with _open_output(out, gzip_compress=gzip_compress) as fp:
         # Header first so partial writes are still self-identifying.
@@ -291,19 +301,29 @@ def export_namespace(
             fp,
             "__header__",
             {
-                "version": EXPORT_VERSION,
+                "version": version,
                 "tool_version": _TOOL_VERSION,
                 "namespace": memory.namespace,
                 "created_at": summary.started_at.isoformat(),
                 "tables": list(tables),
+                **(
+                    {"retention_count": len(policy), "retention_sha256": protection.fingerprint(policy)}
+                    if policy
+                    else {}
+                ),
             },
+            version=version,
         )
+        for key, value in policy.items():
+            _write_record(fp, protection.RECEIPTS, {"key": key, "value": value}, version=version)
 
         for table in tables:
             for row in _iter_table_rows(memory, table):
-                _write_record(fp, table, row)
+                _write_record(fp, table, row, version=version)
                 summary.counts[table] += 1
 
+        if protection.snapshot(memory) != policy:
+            raise ValueError("retention policy changed during export; discard the file and retry")
         summary.finished_at = datetime.now(UTC)
         _write_record(
             fp,
@@ -313,6 +333,7 @@ def export_namespace(
                 "counts": summary.counts,
                 "total_rows": summary.total_rows,
             },
+            version=version,
         )
 
     return summary

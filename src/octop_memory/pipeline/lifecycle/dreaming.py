@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
+from octop_memory.domain.retention import eligible_history, eligible_origins
 from octop_memory.types import JournalEntry
 
 if TYPE_CHECKING:
@@ -51,9 +52,12 @@ def run_entity_dreaming(memory: Memory, *, limit: int = 20) -> int:
     with memory.backend.transaction():
         cursor = memory.get_meta(_CURSOR) or ""
         atoms = memory.backend.scan_live_atoms(cursor, limit=limit)
+        # Keep the cursor on the physical scan. A page of entirely withdrawn
+        # evidence must not strand the reviewer before the next live fact.
+        allowed = eligible_origins(memory.backend, atoms)
         neighbors: dict[str, list[str]] = {}
         for atom in atoms:
-            if atom.entity_id == UNASSIGNED_ENTITY_ID:
+            if atom.id not in allowed or atom.entity_id == UNASSIGNED_ENTITY_ID:
                 continue
             entity = memory.get_entity(atom.entity_id)
             if entity is None:
@@ -81,7 +85,11 @@ def run_entity_dreaming(memory: Memory, *, limit: int = 20) -> int:
             if raw is None or raw.event_type not in ("user_message", "manual"):
                 continue
             match = _ALIAS_DECLARATION.fullmatch(normalize_alias(raw.content))
-            if match and normalize_alias(match[1]) == normalize_alias(entity.canonical_name):
+            if (
+                match
+                and normalize_alias(match[1]) == normalize_alias(entity.canonical_name)
+                and eligible_history(memory.backend, [raw])
+            ):
                 alias = normalize_alias(match[2])
                 existing = [
                     e
@@ -98,6 +106,9 @@ def run_entity_dreaming(memory: Memory, *, limit: int = 20) -> int:
 
 
 def _record(memory: Memory, atom: AtomCard, reason: str, candidates: list[str], alias: str = "") -> None:
+    # Ownership lookup and alias discovery can outlive the initial scan.
+    if memory.get_atom(atom.id) != atom or atom.id not in eligible_origins(memory.backend, [atom]):
+        return
     details = {
         "reason": reason,
         "related_entity_ids": candidates,

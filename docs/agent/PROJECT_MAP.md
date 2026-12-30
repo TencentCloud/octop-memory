@@ -3,6 +3,9 @@
 Current modules, call chains, and data contracts. Design reasons are in [DECISIONS](DECISIONS.md),
 limitations in [KNOWN_RISKS](KNOWN_RISKS.md), and scoped validation in [TEST_MATRIX](TEST_MATRIX.md).
 
+⚠️ Recall/write path change. Selective extraction, scoped withdrawal, prompt filtering,
+conflict inspection, receipt extension and protected migration are **unreleased**.
+
 ## Entry points and layers
 
 The distribution/CLI is `octop-memory`, Python package `octop_memory`, plugin ID `octopmemory`,
@@ -11,11 +14,15 @@ Public Python imports are `from octop_memory import Memory, MemoryService`.
 
 ```text
 Python host → MemoryService ─────────┐
-Hermes → in-process Bridge ──────────┤
-OpenClaw → stdio Bridge ─────────────┴→ MemoryRuntime → pipeline → Memory
+Local Hermes → Bridge      ──────────┤
+Local OpenClaw → Bridge ─────────────┴→ MemoryRuntime → pipeline → Memory
 CLI → application / operations ──────────────────────────────────┘
                                                      ├→ SQLite / PostgreSQL
                                                      └→ optional VectorIndex
+
+Remote Hermes → RemoteMemory ────────────────────┐
+Remote OpenClaw → stdio RemoteBridge → RemoteMemory → HTTP MCP space → MemoryRuntime
+Antigravity → native hooks + explicit MCP tools ─┘
 ```
 
 `MemoryService.recall()` uses the recall pipeline directly; some CLI operations call Memory/operations directly.
@@ -47,13 +54,47 @@ Paths in this table are relative to `src/octop_memory/`.
 | `operations/migration/`, `operations/migration/portable/` | JSONL export/import, namespace migration, backfill, portable packages |
 | `operations/retention.py` | Historical runtime-error governance, semantic manual-document reconciliation, audit metadata |
 
-Root `plugins/<host>/` contains external adapters: OpenClaw, Hermes, and the terminal client installer in `plugins/harness`. See the [integration guide](../integrations.md).
+### External host adapters
+
+- `adapters/hosts.py` discovers `plugins/<id>/adapter.json` and describes the native
+  before/after callbacks, transport and extraction policy. `adapters/cli/host_cmd.py`
+  dispatches `adapters`, `install`, `uninstall` and `doctor`. Discovery is offline and
+  describes capabilities, independent of activation. See the [integration guide](../integrations.md).
+- Seven terminal adapters own their installation and removal fragments. At render
+  time `plugins/harness/octopmemory_harness/registry.py` reads the same declarations
+  for script files, hook directories, lifecycle events and legacy menu slots.
+  The POSIX and PowerShell launchers embed the same Python programs. Retain
+  `plugins/harness` as the legacy package root and the home of deployed hook payloads.
+  Its `transcript.py` re-exports the standalone parser sent to clients.
+- The main wheel bundles installation resources under `adapters/_hosts`. It adds no
+  top-level provider package. The terminal wheel carries a private copy of the terminal
+  manifests and fragments. Existing clients keep their own configuration and tokens.
+- WallyAdapter and HermesAdapter expose `before_turn` and `after_turn`. OpenClawAdapter
+  exposes `beforeTurn` and `afterTurn` on its TypeScript plugin. Each host schedules
+  its own work. Local Hermes captures without extracting. Local OpenClaw uses its own
+  model configuration. Remote clients request extraction from the service.
+- `adapters/remote.py` binds a private endpoint and token for the client lifetime.
+  `adapters/bridge/remote.py` limits the remote stdio surface to handshake, search,
+  get and capture. Remote modes never construct local memory or a host file index.
+  Session and thread IDs include source, extraction mode, client binding and host ID.
+  Receipt keys must be stable across retries. Credentials select the remote space.
+  Changing the token starts a fresh session stream, without importing prior messages.
 
 MCP capture normalizes each source key in `domain/capture.py`. After admission and redaction,
 `Memory.capture_raw_batch` commits new raws and unique per-caller/session receipts together.
 On first delivery, an atomic marker guards a streamed backfill of legacy rows. Existing duplicate
 evidence IDs remain readable. Receipts survive raw pruning and database restarts. Low-level
 append and unkeyed native turn capture retain their existing semantics.
+
+Claude Code, Cursor, Codex and CodeBuddy call the shared `beforeTurn` in
+`lib/octop-memory-client.mjs`. Codex and CodeBuddy additionally share
+`lib/prompt-recall.mjs` for Atom-only `UserPromptSubmit` recall. Stop runs `octop_ingest.py` in a background worker.
+`parse_codebuddy_text` reads native JSONL and pairs prompts with completed answers.
+The [Wally extension](../../plugins/wally/README.md) wraps `prepare_harness_message`
+and `cli_turn.start` during the router lifespan. It reads committed, owner-scoped
+messages for capture and releases the host connection before upload. Both clients
+use message keys and `memory_capture(extract=true)` by default. Server extraction
+requires an LLM. Only reviewed, eligible Atoms can enter subsequent prompt recall.
 
 The Codex installer registers a Streamable HTTP MCP server in `config.toml`. Its header helper reads the same
 local credential file as the hooks. Recall includes virtual paths for `memory_get`. Read-only setup exposes
@@ -75,8 +116,9 @@ real-host E2E, and maintenance launchers; deployments are not substitutes for un
 
 Delegated review (`OCTOP_CODEX_EXTRACTION=octop`) queues event IDs for the configured Octop endpoint.
 `memory_codex_review_evidence` checks space, credential, turn and source before disclosing user text.
-Native review gets policy and related records from `memory_codex_related`. Both endpoints reject a
-batch containing withdrawn evidence. `memory_propose` rechecks sources, including on retry.
+Native review gets policy and related records from `memory_codex_related`. In the unreleased
+implementation, `fact_history` can expose a separately authorized instruction from a mixed turn.
+Ineligible source IDs block review. `memory_propose` rechecks sources, including on retry.
 
 `Memory._apply_codex_fact` reconciles `host-facts/v2` within one credential and space. Both SQL
 stores exclude drafts held for evidence review. The service checks every citation before selecting
@@ -92,6 +134,11 @@ Re-read the draft and all citations after acquiring the lock. A repeat returns t
 After inference, discard any decision based on an obsolete review snapshot. Never wait for the model
 while holding the writer lock.
 
+On redelivery, `domain/codex_review.py` and `core.py` check the recorded evidence before
+extending a proposal receipt. A distinct missing property can append a new slot. Relabelling
+an old claim cannot reopen a rejection or replace its value. The added proposal and receipt
+commit together. Missing or incomplete receipts cannot authorize a supplement.
+
 ### Public API responsibilities
 
 | Scenario | Entry and result |
@@ -100,6 +147,7 @@ while holding the writer lock.
 | Basic fact retrieval | `Memory.recall()` → atom-backed tree leaves |
 | Search archived chat messages | `Memory.search()` → conversation-message results |
 | Prompt context | `MemoryService.recall()` / `recall_for_prompt()` → `RecallResult.snippets`, `rendered` |
+| Recheck stored Atom references (unreleased) | `MemoryService.replayable_atom_ids(atom_ids)` returns a subset of live eligible IDs. The host verifies the original message and audience and drops the combined snapshot if any ID fails. |
 | Host search/read tools | `MemoryService.search()` / `get()` → hits / path excerpt; Bridge methods are `memory_search` / `memory_get` |
 | Capture/extract a session | `MemoryService.capture_turn()` / `extract()`; without an LLM, capture/FTS work and extraction returns `failure_reason` |
 | Manual-document review | `reconcile_manual_documents()` explicitly reconciles; `review_new_memory()` is called by a host background worker |
@@ -111,7 +159,41 @@ Tool search retains its multi-source policies and file sources.
 
 ## Memory configuration
 
-Antigravity uses the terminal installer for explicit MCP tools. Global registration uses Streamable HTTP; project registration starts a private stdio relay. The serving process owns embedding configuration for both transports.
+### Shared native-host memory (unreleased)
+
+`octop-memory adapters --json` lists supported `backends`. The CLI installs one
+host at a time. An installation has one credential and one trust boundary. Use
+independent tokens in the same space to share an owner's memory across hosts.
+Use separate installations and spaces for different owners.
+
+| Setting | Behavior and verification |
+|---|---|
+| `install hermes --url` / `install openclaw --url` | Use `OCTOP_MEMORY_TOKEN` once. Require HTTPS or loopback HTTP. Without a URL, first installs stay local and existing mode is preserved. `--local` restores local storage without migrating data. Restart the gateway after changes. Run the matching `doctor` for configuration checks and verify a synthetic turn separately. |
+| Hermes remote connection | `$HERMES_HOME/octopmemory/remote/connection.json` belongs to the service account. The enclosing directory selects remote mode. The provider prefetches Atoms and captures the current pair through `sync_turn`. `capture.extract_on_agent_end` defaults to true remotely. Set false for capture only. Existing provider replacement requires `--force`. |
+| OpenClaw `backend=remote` and `remote_config` | Use a matching npm plugin and Python bridge. `--remote-config` names a private connection file. The remote installer defaults to `hybrid` recall, `agent_end` capture and server extraction. Use `--no-extract` to opt out. Check the owner-private audience, current user message and matching run in `before_prompt_build` / `agent_end`. |
+| Remote policy | `privacy.store_raw_content=false` disables automatic capture. Sensitive text passes through local redaction before network I/O. `recall.raw_policy=never` restricts remote searches to Atoms and denies direct raw paths. A remote request has a 3 s socket timeout for reads or explicit save and 25 s for capture. Server-side LLM and independent review control candidate creation and activation. |
+| Antigravity | New installs use `PreInvocation` and `Stop` plus MCP. Older MCP-only receipts keep their mode. Set `OCTOP_ANTIGRAVITY_MCP_ONLY=0` to opt in, `=1` for tools only, or `OCTOP_ANTIGRAVITY_READ_ONLY=1` with a read token for recall without capture. Reinstall in the same scope. Global MCP uses Streamable HTTP, project MCP a private stdio relay. Verify active hooks, original user step, final answer and a single injection across model calls. |
+
+The serving process owns embedding configuration. Read candidates with an independent
+authorized client and verify `memory_search(corpus="atom")` before and after review.
+For each host distinguish explicit tool results from actual prompt injection.
+
+### CodeBuddy and Wally server mode
+
+- `octop-memory-harness install --terminals codebuddy` installs both hooks. Use
+  `OCTOP_MEMORY_TOKEN` with the MCP URL and optionally `--project`. Restart the
+  client. `OCTOP_RECALL_MAX_RESULTS` accepts a positive integer (default 5).
+  `OCTOP_CAPTURE_SYNC=1` runs Stop synchronously for debugging (default background).
+  Verify `cb:server:` evidence with `memory_raws` and inspect `memory_candidates`.
+- `OCTOP_WALLY_CONFIG` defaults to unset (idle). Set it on Wally Open to a private
+  JSON path with `url`, stable `instance`, and `owners` mapping exact owner names
+  to distinct `space` and `token` values. Top-level booleans `recall` and `extract`
+  both default to true, including for existing files. Use false for both to
+  retain capture only. Restart Wally. Changing extraction mode resets the cursor.
+  Polling runs every two seconds. Look for `wally-harness:` and `wally-codebuddy:`.
+- Use dedicated read/write credentials and a separate reviewer in the same
+  space. Approve a candidate and check a fresh session for Atom recall. Both
+  clients limit automatic search to two seconds. Wally requests up to five hits.
 
 ### Optional embedding configuration
 
@@ -126,6 +208,16 @@ defaults to `OPENAI_API_KEY`. The local Chroma `directory` defaults to `~/.octop
 Reopen instances to apply settings. Inspect or reconcile with `db sync-embeddings`. Both SQL backends
 provide keyset scans and defer projection I/O until the outer transaction commits.
 [Setup and maintenance](../integrations.md#atom-embeddings)
+
+`embedding.prompt_fallback_only` (unreleased, boolean, default `false`) applies to
+automatic Atom recall with managed embeddings and both lexical and vector sources.
+Set it in the same Python, CLI or standalone MCP embedding section and reopen the
+instance. Hosts must forward the setting. When enabled, an eligible lexical candidate
+skips the vector query. Only a complete, empty lexical pass with time remaining can
+retry the existing hybrid search. Both passes share one deadline and prompt budget.
+Explicit MCP searches and multi-source tools keep their usual routing. No index rebuild
+is needed. Provider startup and write-time indexing still run. Check `vector_lexical`
+in `stage_timings_ms` on a lexical hit and compare provider calls on a semantic-only hit.
 
 The same optional section accepts `provider` (default `openai`, also `openai-compatible`, `openai_compatible`, or `onnx`).
 For `onnx`, `model` is a trusted directory with `tokenizer.json` and `onnx/model.onnx` or `model.onnx`.
@@ -199,7 +291,7 @@ LLM settings. The other rows below describe the embedded runtime. Consult the
 | `recall.default_max_results`, `recall.default_corpus` | `5`, `"all"` | Bridge search defaults when a request omits the count or corpus. Python `MemoryService.search()` supplies its own arguments, which default to `5` and `"all"`. |
 | `recall.raw_policy`, `recall.host_files_policy` | `"fallback"`, `"include"` | Multi-source search can use raw events (`never`, `fallback`, `always`) and host files (`off`, `include`, `only`). Automatic prompt recall stays atom-only. |
 | `recall.layer_order` | `["atom", "host_file", "page", "raw"]` | Order result layers before applying the final tool search limit. Hits within a layer keep their relative order. |
-| `capture.include_roles`, `capture.min_message_chars`, `capture.skip_memory_echo` | `["user", "assistant"]`, `12`, `true` | Select eligible roles, set a minimum visible length (CJK-weighted), and skip messages containing recall-injection markers. |
+| `capture.include_roles`, `capture.min_message_chars`, `capture.skip_memory_echo` | `["user", "assistant"]`, `12`, `true` | Select roles, set the CJK-weighted minimum and skip recall echoes. Setting an explicit minimum disables the default short-reply exception described below, even if set to `12`. |
 | `capture.include_tool_calls`, `capture.include_tool_results`, `privacy.store_tool_payloads` | All `false` | Keep tool-call fields, admit tool results, and retain tool payloads respectively. The standalone MCP loads the server capture/privacy sections at startup. Structured `tool_result` takes precedence over legacy payload roles. Capturing tool results also requires `tool` in `include_roles`. |
 | `privacy.redact_secrets`, `privacy.redact_patterns`, `privacy.store_raw_content` | `true`, `[]`, `true` | Apply built-in secret redaction, add regex patterns, and choose whether captured events retain raw text. These affect subsequent captures. |
 | `extraction.reasoning` | `inherit` | Stage preferences or explicit adapter-supported controls. See [host configuration](../integrations.md#extraction-budgets). |
@@ -325,7 +417,19 @@ Absolute event times use aware UTC.
 
 ### Extraction and durable progress
 
-Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v3.0 and Episode v2.1 apply these preferences to new extraction calls. Empty rules preserve the original prompt text.
+Hosts can check `MemoryService.supports_extraction_rules` before forwarding `extraction.keep_rules` and `extraction.skip_rules`. Candidate v3.1 (unreleased) and Episode v2.1 apply these preferences to new extraction calls. Empty rules add no instructions.
+
+Candidate v3.1 checks each claim inside the batch prompt. It asks who spoke and who the
+claim concerns, what confirms it, what changed, how it could help later, how long it applies
+and which standalone assertion preserves the necessary conditions. This adds no per-claim
+model call. The prompt pairs two languages in one batch and asks the model to
+follow each supporting statement for the title, assertion, topics, search phrases
+and promotion reason. Names and code can retain their original spelling.
+The parser omits proposed, temporary and private items independently. Optional
+`basis` values are `stated`, `verified` and `inferred`. Optional `retention` values are
+`durable`, `dated` and `uncertain`. Inferred or uncertain claims, dated preferences
+and dated changes defer to review. `_check_context` also checks the speaker and nearby
+qualifiers. A valid dated Fact can describe an event without changing a standing preference.
 
 `CandidateExtractor` in `pipeline/extractor/__init__.py` has no persistence side effects.
 Defaults split at **100 events** and **20,000 estimated characters**: body length plus 200 characters per event,
@@ -342,7 +446,17 @@ when output capacity is unknown, or 16,384 with known capacity. A model's smalle
 estimated remaining context always take precedence when supplied. These bounds apply per request.
 
 When all reported output tokens went to reasoning, the built-in handler stops without splitting. On other explicit length stops, a root batch can double its limit once if its retry budget allows.
-Candidate JSON repair and growth share the same retry allowance. A host opting into
+Candidate JSON repair, field correction and growth share the same retry allowance.
+If every returned item fails on a recognized role attached to a non-person entity
+or an invalid or missing `recommended_action`, the extractor can spend one remaining
+attempt on the same input batch. The follow-up prompt contains fixed guidance for the
+failed fields and no rejected output. The response goes through the same validation
+and must yield a candidate. Mark every candidate from this pass as `model_deferred`
+to prevent automatic promotion. This last attempt cannot grow or split. Ordinary empty
+selections, intentional exclusions, valid siblings, invalid evidence references and
+conflicting legacy identities do not trigger field correction.
+
+A host opting into
 `supports_extraction_budget` receives the plan via `extraction_budget`, resolves each actual route,
 calls `plan` with its constraints, reports `success` or `truncated` and charges growth against
 its transport retry limit. Legacy clients receive ordinary integer `max_tokens`. Generic clients
@@ -375,7 +489,7 @@ This helper has no incremental cursor. Backfill throttles session starts, not in
 
 Promotion, page regeneration, and Episode extraction follow the candidate/cursor commit, outside that transaction.
 `pipeline/promotion/checks.py` loads cited events and verifies primary quote membership.
-Candidate v3.0 asks the model to judge meaning, time scope and support against the full source.
+Candidate v3.1 asks the model to judge meaning, time scope and support against the full source.
 Keep the standalone assertion separate from its continuous quote. `domain/evidence.py` checks the
 citation and literal proposed value. A parser-generated span and digest can verify longer excerpts
 while the preview stays within 200 characters. For one source, `domain/evidence_values.py` compares
@@ -388,8 +502,20 @@ Candidate payload. Older proposals remain readable without labels. Within one re
 prefer live Atoms with matching scope and aspect, then exact assertions, then similar text.
 Both stores read property labels only while the Atom still matches its originating assertion.
 The text fallback inspects up to 200 active Atoms. Exclude withdrawn targets before choosing.
+In `pipeline/promotion/comparison.py`, distinct objects identified in both assertions
+and quotations can justify coexistence. Changed values and directly opposed choices can
+veto a merge even if the property labels drift. These checks cannot authorize retirement.
 An identical assertion or a supported repeat can merge evidence. Without labels, merging a
 paraphrase requires a second model verdict of `repeat`.
+
+**Unreleased.** `domain/retention.py` exposes `preference_erratum` for a narrow
+first-person correction. Both high-confidence v3.1 Preferences need independent,
+literal, single-source support in the same host, user, session and thread. The user
+must explicitly report a typo and restate what has always applied. Promotion rechecks
+the unique prior value for that property under the writer lock. Only an automatically
+promoted predecessor qualifies. The rule excludes manual and Codex sources. It records
+a durable exclusion for the single original event and adds a separate preference.
+The earlier management record remains available.
 
 The optional light model can compare one eligible pair if identity resolution left the budget
 unused. It can identify independent claims, repetition, a durable change, conflict or exception.
@@ -402,7 +528,8 @@ Promotion `llm_calls` includes attempted identity and pair checks, even on abste
 or handled failure. The extract total includes those attempts.
 A hook invocation can wrap provider retries, so use provider records for billing.
 The cursor certifies candidate extraction, not every downstream stage. Pending candidates can resume through promote.
-Episodes use the same raw input and an independent prompt; their failures are nonfatal enrichment failures.
+Episodes use an independent prompt over eligible history. A fact-only instruction from a
+restricted turn never supplies a diary entry. Episode failures are nonfatal enrichment failures.
 `extract_run` overwrites `last_extract_run` meta only; it does not append journal rows, and the old heartbeat setting no longer controls writes.
 
 ### Manual document governance
@@ -429,25 +556,37 @@ Adoption checks the last reconciliation version; hosts should supply current `ma
 
 ### Withdrawal and speaker provenance
 
-Both backends persist a cutoff in namespace metadata with the raw append for recognized direct user
-withdrawals of up to 512 target characters. `domain/retention.py` uses an opaque key derived from the
-host, author (or anonymous session and thread), and case-folded statement with outer punctuation trimmed.
-A later restatement is eligible. The batch origin read inspects at most 513 characters of each already
-cited user message. It exposes a session ID and a withdrawal flag. It performs no raw search.
-`MemoryRuntime` checks delayed extractions against stored receipts and adjacent turns before filtering
-the pending batch. An incremental assistant reply also rechecks its preceding user turn in the same
-host, session and thread. An already processed parent can be withdrawn in another session before a
-late reply arrives. Cursors still cover skipped turns. The extractor and episode pipeline also screen direct
-controls in their input. No destructive erase or historic receipt backfill occurs.
+**Unreleased.** With default capture settings, `application/short_reply.py` can admit
+a brief answer to the immediately preceding visible question or enumerated proposal.
+Check the conversation, author and speaker roles and a gap of at most one hour. A skipped
+turn breaks adjacency within a delivery. The reply keeps its own text and ID. Extraction
+may reuse the eligible question across a cursor as context. A uniquely identified field
+can follow the reply for later withdrawal. Direct withdrawal requests need no question.
+Explicit length, role and privacy settings still apply.
 
-`citation_controls` and `eligible_history` also resolve the parent of each cited assistant reply.
-The built-in SQL stores restrict these links to one host, thread and session. Automatic recall,
-explicit Atom/raw results, vector projection and `memory_get` on old Atom/raw paths recheck
-applicable source policy. Path rendering rejects inactive Atoms and excluded raw events before
-producing the excerpt or metadata, using the existing missing-path error. This is an agent read
-boundary. Direct archive methods, unrelated pages, host files and backups do not acquire redaction.
+`domain/capture.py` and `domain/disclosure.py` limit recognized private content and
+acknowledgements before indexing. Both stores commit opaque restrictions with capture.
+`domain/retention.py` scopes them to host and user, or session and thread for anonymous
+turns. A typed participant's scope also includes their name and conversation.
+`domain/withdrawals.py` recognizes exact statements and selected object-and-field pairs.
+An exact target can have up to 512 characters. Both SQL stores read a hint of up to
+513 characters per cited user turn. Capture can also record restricted field keys for
+longer messages. A cutoff blocks evidence through the control time. A later restatement
+can qualify unless a persistent field stop applies. A stop filters new content before
+indexing and requires explicit resumption. An ambiguous project request can put a field
+on hold pending clarification.
 
-Candidate v3.0 and `domain/identity.py` separate the speaker, fact subject and namespace account.
+`citation_controls` checks secondary sources and the parents of assistant replies.
+Incremental extraction rechecks parents even across the cursor. A successful pass
+advances the cursor over skipped turns as well.
+On a mixed turn, only an independently grounded instruction may support a fact. The full
+turn stays out of raw history results and Episodes. Automatic recall, tools, vector
+projection and review recheck source eligibility. Retained exclusions continue to block
+purged evidence. Agent path reads use the existing missing-path error for hidden sources.
+Direct archive methods, management views, existing exports and host files retain their
+own access policies. Historical controls without receipts receive no automatic backfill.
+
+Candidate v3.1 and `domain/identity.py` separate the speaker, fact subject and namespace account.
 A host can provide `payload.speaker` with a verified name, Person type and owner or participant role.
 Capture applies privacy filters before prompt projection. `Candidate.subject_is_owner`, `Entity.is_owner`
 and `Alias.is_owner` decode legacy User. The SQL and v1 boundary encodes owner Person as User for older
@@ -500,7 +639,46 @@ SQLite/PG schema 2 adds default-zero revision columns automatically. SQLite chec
 PG checks under the initialization advisory lock and ALTERs only if missing, avoiding no-op DDL exclusive locks.
 Ordinary page apply retains legacy backend signatures; explicit version conditions require a custom backend's conditional parameters and atomic checks.
 
+**Unreleased.** `pipeline/page/regenerator.py` filters sources before prompting and
+rechecks the live inputs at conditional writeback. It records one bounded source list
+per generated page. `eligible_entity_page` checks that list for headline retrieval and
+agent path reads. Legacy summaries need a bounded scan of possible contributors. A dirty
+legacy summary must be regenerated. Model-authored notes cannot become preserved user notes.
+In `pipeline/episode/digest.py`, a daily summary with unverifiable sources forces the
+roll-up to use eligible Episodes. A withdrawal during generation discards the model result.
+
+`entity dream --review-conflicts` invokes `pipeline/lifecycle/conflict_review.py` to
+inspect recent conflicts or repeated `--candidate-id` selections. It returns IDs and
+fixed review codes, with a default limit of 20 and a maximum of 100. It makes no model
+calls or review decisions. The default `entity dream` still journals entity findings.
+`consolidate run` requires compatible author, subject and property evidence. Automatic
+merges require matching normalized assertions and quotes. Paraphrases need an explicitly
+configured hook within its call budget. Each pair in a group must qualify.
+
 ## Recall and reads
+
+**Unreleased prompt selection.** The automatic path keeps its Atom-only default.
+The following checks run inside the existing result, time and token budgets.
+
+- `pipeline/recall/scope.py` checks the requested objects and qualifiers against
+  visible assertions. A routing label, quote or search phrase alone cannot establish
+  a requested value. `focus.py` narrows personal preferences, feedback and as-of queries.
+  `permissions.py` can omit a disjoint action after one actor and action match.
+  Opposing and qualified rules remain eligible. These checks confer no access rights.
+- `router.py`, `employment.py` and `schedule.py` resolve supported questions using
+  the requested local time. An approved, source-verified owner appointment can close the
+  previous term on its effective day via `domain/role_versions.py`. Earlier lookups
+  retain that term. Withdrawing the successor does not reopen it. A weekly exception
+  applies only to the matching routine and week. Ambiguous changes can yield no answer.
+  A narrow direct-save lookup accepts explicit first-person evidence on the unassigned
+  anchor. It cannot turn that anchor into a person or infer an owner from a neighbor.
+- `continuation.py` can follow a verified assignment to a requested detail for the
+  same person and project. `coverage.py` can replace at most one result after the
+  first two with an already ranked lexical Atom from an independent source for the same
+  unique owner. It checks retained and incoming evidence and keeps the original cap.
+- For a recognized request to publish, `domain/disclosure.py` restricts eligible
+  assertions and their sources. A question about a prohibition can still retrieve the
+  rule. The host remains responsible for recipients, authorization and the final answer.
 
 `multi_source._admit_atoms` checks live revisions, scope, manual exclusions and evidence
 eligibility before assigning compact vector ranks. At the default limit of five, a managed
@@ -544,7 +722,7 @@ Explicit history and tool searches retain their timestamp filters.
 
 `pipeline/recall/names.py` resolves the longest known name or alias at each mention using one batched lookup. An ambiguous mention suppresses automatic atom injection unless the caller supplies exactly one matching participant ID. A contextual match restricts candidates to resolved owners. With a unique anchor, `multi_source._gather_atoms` searches the owner's atoms and normally also the global topic index. A full local window matching the scope can end a compact Han query early outside typed field lookups. A global hit owned elsewhere must explicitly mention the requested entity in its assertion or quotation. Reciprocal rank fusion combines both lists before existing reranking and budgeting. A topic without an anchor searches globally. Date restrictions apply before the backend candidate limit.
 
-`pipeline/recall/fields.py` identifies supported combinations of subject and requested value from the residual query. It expands the existing lexical searches and requires a matching value in the assertion. Scoped cross-owner field hits require a reference to the target in the evidence for that value. Candidate v3.0 retains optional `search_phrases` in the candidate payload. Promotion copies bounded phrases into the atom index. Replacing an assertion discards its generated phrases.
+`pipeline/recall/fields.py` identifies supported combinations of subject and requested value from the residual query. It expands the existing lexical searches and requires a matching value in the assertion. Scoped cross-owner field hits require a reference to the target in the evidence for that value. Candidate v3.1 retains optional `search_phrases` in the candidate payload. Promotion copies bounded phrases into the atom index. Replacing an assertion discards its generated phrases.
 
 For automatic recall, `scope.py` checks identifiers, named projects, explicit environment conflicts,
 requested properties and cross-application conflicts in the displayed assertion. `multi_source.py`
@@ -711,5 +889,11 @@ Portable agent discovery defaults to `~/.octop/agents/*/memory.sqlite` and `~/.o
 Use `list_sources(extra_paths=...)` elsewhere; no data moves automatically.
 JSONL export/import and `.hmpkg` handle cross-database/host migration. Checkpoint format maintenance supports SQLite only;
 see [CONTRIBUTING](../../CONTRIBUTING.md#checkpoint-maintenance).
+The unreleased exporter selects JSONL v2 when `operations/migration/protection.py`
+finds supported retention records. Otherwise it keeps v1. Protected streams carry a
+typed allowlist of opaque records including withdrawal controls, reply links, exclusions
+and role end dates. Export derived tables with their required sources. Import checks
+record counts, checksum, identities and footer in one transaction, preserving stricter
+local restrictions. A protected portable package requires `host_rewrite=keep`.
 For old-name configuration/path/schema migration, see the
 [integration guide](../integrations.md#renaming-and-migrating-existing-installations).

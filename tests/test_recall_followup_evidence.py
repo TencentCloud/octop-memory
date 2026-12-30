@@ -15,6 +15,8 @@ from octop_memory.pipeline.recall import recall_for_prompt
 from octop_memory.pipeline.recall.budget import estimate_tokens
 from octop_memory.types import Entity
 
+pytestmark = pytest.mark.usefixtures("deterministic_recall")
+
 QUESTION = "Who arranges transport for Compass, and which file format do they want for the route map?"
 
 
