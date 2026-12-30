@@ -3983,6 +3983,7 @@ class TestIncompleteSearch:
         assert "db upgrade-index" in result["warning"] == result["empty_reason"]
 
 
+@pytest.mark.usefixtures("deterministic_recall")
 class TestRecallQuality:
     """Quality checks across actual SQL FTS, routing, provenance and lifecycle."""
 
