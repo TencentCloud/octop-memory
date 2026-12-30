@@ -422,7 +422,10 @@ Hosts can check `MemoryService.supports_extraction_rules` before forwarding `ext
 Candidate v3.1 checks each claim inside the batch prompt. It asks who spoke and who the
 claim concerns, what confirms it, what changed, how it could help later, how long it applies
 and which standalone assertion preserves the necessary conditions. This adds no per-claim
-model call. The parser omits proposed, temporary and private items independently. Optional
+model call. The prompt pairs two languages in one batch and asks the model to
+follow each supporting statement for the title, assertion, topics, search phrases
+and promotion reason. Names and code can retain their original spelling.
+The parser omits proposed, temporary and private items independently. Optional
 `basis` values are `stated`, `verified` and `inferred`. Optional `retention` values are
 `durable`, `dated` and `uncertain`. Inferred or uncertain claims, dated preferences
 and dated changes defer to review. `_check_context` also checks the speaker and nearby

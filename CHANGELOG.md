@@ -45,6 +45,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Fixed
 
+- Ask the candidate extractor to keep each fact and its search phrases in the language of the supporting statement, including batches with multiple languages. Existing memories stay unchanged.
 - Candidate extraction can retry a batch once when every item has an incompatible subject role or a missing or invalid recommended action. Recovered candidates require review. An unsuccessful retry leaves the extraction cursor unchanged.
 
 - Preserve valid JSON containing nested code fences and keep failed extraction batches retryable. Recheck withdrawn or restricted evidence during approval, consolidation, page regeneration and cleanup.
