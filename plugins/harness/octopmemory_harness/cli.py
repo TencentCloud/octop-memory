@@ -20,7 +20,8 @@ def _run_script(script: str, *, suffix: str, env: dict[str, str]) -> int:
     fd, raw_path = tempfile.mkstemp(prefix="octop-memory-harness-", suffix=suffix)
     path = Path(raw_path)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        # Windows PowerShell 5.1 needs the BOM to read the UTF-8 installer.
+        with os.fdopen(fd, "w", encoding="utf-8-sig" if suffix == ".ps1" else "utf-8") as handle:
             handle.write(script)
         if suffix == ".ps1":
             cmd = [
@@ -33,7 +34,7 @@ def _run_script(script: str, *, suffix: str, env: dict[str, str]) -> int:
             ]
         else:
             cmd = ["sh", str(path)]
-        return subprocess.run(cmd, env=env).returncode
+        return subprocess.run(cmd, env=env, check=False).returncode
     finally:
         path.unlink(missing_ok=True)
 
@@ -41,11 +42,11 @@ def _run_script(script: str, *, suffix: str, env: dict[str, str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="octop-memory-harness",
-        description="把本机终端（Claude Code / Codex / Cursor / Kiro / DSH / Antigravity）接到 octop-memory MCP。",
+        description="为 Claude Code / CodeBuddy CLI / Codex / Cursor / Kiro / DSH / Antigravity 配置 octop-memory。",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    install = sub.add_parser("install", help="安装 hooks 与 MCP 条目")
+    install = sub.add_parser("install", help="安装宿主支持的 hooks 或 MCP 条目")
     install.add_argument(
         "--url",
         required=True,
@@ -54,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     install.add_argument(
         "--token",
         default=None,
-        help="该接入端专用的 MCP token（omcp_…）；也可以先设 OCTOP_MEMORY_TOKEN",
+        help="该接入端专用的 MCP token（omcp_…），也可以先设 OCTOP_MEMORY_TOKEN",
     )
     install.add_argument("--terminals", default=os.environ.get("OCTOP_TERMINALS", ""), help="选择此凭据对应的一个终端")
     install.add_argument("--project", default="", help="只装到某个项目目录（默认全局）")
@@ -72,6 +73,9 @@ def main(argv: list[str] | None = None) -> int:
         token = args.token or env.get("OCTOP_MEMORY_TOKEN", "")
         if not token:
             parser.error("缺少 token：用 --token 或 OCTOP_MEMORY_TOKEN 提供")
+        # CodeBuddy needs the Python that runs this installer. The shell's
+        # python3 may be an older system interpreter and uvx environments expire.
+        env["OCTOP_INSTALLER_PYTHON"] = getattr(sys, "_base_executable", None) or sys.executable
         env["OCTOP_MEMORY_TOKEN"] = token
         env["OCTOP_TERMINALS"] = args.terminals
         env["OCTOP_PROJECT_DIR"] = args.project

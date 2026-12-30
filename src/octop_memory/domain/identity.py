@@ -77,8 +77,12 @@ def account_owner(directory: AccountDirectory, name: str, *, inferred: bool) -> 
 
 def transcript_speaker(event: RawEvent) -> dict[str, str] | None:
     """Expose only a typed host-provided speaker name, never IDs or message text."""
-    speaker = event.payload.get("speaker")
-    if not isinstance(speaker, dict) or event.event_type != "user_message":
+    return speaker_role(event.payload.get("speaker")) if event.event_type == "user_message" else None
+
+
+def speaker_role(speaker: object) -> dict[str, str] | None:
+    """Parse the same typed speaker projection for capture and policy reads."""
+    if not isinstance(speaker, dict):
         return None
     kind, name = speaker.get("entity_type"), speaker.get("name")
     if not isinstance(kind, str) or kind not in ("Person", "User") or not isinstance(name, str) or not name.strip():

@@ -23,15 +23,17 @@ The model is injected as an :class:`~octop_memory.ports.llm.LLMClient`; without 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
 from octop_memory.application.config import MemoryRuntimeConfig
 from octop_memory.application.runtime import MemoryRuntime
 from octop_memory.core import Memory
+from octop_memory.domain.retention import eligible_origins
 from octop_memory.pipeline.recall import DEFAULT_RECALL_LIMIT, RecallResult, recall_with_status
 from octop_memory.pipeline.recall.diversify import DEFAULT_PER_ENTITY_CAP
+from octop_memory.pipeline.recall.suppress import manual_recall_policy
 from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
 from octop_memory.ports.llm import LLMClient
 from octop_memory.types import CandidateType, MemoryNode
@@ -161,6 +163,27 @@ class MemoryService:
             stage_timings_ms=stage_timings_ms,
         )
         return result
+
+    def replayable_atom_ids(self, atom_ids: Sequence[str]) -> frozenset[str]:
+        """Revalidate a host's stored Atom references before replaying a snapshot.
+
+        Returns only live, eligible IDs in this namespace. Never searches for
+        replacements or reads prompt text from the checkpoint. Hosts must
+        still verify the binding to the original message and audience, and
+        omit a combined snapshot if any of its references are unavailable.
+        """
+        if isinstance(atom_ids, (str, bytes)) or not all(isinstance(key, str) and key for key in atom_ids):
+            raise ValueError("atom_ids must contain individual nonempty IDs")
+        if not atom_ids:
+            return frozenset()
+        atoms = self._memory.live_atoms_by_id(tuple(dict.fromkeys(atom_ids)))
+        excluded = set(manual_recall_policy(self._memory).get("demoted_raw_ids", ()))
+        active = [
+            a
+            for a in atoms.values()
+            if not a.superseded_by and excluded.isdisjoint(a.raw_event_ids) and a.quote_event_id not in excluded
+        ]
+        return frozenset(eligible_origins(self._memory.backend, active))
 
     def set_manual_review_scheduler(self, scheduler: Callable[[], None] | None) -> None:
         """Register a non-blocking hook invoked after a fact is stored.

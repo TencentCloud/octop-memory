@@ -11,6 +11,8 @@ Imports a .hmpkg file into a target host. Supports:
 
 from __future__ import annotations
 
+import gzip
+import json
 import logging
 import sys
 import zipfile
@@ -21,7 +23,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 from octop_memory.core import Memory
-from octop_memory.operations.migration import EXPORT_VERSION
+from octop_memory.operations.migration import EXPORT_VERSION, protection
 from octop_memory.operations.migration.import_ import OnConflict, import_namespace
 from octop_memory.operations.migration.portable.models import (
     HOST_KIND_AGENT,
@@ -119,9 +121,6 @@ def _rewrite_host_in_data(
 
     Returns the path of the rewritten temp file.
     """
-    import gzip
-    import json
-
     out_path = tmp_path.with_suffix(".rewritten.jsonl.gz")
     with gzip.open(out_path, "wt", encoding="utf-8") as out_fp:
         for raw_line in data_stream:
@@ -130,6 +129,8 @@ def _rewrite_host_in_data(
                 continue
             try:
                 record = json.loads(line)
+                if record.get("v") == protection.PROTECTED_VERSION:
+                    raise ValueError("protected migration requires host_rewrite=keep")
                 if record.get("table") == "raw_events":
                     data = record.get("data", {})
                     # Rewrite every host to the target host (target mode)
@@ -233,7 +234,19 @@ def adopt(
 
     # Validate export_version
     export_ver = manifest.get("export_version", EXPORT_VERSION)
-    if export_ver != EXPORT_VERSION:
+    if export_ver == protection.PROTECTED_VERSION:
+        if host_rewrite == "target":
+            raise ValueError("protected migration requires host_rewrite=keep to preserve retention scopes")
+        # A v2 manifest must not silently fall back to a legacy data stream.
+        with (
+            zipfile.ZipFile(pkg_path) as package,
+            package.open("data.jsonl.gz") as member,
+            gzip.open(member, "rb") as stream_header,
+        ):
+            header = json.loads(stream_header.readline(protection.HEADER_LIMIT + 2))
+        if not isinstance(header, dict) or header.get("v") != export_ver or header.get("table") != "__header__":
+            raise ValueError("protected package header does not match manifest")
+    elif export_ver != EXPORT_VERSION:
         if export_ver < EXPORT_VERSION:
             print(
                 f"[portable] [upgrade] export_version v{export_ver} -> v{EXPORT_VERSION}",

@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -150,6 +151,8 @@ class ParsedSession:
     """Tool results dropped because they came from our own memory read tools."""
     skipped_tools: int = 0
     """Tool events dropped by the caller's ``tool_events`` policy."""
+    pending_record: int | None = None
+    """First record of a partial turn to replay on the next incremental read."""
 
 
 @dataclass
@@ -851,8 +854,89 @@ def parse_cursor_text(text: str) -> ParsedSession:
     return ParsedSession(session_id=None, events=events, skipped_own_results=skipped_own)
 
 
+def parse_codebuddy_text(text: str) -> ParsedSession:
+    """Pair native CodeBuddy CLI prompts with their final completed answers.
+
+    A turn can contain several completed assistant messages around tool calls.
+    Keep only its last answer. A Stop racing a file flush must leave the prompt
+    available for the next incremental read.
+    """
+    session_id: str | None = None
+    events: list[TranscriptEvent] = []
+    user: TranscriptEvent | None = None
+    answer: TranscriptEvent | None = None
+    pending: int | None = None
+    for index, record in enumerate(_iter_records(text)):
+        if not isinstance(record, dict):
+            continue
+        sid = record.get("sessionId")
+        if sid and session_id and sid != session_id:
+            continue
+        kind = record.get("type")
+        if kind in ("function_call", "function_call_result", "function_call_output"):
+            answer = None
+            continue
+        role = record.get("role")
+        if kind != "message" or role not in ("user", "assistant"):
+            continue
+        if sid:
+            session_id = str(sid)
+        meta = record.get("providerData") or {}
+        if (
+            not isinstance(meta, dict)
+            or meta.get("agent") == "compact"
+            or any(meta.get(flag) for flag in ("isMeta", "isCompactInternal", "skipRun", "teammateMessage"))
+        ):
+            continue
+        turn = meta.get("conversationRequestId")
+        if role == "user":
+            if user and answer:
+                events.extend((user, answer))
+            user = answer = None
+            pending = None
+            if record.get("status") not in (None, "completed"):
+                continue
+        elif user is None or (turn and user.payload.get("turn_id", turn) != turn):
+            continue
+        else:
+            answer = None
+            if record.get("status") != "completed" or meta.get("phase") == "commentary":
+                continue
+        if record.get("error") or meta.get("error"):
+            continue
+        body = _codex_item_text(record.get("content"))
+        if role == "user":
+            body = re.sub(r"<system-reminder\b[^>]*>.*?</system-reminder>", "", body, flags=re.S)
+            body = body.strip().removeprefix("<user_query>").removesuffix("</user_query>")
+        if not body.strip():
+            continue
+        record_id = record.get("id") or f"line{index}"
+        key = f"{record_id}:0"
+        event = TranscriptEvent(
+            key=key,
+            event_type="user_message" if role == "user" else "assistant_message",
+            content=_cap(body),
+            timestamp=_parse_timestamp(record.get("timestamp")),
+            payload={
+                "source": "codebuddy",
+                "src_key": key,
+                "role": role,
+                **({"turn_id": turn} if turn else {}),
+            },
+        )
+        if role == "user":
+            user, pending = event, index
+        else:
+            answer = event
+    if user and answer:
+        events.extend((user, answer))
+        pending = None
+    return ParsedSession(session_id=session_id, events=events, pending_record=pending)
+
+
 _PARSERS: dict[str, Callable[[str], ParsedSession]] = {
     "claude-code": parse_text,
+    "codebuddy": parse_codebuddy_text,
     "kiro": parse_kiro_text,
     "dsh": parse_dsh_text,
     "codex": parse_codex_text,
@@ -862,6 +946,7 @@ _PARSERS: dict[str, Callable[[str], ParsedSession]] = {
 
 SESSION_PREFIXES: dict[str, str] = {
     "claude-code": "cc:",
+    "codebuddy": "cb:server:",
     "kiro": "kiro:",
     "dsh": "dsh:",
     "codex": "codex:",
@@ -1117,6 +1202,7 @@ __all__ = [
     "SESSION_PREFIXES",
     "import_content",
     "import_session",
+    "parse_codebuddy_text",
     "parse_dsh_text",
     "parse_kiro_text",
     "parse_session",

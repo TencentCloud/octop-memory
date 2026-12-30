@@ -110,6 +110,8 @@ _FOLLOW_UP = re.compile(
 )
 _LOCAL_ONLY = re.compile(
     r"^(?:请)?(?:只看|只根据|仅根据|仅用|只用)(?:当前|这条|本条|本次)(?:消息|输入|问题|提供的内容)"
+    r"|^(?:请)?(?:仅|只)(?:把|将)?(?:这句话|这段话|这段文字|下文|以下内容|以下文字)?(?:翻译|翻成|译成|润色|改写)[^。？！?\n]{0,48}[:：\n]"  # noqa: RUF001
+    r"|^(?:please )?(?:just |only )(?:translate|paraphrase|rephrase|rewrite) (?:this|the following)\b"
     r"|^(?:please )?(?:use|consider) only (?:this|the current) (?:message|input)\b",
     re.I,
 )
@@ -180,6 +182,38 @@ _MONTHS = [
     "december",
 ]
 _MONTH_NUMBERS = {key: i for i, name in enumerate(_MONTHS, 1) for key in (name, name[:3])}
+_EN_FULL_DAY = re.compile(r"\b(" + "|".join(_MONTH_NUMBERS) + r")\.?\s+(\d{1,2}),?\s+([12]\d{3})\b", re.I)
+_LOCAL_DAY = re.compile(r"(?<!\d)(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]")
+_LOCAL_MONTH = re.compile(r"(?<!\d)(?:(\d{4})年)?(\d{1,2})月(?:底|末)?(?!\d)")
+
+
+def state_instant(query: str, now: datetime) -> datetime | None:
+    """Inclusive local end for one state lookup. A day of activity is a different query."""
+    local = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    compact = re.sub(r"(?<=[\d年月])\s+(?=[\d年月日号])", "", query)
+    days = [*_ISO_DATE_RE.finditer(compact), *_LOCAL_DAY.finditer(compact), *_EN_FULL_DAY.finditer(compact)]
+    if len(days) > 1:
+        return None
+    try:
+        if days:
+            m = days[0]
+            if m.re == _EN_FULL_DAY:
+                year, month, day = int(m[3]), _MONTH_NUMBERS[m[1].lower()], int(m[2])
+            else:
+                year, month, day = int(m[1] or local.year), int(m[2]), int(m[3])
+            end = datetime(year, month, day, tzinfo=local.tzinfo) + timedelta(days=1)
+        elif token := _LOCAL_MONTH.search(compact):
+            first = datetime(int(token[1] or local.year), int(token[2]), 1, tzinfo=local.tzinfo)
+            end = (first + timedelta(days=32)).replace(day=1)
+            if first <= local < end and not token[0].endswith(("末", "底")):
+                return local
+        else:
+            return local
+        return end - timedelta(microseconds=1)
+    except (ValueError, OverflowError):
+        return None
+
+
 _MONTH_YEAR = re.compile(
     r"\b(" + "|".join(_MONTH_NUMBERS) + r")\.?,?\s+([12]\d{3})\b|(?<!\d)([12]\d{3})年(1[0-2]|0?[1-9])月",
     re.I,
@@ -231,6 +265,21 @@ def _parse_time_window(query: str, *, now: datetime) -> TimeWindow | None:
     today = local.replace(hour=0, minute=0, second=0, microsecond=0)
     monday = today - timedelta(days=today.weekday())
     tomorrow = today + timedelta(days=1)
+
+    # "As of" is an upper bound, not a request to find events that
+    # happened on the named day. Keep earlier, still-applicable claims.
+    if re.search(r"\bas of yesterday\b|(?:截至|截止到?)(?:昨天|昨日)", query, re.I):
+        return TimeWindow(None, today.astimezone(UTC), "as_of_day")
+    if (
+        re.search(r"\bas of\s+(?=[A-Za-z\d])|(?:截至|截止到?)\s*\d", query, re.I)
+        and (instant := state_instant(query, local))
+        and instant != local
+    ):
+        compact = re.sub(r"(?<=[\d年月])\s+(?=[\d年月日号])", "", query)
+        daily = bool(_ISO_DATE_RE.search(compact) or _LOCAL_DAY.search(compact) or _EN_FULL_DAY.search(compact))
+        return TimeWindow(
+            None, (instant + timedelta(microseconds=1)).astimezone(UTC), "as_of_day" if daily else "as_of"
+        )
 
     def window(start: datetime, end: datetime, label: str) -> TimeWindow:
         return TimeWindow(start=start.astimezone(UTC), end=end.astimezone(UTC), label=label)
@@ -476,6 +525,10 @@ _GENERIC = frozenset(_GENERIC_TEXT.split())
 def topic_terms(parsed: ParsedQuery) -> tuple[str, ...]:
     text = parsed.topic if parsed.topic is not None else parsed.text
     if parsed.time_window:
+        if parsed.time_window.label == "as_of_day":
+            text = re.sub(r"(?<=[\d年月])\s+(?=[\d年月日号])", "", text)
+            text = _LOCAL_DAY.sub(" ", _EN_FULL_DAY.sub(" ", text))
+            text = re.sub(r"(?:截至|截止到?)(?:昨天|昨日)?|\bas of yesterday\b", " ", text, flags=re.I)
         for date_pattern in (
             _ISO_DATE_RE,
             _HAN_DATE_RE,

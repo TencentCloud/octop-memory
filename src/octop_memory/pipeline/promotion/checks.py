@@ -33,8 +33,10 @@ from octop_memory.domain.identity import (
     transcript_speaker,
 )
 from octop_memory.domain.proposals import can_merge, property_key
-from octop_memory.domain.retention import eligible_history, eligible_origins, is_runtime_error_candidate
+from octop_memory.domain.retention import eligible_fact_history, eligible_origins, is_runtime_error_candidate
+from octop_memory.domain.role_versions import dated_role_change, effective_day, ended_roles
 from octop_memory.domain.search_terms import search_phrases
+from octop_memory.pipeline.promotion.comparison import different_objects, different_values, direct_opposition
 from octop_memory.types import AtomCard, Candidate, RawEvent
 
 PromotionOutcomeKind = Literal[
@@ -195,15 +197,21 @@ def check_evidence(
             )
     source = getattr(evidence_store, "backend", evidence_store)
     refs = [event for event in events.values() if event]
-    if len(eligible_history(source, refs)) != len(refs) or any(e.payload.get("content_redacted") for e in refs):
+    visible = eligible_fact_history(source, refs, candidate)
+    if len(visible) != len(refs) or any(e.payload.get("content_redacted") for e in refs):
         return PromotionOutcome("needs_review", EVIDENCE_REVIEW_PREFIX + "unavailable_source")
     # A prior hold requires explicit review, including on retries.
     if candidate.status == "needs_review" and candidate.promotion_reason.startswith(EVIDENCE_REVIEW_PREFIX):
         return PromotionOutcome(kind="needs_review", reason=candidate.promotion_reason)
-    event = events.get(candidate.quote_event_id)
+    event = next((item for item in visible if item.id == candidate.quote_event_id), None)
     risk = evidence_risk(candidate, event) if event else "quote_event_mismatch"
     if risk:
         return PromotionOutcome(kind="needs_review", reason=EVIDENCE_REVIEW_PREFIX + risk)
+    # Older drafts may carry an exception without the model_deferred flag.
+    if candidate.payload.get("relation") == "exception":
+        return PromotionOutcome("needs_review", EVIDENCE_REVIEW_PREFIX + "temporary exception")
+    if direct_opposition(normalize_alias(candidate.assertion), normalize_alias(candidate.verbatim_quote)):
+        return PromotionOutcome("needs_review", EVIDENCE_REVIEW_PREFIX + "assertion opposes quote")
     return None
 
 
@@ -413,7 +421,7 @@ def check_conflict(
     key = property_key(candidate.payload)
     lookup = getattr(source, "property_atoms", None)
     labelled = dict()
-    exact, nearby = [], []
+    exact, nearby, guarded = [], [], []
     matches: list[AtomCard] = []
     if key and lookup:
         for atom, labels in lookup(entity_id):
@@ -421,22 +429,50 @@ def check_conflict(
                 labelled[atom.id] = labels
                 if stored == key:
                     matches.append(atom)
+    matched_ids = {a.id for a in matches}
     existing = atom_lookup.list_atoms(entity_id=entity_id, include_deprecated=False, limit=200)
     for atom in existing:
-        if atom.id in labelled:
+        if labels := labelled.get(atom.id):
+            # A changed property name alone cannot clear an otherwise
+            # identical correction. Keep this extra check on the bounded scan.
+            if atom.id in matched_ids:
+                continue
+            changed = direct_opposition(signature, normalize_alias(atom.assertion)) or different_values(
+                candidate, atom, labels.get("value")
+            )
+            if changed and not different_objects(candidate, atom):
+                guarded.append(atom)
             continue
         old = normalize_alias(atom.assertion)
         if signature == old:
             exact.append(atom)
         elif _near(signature, old):
             nearby.append(atom)
+        elif direct_opposition(signature, old):
+            guarded.append(atom)
     # Never use a withdrawn statement as an append or replacement target.
-    allowed = eligible_origins(source, matches + exact + nearby)
+    allowed = eligible_origins(source, matches + exact + nearby + guarded)
+    if allowed and key and dated_role_change(candidate):
+        raw = getattr(atom_lookup, "get_raw", None)
+        event = raw(candidate.quote_event_id) if raw else None
+        day = effective_day(candidate, event) or (event.timestamp if event else candidate.created_at).date()
+        for old_id in ended_roles(source, matches + exact + nearby + guarded, day):
+            allowed.pop(old_id, None)
 
     def live(rows: list[AtomCard]) -> list[AtomCard]:
         return [a for a in rows if a.id in allowed]
 
-    targets = live(matches) or live(exact) or live(nearby)
+    if live(guarded):
+        # Extra counterexamples can veto a write, but cannot spend another
+        # model call or designate any record for later retirement.
+        return PromotionOutcome("conflict", "opposing statements require review", entity_id)
+    targets = live(matches) or live(exact)
+    if not targets:
+        possible = live(nearby)
+        targets = [atom for atom in possible if not different_objects(candidate, atom)]
+        if len(possible) > 1 and targets:
+            # Filtering must not convert ambiguity into authority to replace.
+            return PromotionOutcome("conflict", "multiple possible matches require review", entity_id)
     if not targets:
         # A standalone current value can be the first fact in a fresh store.
         # A reaffirmed setting can stand alone when unrelated properties already exist.
@@ -452,8 +488,14 @@ def check_conflict(
     if len(targets) > 1:
         return PromotionOutcome("conflict", "multiple possible matches require review", entity_id)
     target = targets[0]
-    identical = signature == normalize_alias(target.assertion)
+    old = normalize_alias(target.assertion)
+    identical = signature == old
     prior = labelled.get(target.id, {})
+    if prior and different_objects(candidate, target):
+        return PromotionOutcome("conflict", "property labels disagree with source objects", entity_id)
+    opposed = direct_opposition(signature, old) or direct_opposition(
+        normalize_alias(candidate.verbatim_quote), normalize_alias(target.verbatim_quote)
+    )
     calls = 0
     verdict = None
     merge = can_merge(candidate.payload, prior, identical=identical, quote=candidate.verbatim_quote)
@@ -467,7 +509,7 @@ def check_conflict(
             legacy = llm_hook.is_contradiction(**kwargs)
             if isinstance(legacy, bool):
                 verdict = "conflict" if legacy else "new"
-        if verdict == "new" and not prior:
+        if verdict == "new" and not prior and not opposed:
             return PromotionOutcome("promote", "model found independent claims", entity_id, llm_calls=calls)
         if verdict == "exception":
             return PromotionOutcome(
@@ -479,7 +521,7 @@ def check_conflict(
                 {**candidate.payload, "relation": "repeat"}, prior, identical=identical, quote=candidate.verbatim_quote
             )
         )
-    if merge:
+    if merge and not opposed:
         if not identical:
             event = atom_lookup.get_raw(candidate.quote_event_id)
             risk = evidence_risk(replace(candidate, assertion=target.assertion), event) if event else "missing_source"

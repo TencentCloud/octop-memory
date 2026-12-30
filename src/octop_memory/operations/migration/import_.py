@@ -4,8 +4,8 @@ Streaming reader matched against :mod:`octop_memory.operations.migration.export`
 Robust against:
 
 - gzipped files (``.gz`` suffix)
-- mid-file partial dumps (no ``__footer__``) — we still apply what we
-  saw; counts get returned regardless
+- mid-file partial v1 dumps (no ``__footer__``) — we still apply what we
+  saw. Protected v2 archives require a valid footer and an atomic import.
 - header-version mismatch — strict refuse with a clear error
 - duplicate rows already present in the target — depends on
   ``on_conflict``: ``"skip"`` (default), ``"replace"``, or ``"raise"``
@@ -28,7 +28,16 @@ from pathlib import Path
 from typing import Any, Literal, TextIO, cast
 
 from octop_memory.core import Memory
-from octop_memory.operations.migration import EXPORT_VERSION
+from octop_memory.domain.datetime import as_utc
+from octop_memory.domain.retention import (
+    _WITHDRAWAL,
+    WITHDRAWN_REPLY,
+    _scope_key,
+    prompt_exclusion_key,
+    withdrawal_receipts,
+    withdrawal_target,
+)
+from octop_memory.operations.migration import EXPORT_TABLES, EXPORT_VERSION, protection
 from octop_memory.types import (
     ActiveEntity,
     Alias,
@@ -86,6 +95,7 @@ def _open_input(path: Path) -> Iterator[TextIO]:
 
 
 def _iter_records(fp: TextIO) -> Iterator[tuple[int, str, Any]]:
+    expected: int | None = None
     for lineno, raw_line in enumerate(fp, 1):
         line = raw_line.strip()
         if not line:
@@ -97,14 +107,30 @@ def _iter_records(fp: TextIO) -> Iterator[tuple[int, str, Any]]:
         if not isinstance(envelope, dict):
             raise ValueError(f"line {lineno}: expected JSON object, got {type(envelope).__name__}")
         version = envelope.get("v")
-        if version != EXPORT_VERSION:
-            raise ValueError(
-                f"line {lineno}: incompatible export version v={version!r}; this build supports v={EXPORT_VERSION}"
-            )
+        if type(version) is not int or version not in (EXPORT_VERSION, protection.PROTECTED_VERSION):
+            raise ValueError(f"line {lineno}: incompatible export version")
+        if expected is None:
+            expected = version
+            if version == protection.PROTECTED_VERSION and envelope.get("table") != "__header__":
+                raise ValueError("protected migration requires an initial header")
+        elif version != expected:
+            raise ValueError("mixed migration versions")
         table = envelope.get("table")
         if not isinstance(table, str):
             raise ValueError(f"line {lineno}: missing 'table' field")
-        yield lineno, table, envelope.get("data")
+        if version == EXPORT_VERSION and table == protection.RECEIPTS:
+            raise ValueError("protected migration requires a compatible reader")
+        data = envelope.get("data")
+        if table == "__header__":
+            if not isinstance(data, dict) or data.get("version", version) != version:
+                raise ValueError("inconsistent migration header")
+            if version == protection.PROTECTED_VERSION and (
+                data.get("version") != version or len(raw_line.rstrip("\r\n").encode()) > protection.HEADER_LIMIT
+            ):
+                raise ValueError("invalid protected migration header")
+            if version == EXPORT_VERSION and {"retention_count", "retention_sha256"}.intersection(data):
+                raise ValueError("protected migration requires a compatible reader")
+        yield lineno, table, data
 
 
 # ---------------------------------------------------------------------------
@@ -121,13 +147,16 @@ def _dt(value: Any) -> datetime | None:
 
 
 def _build_raw_event(d: dict[str, Any]) -> RawEvent:
+    timestamp = _dt(d["timestamp"])
+    if timestamp is None:
+        raise ValueError("raw_events: missing timestamp")
     return RawEvent(
         id=str(d["id"]),
         host=str(d["host"]),
         session_id=d.get("session_id"),
         thread_id=d.get("thread_id"),
         user=d.get("user"),
-        timestamp=_dt(d["timestamp"]),  # type: ignore[arg-type]
+        timestamp=timestamp,
         event_type=str(d["event_type"]),  # type: ignore[arg-type]
         content=str(d.get("content") or ""),
         payload=dict(d.get("payload") or {}),
@@ -261,12 +290,61 @@ def _build_journal(d: dict[str, Any]) -> JournalEntry:
 # ---------------------------------------------------------------------------
 
 
+def _legacy_controls(path: Path) -> dict[str, datetime]:
+    """Recover v1 account-level exact cutoffs, even when controls follow their sources.
+
+    Legacy JSONL omitted all receipts. Only the old unprefixed control grammar
+    applies across speakers. Never persist a reconstructed account-wide key.
+    """
+    controls: dict[str, datetime] = {}
+    with _open_input(path) as stream:
+        for _, table, row in _iter_records(stream):
+            if table != "raw_events" or not isinstance(row, dict) or row.get("event_type") != "user_message":
+                continue
+            text = str(row.get("content") or "").strip()
+            if not _WITHDRAWAL.match(text) or not (target := withdrawal_target(text)):
+                continue
+            try:
+                event = _build_raw_event(row)
+                stamp = as_utc(event.timestamp)
+            except (KeyError, TypeError, ValueError):
+                continue  # The normal per-row reader reports malformed rows.
+            if key := _scope_key(event, target, legacy=True):
+                controls[key] = max(controls.get(key, stamp), stamp)
+    return controls
+
+
+def _restore_raw(memory: Memory, event: RawEvent, legacy: dict[str, datetime] | None) -> None:
+    """Even a legacy raw-only dump cannot grant permission on behalf of the target."""
+    releases = [k for k, v in withdrawal_receipts([event], include_long=False) if v.endswith(("|allow", "|clear"))]
+    blocked = False
+    if (
+        legacy
+        and event.event_type == "user_message"
+        and (key := _scope_key(event, event.content, legacy=True))
+        and (cutoff := legacy.get(key))
+    ):
+        blocked = as_utc(event.timestamp) < cutoff
+    if not releases and not blocked:
+        memory.add_raw_batch([event])
+        return
+    with memory.backend.transaction():
+        active = {k: memory.get_meta(k) for k in releases}
+        memory.add_raw_batch([event])
+        if blocked:
+            memory.set_meta(prompt_exclusion_key(event.id) + "/purged", WITHDRAWN_REPLY)
+        for key, value in active.items():
+            if value and value.endswith(("|stop", "|hold")):
+                memory.set_meta(key, value)
+
+
 def _apply_row(
     memory: Memory,
     table: str,
     data: Any,
     *,
     on_conflict: OnConflict,
+    legacy: dict[str, datetime] | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(applied, skipped)``. Raises on hard schema errors.
 
@@ -284,7 +362,10 @@ def _apply_row(
 
     try:
         if table == "raw_events":
-            memory.add_raw_batch([_build_raw_event(data)])
+            event = _build_raw_event(data)
+            if legacy and on_conflict != "raise" and memory.get_raw(event.id):
+                return False, True
+            _restore_raw(memory, event, legacy)
             return True, False
 
         if table == "candidates":
@@ -347,6 +428,100 @@ def _apply_row(
         raise ValueError(f"{table}: missing required field {exc}") from exc
 
 
+def _read_protection(header: dict[str, Any], records: Iterator[tuple[int, str, Any]]) -> dict[str, str]:
+    count = header.get("retention_count")
+    if type(count) is not int or count <= 0:
+        raise ValueError("invalid migration retention count")
+    rows: dict[str, str] = {}
+    for _ in range(count):
+        _, table, row = next(records, (0, "", None))
+        if table != protection.RECEIPTS or not isinstance(row, dict) or row.keys() != {"key", "value"}:
+            raise ValueError("invalid or missing migration retention record")
+        key, value = protection.receipt(row["key"], row["value"])
+        if key in rows:
+            raise ValueError("duplicate migration retention record")
+        rows[key] = value
+    if header.get("retention_sha256") != protection.fingerprint(rows):
+        raise ValueError("migration retention checksum mismatch")
+    return rows
+
+
+def _existing(memory: Memory, table: str, data: dict[str, Any], journal: set[str]) -> bool:
+    """Avoid conflicting inserts poisoning a PostgreSQL transaction on replay."""
+    key = str(data.get("id", ""))
+    if table == "journal":
+        return key in journal
+    if table == "entity_pages":
+        return memory.get_entity_page(str(data["entity_id"])) is not None
+    if table == "entities":
+        entity = memory.get_entity(key)
+        if entity and (entity.canonical_name, entity.is_owner) != (data["canonical_name"], _owner(data)):
+            raise ValueError("migration entity identity collision")
+        return entity is not None
+    if table == "raw_events":
+        raw = memory.get_raw(key)
+        if raw and raw != _build_raw_event(data):
+            raise ValueError("migration raw identity collision")
+        return raw is not None
+    if table in ("atoms", "candidates"):
+        prior = memory.get_atom(key) if table == "atoms" else memory.get_candidate(key)
+        if prior and (
+            prior.raw_event_ids != data.get("raw_event_ids")
+            or prior.quote_event_id != data.get("quote_event_id")
+            or prior.assertion != data.get("assertion")
+            or getattr(prior, "entity_id", None) != data.get("entity_id")
+        ):
+            raise ValueError("migration fact identity collision")
+        return prior is not None
+    return False
+
+
+def _protected_import(
+    memory: Memory, records: Iterator[tuple[int, str, Any]], summary: ImportSummary, on_conflict: OnConflict
+) -> ImportSummary:
+    """Validate the policy before any data and roll back truncated or malformed v2 archives."""
+    rows = _read_protection(summary.header, records)
+    tables = summary.header.get("tables")
+    if not isinstance(tables, list) or any(t not in EXPORT_TABLES for t in tables):
+        raise ValueError("invalid protected migration tables")
+    protection.require_sources(tables)
+    if not callable(getattr(memory.backend, "migration_receipts", None)):
+        raise ValueError("backend does not support protected migration")
+    counts = {table: 0 for table in tables}
+    counts[protection.RECEIPTS] = len(rows)
+    with memory.backend.transaction():
+        protection.merge(memory, rows)
+        # Replaying an older raw control can also write a mode receipt. Preserve
+        # local opt-outs through that write without exposing a transient release.
+        policy = protection.snapshot(memory)
+        summary.applied[protection.RECEIPTS] = len(rows)
+        journal = {entry.id for entry in memory.list_journal(limit=10**9)} if "journal" in tables else set()
+        for lineno, table, data in records:
+            if table == "__footer__":
+                if (
+                    not isinstance(data, dict)
+                    or data.get("counts") != counts
+                    or data.get("total_rows") != sum(counts.values())
+                ):
+                    raise ValueError("protected migration footer mismatch")
+                if next(records, None) is not None:
+                    raise ValueError("trailing protected migration records")
+                summary.footer = data
+                break
+            if table not in tables or not isinstance(data, dict):
+                raise ValueError(f"line {lineno}: unexpected protected migration record")
+            counts[table] += 1
+            if on_conflict != "raise" and _existing(memory, table, data, journal):
+                summary.skipped[table] = summary.skipped.get(table, 0) + 1
+                continue
+            _apply_row(memory, table, data, on_conflict="raise")
+            summary.applied[table] = summary.applied.get(table, 0) + 1
+        else:
+            raise ValueError("missing protected migration footer")
+        protection.merge(memory, policy)
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -371,14 +546,16 @@ def import_namespace(
             a different namespace. Useful as a sanity check when the
             CLI passes the namespace explicitly.
 
-    Header / footer envelopes are stored on the returned summary for
-    diagnostics; they don't carry data on the wire.
+    Protected archives include a policy count and checksum in the header.
+    A legacy dump without its control rows cannot recover missing withdrawals.
     """
     summary = ImportSummary()
     path = Path(in_path).expanduser()
+    legacy: dict[str, datetime] | None = None
 
     with _open_input(path) as fp:
-        for lineno, table, data in _iter_records(fp):
+        records = _iter_records(fp)
+        for lineno, table, data in records:
             if table == "__header__":
                 summary.header = data or {}
                 if expect_namespace and summary.header.get("namespace") != expect_namespace:
@@ -386,13 +563,17 @@ def import_namespace(
                         f"namespace mismatch: dump says "
                         f"{summary.header.get('namespace')!r}, expected {expect_namespace!r}"
                     )
+                if summary.header.get("version") == protection.PROTECTED_VERSION:
+                    return _protected_import(memory, records, summary, on_conflict)
                 continue
             if table == "__footer__":
                 summary.footer = data or {}
                 continue
 
+            if table == "raw_events" and legacy is None:
+                legacy = _legacy_controls(path)
             try:
-                applied, skipped = _apply_row(memory, table, data, on_conflict=on_conflict)
+                applied, skipped = _apply_row(memory, table, data, on_conflict=on_conflict, legacy=legacy)
             except ValueError as exc:
                 summary.errors.append(f"line {lineno}: {exc}")
                 continue
