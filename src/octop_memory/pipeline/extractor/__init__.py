@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -121,6 +123,111 @@ def _speaker_type(candidate: Candidate, evidence: dict[str, RawEvent]) -> Candid
     return replace(candidate, subject_is_owner=False)
 
 
+_ONE_OFF = re.compile(
+    r"(?:^|[\s,，:：])(?:(?:仅限?|只限|只是|就)(?:本次|这次|这一次|今天|本周)|仅此一次|下(?:次|周)照旧)"
+    r"|(?<!not )\b(?:just (?:this once|for today)|(?:today|this (?:time|week|run|session)) only"
+    r"|only for (?:today|this time))\b",
+    re.I,
+)
+_SENTENCE_END = re.compile(r"[.!?;。\uff01？\uff1b\n]")
+_BORROW = re.compile(r"借(?![助鉴口此贷给])|\bborrow(?:ed|ing|s)?\b", re.I)
+_GIVE_BACK = re.compile(
+    r"归还|返还|交还|送还|还给|还回|(?:用完|结束后|到期|按时)(?:再|就|要)?还(?=\s|[，,。.]|$)"
+    r"|\b(?:give|bring|take|hand|send) (?:it|them) back\b|\breturned (?:it|them)\b"
+    r"|\breturn(?:ed|ing|s)? (?:it|them) (?:after|before|by|on|at|to|when|once|next|tomorrow|tonight|later)\b",
+    re.I,
+)
+_PREFERENCE = re.compile(
+    r"偏好|喜欢|首选|惯用|习惯|(?:一直|平时|通常|每次)(?:都)?(?:会)?借"
+    r"|\b(?:prefer(?:s|red|ring)?|favou?rite|likes|loves|(?:i|we) (?:like|love|enjoy)"
+    r"|(?:always|usually|regularly) borrows?)\b",
+    re.I,
+)
+_CODE_CONTEXT = re.compile(
+    r"[\x60{}]|->|引用|函数|调用方|编译器|指针"
+    r"|\b(?:caller|compiler|functions?|references?|pointers?|lifetime|borrow checker)\b",
+    re.I,
+)
+
+
+def _one_off(quote: str, source: str, *, preference: bool) -> bool:
+    """A literal one-off qualifier can be just outside an otherwise valid quote."""
+    start = source.find(quote)
+    if start < 0:
+        return False
+    end = start + len(quote)
+    before = _SENTENCE_END.split(source[max(0, start - 32) : start])[-1]
+    after = _SENTENCE_END.split(source[end : end + 32])[0]
+    # A neighboring clause may describe a different, lasting rule. Only
+    # borrow a qualifier across a comma if it is the whole adjacent clause.
+    left = re.split(r"[,，]", before)
+    right = re.split(r"[,，]", after)
+    clause = left[-1] + quote + right[0]
+    if (
+        _ONE_OFF.search(clause)
+        or (len(left) > 1 and _ONE_OFF.fullmatch(left[-2].strip()))
+        or (len(right) > 1 and _ONE_OFF.fullmatch(right[1].strip()))
+    ):
+        return True
+
+    # A loan with an explicit return plan only establishes temporary use.
+    # Require the borrowing action in this claim. A separate preference in
+    # the same message must remain independently actionable.
+    if not preference or not (loan := _BORROW.search(clause)) or _PREFERENCE.search(clause):
+        return False
+    nearby = (left[-1] + quote + source[end : end + 128])[loan.start() : loan.start() + 160]
+    nearby = " ".join(_SENTENCE_END.split(nearby.partition("\n")[0], maxsplit=2)[:2])
+    return bool(_GIVE_BACK.search(nearby) and not _CODE_CONTEXT.search(clause + nearby))
+
+
+def _check_context(candidate: Candidate, evidence: dict[str, RawEvent]) -> Candidate:
+    """Source metadata can restrict a proposal even when the model omitted its labels."""
+    candidate = _speaker_type(candidate, evidence)
+    event = evidence.get(candidate.quote_event_id)
+    if not event or candidate.payload.get("model_deferred"):
+        return candidate
+    choice = candidate.candidate_type in ("Preference", "Decision")
+    # An unrelated user ref cannot confirm a choice quoted from the assistant.
+    unsupported = (choice or candidate.subject_is_owner) and event.event_type not in ("user_message", "manual")
+    # A one-off request can also be mislabeled as a Fact. Preserve explicitly
+    # dated history, which says what happened without changing a default.
+    history = candidate.candidate_type == "Fact" and candidate.payload.get("retention") == "dated"
+    # Check the complete source-bound passage, including any qualifier
+    # beyond the short preview saved on the candidate.
+    span = candidate.payload.get("quote_span")
+    quote = event.content[span["start"] : span["end"]] if span else candidate.verbatim_quote
+    preference = candidate.candidate_type == "Preference" or (
+        candidate.candidate_type == "Fact" and bool(_PREFERENCE.search(candidate.assertion))
+    )
+    if unsupported or (not history and _one_off(quote, event.content, preference=preference)):
+        return replace(candidate, payload={**candidate.payload, "model_deferred": True})
+    return candidate
+
+
+def _rebase_fragment_quotes(candidates: list[Candidate], fragment: str, source: str) -> None:
+    """Translate parser-verified fragment spans back to the persisted event."""
+    if fragment == source or not candidates:
+        return
+    # A quotation drawn only from a different fragment should not gain
+    # support when the write path reopens the unsplit event.
+    for candidate in candidates:
+        if candidate.verbatim_quote not in fragment and candidate.verbatim_quote in source:
+            candidate.payload["model_deferred"] = True
+    if not any(c.payload.get("quote_span") for c in candidates):
+        return
+    offset = source.find(fragment)
+    unique = offset >= 0 and offset == source.rfind(fragment)
+    for candidate in candidates:
+        if span := candidate.payload.get("quote_span"):
+            if not unique:
+                # An ambiguous location requires review. Preserve the
+                # truncation marker so the preview alone cannot authorize it.
+                del candidate.payload["quote_span"]
+                continue
+            span["start"] += offset
+            span["end"] += offset
+
+
 def _serialize_events_for_prompt(events: list[RawEvent]) -> str:
     """Render raw events as compact JSON for prompt embedding.
 
@@ -142,11 +249,19 @@ def _serialize_events_for_prompt(events: list[RawEvent]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _event_cost(event: RawEvent) -> int:
+    cost = len(event.content) + _EVENT_OVERHEAD_CHARS
+    if speaker := transcript_speaker(event):
+        cost += len(json.dumps({"speaker": speaker}, ensure_ascii=False))
+    return cost
+
+
 def _chunk_events(
     events: list[RawEvent],
     *,
     max_events: int,
     max_chars: int,
+    question_ids: Mapping[str, str] | None = None,
 ) -> list[list[RawEvent]]:
     """Split events into batches bounded by count and estimated prompt size.
 
@@ -158,9 +273,7 @@ def _chunk_events(
     current: list[RawEvent] = []
     current_chars = 0
     for event in events:
-        cost = len(event.content) + _EVENT_OVERHEAD_CHARS
-        if speaker := transcript_speaker(event):
-            cost += len(json.dumps({"speaker": speaker}, ensure_ascii=False))
+        cost = _event_cost(event)
         if current and (len(current) >= max_events or current_chars + cost > max_chars):
             batches.append(current)
             current = []
@@ -169,6 +282,20 @@ def _chunk_events(
         current_chars += cost
     if current:
         batches.append(current)
+
+    # Fold a question and its short answer into the same existing batch
+    # when the receiving side has room. Preserve order in both newest-first
+    # and chronological input, and never add an event or another request.
+    if question_ids:
+        for i in range(len(batches) - 1, 0, -1):
+            left, right = batches[i - 1], batches[i]
+            if len(left) <= 1 or len(right) >= max_events:
+                continue
+            a, b = left[-1].id, right[0].id
+            if question_ids.get(a) != b and question_ids.get(b) != a:
+                continue
+            if _event_cost(left[-1]) + sum(map(_event_cost, right)) <= max_chars:
+                right.insert(0, left.pop())
     return batches
 
 
@@ -244,13 +371,15 @@ class CandidateExtractor:
         events: list[RawEvent],
         *,
         session_id: str | None = None,
+        question_ids: Mapping[str, str] | None = None,
     ) -> ExtractionResult:
         """Run extraction on a batch of raw events.
 
         ``session_id`` defaults to the session of the first event when
         homogeneous (best-effort tagging). Pass an explicit value when
         the batch crosses sessions (heavy-cadence extraction in M4) or
-        when you want to override.
+        when you want to override. Optional reply-to-question IDs guide
+        packing and flag missing context. The caller supplies all eligible events.
         """
         events = extraction_evidence(events)
         if not events:
@@ -262,10 +391,12 @@ class CandidateExtractor:
             if len(sids) == 1:
                 session_id = sids.pop()
 
+        evidence = {event.id: event for event in events}
         batches = _chunk_events(
             events,
             max_events=self._max_events_per_batch,
             max_chars=self._max_chars_per_batch,
+            question_ids=question_ids,
         )
 
         def attempt(batch: list[RawEvent], depth: int) -> ExtractionResult | Truncated[ExtractionResult]:
@@ -277,13 +408,27 @@ class CandidateExtractor:
                 skip_rules=self._skip_rules,
             )
             raw_events = {e.id: e.content for e in batch}
-            return self._call_with_retry(
+            result = self._call_with_retry(
                 prompt=prompt,
                 chars=sum(len(event.content) for event in batch),
                 depth=depth,
                 session_id=session_id,
                 raw_events=raw_events,
             )
+            # Length recovery splits inside an event only for a one-event
+            # batch. Validate against that fragment before restoring offsets.
+            if isinstance(result, Truncated):
+                return result
+            if depth and len(batch) == 1:
+                part = batch[0]
+                _rebase_fragment_quotes(result.candidates, part.content, evidence[part.id].content)
+            if question_ids:
+                # Budget constraints or a provider split can still separate
+                # a pair. A later source link cannot restore unseen context.
+                for candidate in result.candidates:
+                    if (parent := question_ids.get(candidate.quote_event_id)) and parent not in raw_events:
+                        candidate.payload["model_deferred"] = True
+            return result
 
         recovery = LengthRecovery() if self._max_retries > 0 else LengthRecovery(splits_left=0)
         results: list[ExtractionResult] = []
@@ -296,9 +441,8 @@ class CandidateExtractor:
                 # would only burn calls the retry discards anyway.
                 break
         combined = _merge_results(results)
-        if any("speaker" in event.payload for event in events):
-            evidence = {event.id: event for event in events}
-            combined.candidates = [_speaker_type(c, evidence) for c in combined.candidates]
+        if combined.candidates:
+            combined.candidates = [_check_context(c, evidence) for c in combined.candidates]
         return combined
 
     def _call_with_retry(
@@ -379,10 +523,14 @@ class CandidateExtractor:
                 warnings.append(f"attempt {attempts}: parse failed: {last_parse_error}")
                 continue
 
+            # Never advance the incremental cursor over a wholly invalid
+            # payload. An empty selection or a valid sibling is a success.
+            all_invalid = parsed.invalid_count > 0 and parsed.invalid_count == parsed.raw_count
             return ExtractionResult(
                 candidates=parsed.candidates,
                 warnings=warnings + parsed.warnings,
                 cap_warning=parsed.cap_warning,
+                failure_reason="parse failed: all candidate items invalid" if all_invalid else None,
                 llm_calls=attempts,
             )
 

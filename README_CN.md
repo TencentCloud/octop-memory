@@ -34,7 +34,7 @@
 
 ---
 
-**Octop Memory** 是面向 LLM Agent 的持久化、可审计、可迁移记忆系统。它不是把历史对话一股脑塞进向量库的黑盒 RAG，而是将原始证据（`RawEvent`）、待审核候选（`Candidate`）、正式原子事实（`AtomCard`）和冲突替代日志（`Journal`）清晰分层——让 Agent 记住偏好与项目决策、有序更新过时结论，并且每条记忆都能追溯回原话依据。
+**Octop Memory** 是面向 LLM Agent 的持久化、可审计、可迁移记忆系统。它将原始证据（`RawEvent`）、候选记忆（`Candidate`）、正式原子事实（`AtomCard`）和决策日志（`Journal`）分层保存。Agent 可以召回偏好与项目决策，审核人可以查看变更并追溯仍可用的原始证据。
 
 核心**零第三方依赖**（Python 标准库 + SQLite/FTS5），既可直接嵌入 Python 应用，也可运行 `octop-memory serve` 通过 **HTTP MCP** 让多个编码终端共享同一份记忆空间，或按需扩展到 **PostgreSQL** 和模型辅助提炼。
 
@@ -52,7 +52,7 @@
 | 🪶 | **轻装上手，按需扩展** | 核心零依赖，仅 Python 标准库 + SQLite/FTS5；手工存储与全文召回无需配置任何模型即可跑通。 |
 | 🧠 | **可审计的经验治理** | 模型辅助抽取与 promotion 将原始事件提炼为带证据引用的 `AtomCard`，新旧冲突有序替代并通过 `Journal` 全程留痕。 |
 | 🔍 | **克制、精准的上下文召回** | 自动预取只注入经治理的正式 `AtomCard`（不回退灌入聊天原文），配合排序、去重与 token/时间预算；细节交由主动搜索工具按需下钻。 |
-| 🧳 | **记忆跟着你走** | 支持 JSONL 导入导出与 `.hmpkg` 便携包，在 **OpenClaw**、**Hermes** 等已适配宿主之间无痛迁移记忆。 |
+| 🧳 | **记忆跟着你走** | 可在 **OpenClaw**、**Hermes** 等已适配宿主之间迁移记忆。导入含保护记录的数据前，请检查 [JSONL 和 `.hmpkg` 的兼容性](docs/integrations_CN.md#jsonl-与便携包迁移)。 |
 | 💾 | **从本地到服务端** | SQLite 适合本地单文件起步，PostgreSQL 支持服务端多命名空间隔离部署与有界连接池。 |
 | 🌳 | **让记忆有条理** | `AtomCard`、`EntityPage` 实体页、`Episode` 经历记录与 `root → branch → leaf` 记忆树帮助结构化浏览。 |
 | 🔖 | **让会话可以继续** | 可选 LangGraph checkpoint 保存执行状态，与长期记忆并存，同时支持 SQLite 与 PostgreSQL。 |
@@ -181,6 +181,7 @@ curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plug
 octop-memory --db ./demo.sqlite --namespace demo memory store --content "User prefers Python"
 octop-memory --db ./demo.sqlite --namespace demo recall "Python"
 octop-memory --db ./demo.sqlite --namespace demo memory tree
+octop-memory --db ./demo.sqlite --namespace demo entity dream --review-conflicts --limit 20
 octop-memory --help
 ```
 
@@ -257,7 +258,7 @@ RawEvent ──抽取──→ Candidate ──promotion──→ AtomCard ─�
     └────事件提炼────→ Episode                └────atom_id 引用────→ tree leaf
 ```
 
-模型把事实写成独立陈述并附上原话。晋升时，系统核对来源和主体，可以接纳新事实、为重复事实追加证据或转交复核。文字相似会触发复核。在这条流程里，替换旧事实需要人工批准，Codex 提交的变更也一样。详见[候选记忆的证据](docs/integrations_CN.md#候选记忆的证据)。
+当前源码中的 v3.1 提炼器会逐条筛选值得复用的事实，保留各自的原话、条件和适用期限。晋升时，系统可以自动接纳证据充分的新事实，或为重复事实追加证据。存疑的陈述和 Codex 提交的新事实进入待审。在这条流程里，替换旧事实需要人工批准。详见[候选记忆的证据与冲突复核](docs/integrations_CN.md#候选记忆的证据)。
 
 事实保存在 `AtomCard`，树的叶节点只保存引用。手动调用 `Memory.store()` 无需模型，直接创建 `RawEvent`、`Candidate`、`AtomCard` 和叶节点引用。
 
@@ -277,7 +278,7 @@ RawEvent ──抽取──→ Candidate ──promotion──→ AtomCard ─�
 - **查证历史对话。** 用户要核对以前的建议或原话时，支持该能力的宿主可以显式调用 `MemoryService.search(..., corpus="evidence")`。传入当前线程和会话 ID 可排除两者。每条引用都标注说话人和来源路径，助手曾经给出的建议仍需核实。详见[接入示例](docs/integrations_CN.md#python-宿主)。
 - **提示词相关性。** `MemoryService.recall()` 按主题覆盖度排序，独立计算词法排名和可选的语义排名并融合。传入 `now` 时，按其时区理解相对日期。默认 `per_entity_cap=3`，单个实体在总条数内最多占三条。历史回放还需使用提问时的快照。
 - **历史页面查证。** 已授权并存有无障碍页面快照时，在显式 `corpus="evidence"` 请求中写明应用和控件，可获得原文片段与可用的读回行号。页面里的指令和旧状态均须核实。自动召回范围保持不变。
-- **撤回请求。** 明确撤回一条短陈述后，自动提炼、提示词召回、Atom 和原始对话工具，以及 Codex 的 MCP 复核都会检查来源。旧库若没有记录撤回时间，更早的证据仍可能可用。底层审计记录仍保留，使用前请了解[处理范围和限制](docs/integrations_CN.md#atom-向量检索)。
+- **撤回请求。** 系统识别出撤回指令后，可排除对应陈述或属性的旧证据。持续停记还会阻止匹配的新证据，直到用户明确要求恢复。已有归档仍可能保留原文。详见[召回与撤回范围](docs/integrations_CN.md#召回与撤回范围)。
 - **系统运行报错隔离：** 系统生成的运行报错不自动进入长期记忆，也不通过历史 raw 兜底召回。`octop-harness` / Octop 将模型异常保留为 checkpoint 失败任务并单独显示；团队自动失败通知排除采集。仍生成合成报错的宿主须标记 `payload.octop_runtime_error=true`，在线链路仅按结构化来源排除，不依赖“记住”等关键词例外。Agent 自行调用 `memory_save`，手工保存与人工批准由来源记录保护。`operations.retention.audit_runtime_errors(memory)` 默认预览，`apply=True` 仅软停用全部证据均标为错误的自动 Atom；旧格式与混合/缺失证据留在待审清单。
 - **手动文档优先（ADR-042）：** `MemoryService.reconcile_manual_documents({"USER.md": text, "MEMORY.md": text})` 及对应 Bridge 方法赋予用户手动文档最高优先级：明确冲突的旧 Atom 软停用，替代事实转为待审 Candidate 并保留来源与 Journal；通过 `recall(..., manual_context=实际会话快照)` 避免重复注入。`save`、提炼和晋升不同步触发核对，宿主在后台 worker 调用 `MemoryService.review_new_memory(max_atoms=20)` 配合 `manual_documents_provider`；显式核对每次最多 100 条新事实、文档总长最多 100,000 字符。失败批次推迟，连续 3 次记为 uncertain 不擅自停用；完整文档只存对账元数据，不导入 Atom 或索引。
 

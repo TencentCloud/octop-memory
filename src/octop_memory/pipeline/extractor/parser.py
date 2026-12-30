@@ -28,6 +28,13 @@ _VALID_ENTITY_TYPES = set(get_args(EntityType))
 _VALID_CONFIDENCE = set(get_args(ConfidenceLevel))
 _VALID_IMPORTANCE = set(get_args(ImportanceLevel))
 _VALID_ACTIONS = set(get_args(RecommendedAction))
+_SELECTION_LABELS = {
+    "basis": {"stated", "verified", "inferred"},
+    "retention": {"durable", "dated", "uncertain"},
+}
+# JSON decoders can accept lone surrogate escapes and NUL. Neither is
+# portable text for persistence across our SQLite and PostgreSQL backends.
+_INVALID_TEXT = re.compile(r"[\x00\ud800-\udfff]")
 
 CAP_WARNING_TITLE = "__cap_warning__"
 
@@ -48,12 +55,14 @@ class ParseResult:
       indicating it truncated. Caller may want to re-batch.
     - ``raw_count``: how many candidate dicts the LLM returned (before
       filtering invalid ones).
+    - ``invalid_count``: malformed items, excluding deliberate skips.
     """
 
     candidates: list[Candidate]
     warnings: list[str] = field(default_factory=list)
     cap_warning: str | None = None
     raw_count: int = 0
+    invalid_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -63,17 +72,26 @@ class ParseResult:
 
 def _decode_object(raw: str) -> tuple[dict[str, Any], str]:
     """Decode the first object, ignoring fences and surrounding prose."""
-    text = raw.strip()
+    text = raw.strip().removeprefix("\ufeff").lstrip()
     if not text:
         raise ExtractorParseError("LLM returned empty string")
-    if not text.startswith("{") and (fence := re.search(r"```(?:json)?\s*\{", text, re.IGNORECASE)):
-        text = text[fence.end() - 1 :]
+    # Opening Markdown fences, BOM and prose are all prefixes. Never scan
+    # ahead for a fence. It can belong to the evidence or a trailing example,
+    # even when the actual response is malformed.
     start = text.find("{")
-    if start == -1:
+    encoded = text.startswith('"') and text.endswith('"')
+    if not encoded and (start == -1 or text[:start].rstrip().endswith("[")):
         raise ExtractorParseError("no JSON object found in LLM output")
     try:
+        # Some clients return the entire object as a JSON string. Require
+        # two complete documents, never unescape fields or salvage a prefix.
+        if encoded:
+            inner = json.loads(text).strip()
+            if not inner.startswith("{"):
+                raise ValueError("encoded response must contain exactly one object")
+            return json.loads(inner), inner
         obj, end = json.JSONDecoder().raw_decode(text, start)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ExtractorParseError(f"invalid JSON or unbalanced braces: {exc}") from exc
     return obj, text[start:end]
 
@@ -90,13 +108,15 @@ def extract_json_blob(raw: str) -> str:
 
 def _validate_enum(value: Any, allowed: set[str], field_name: str) -> str:
     if not isinstance(value, str) or value not in allowed:
-        raise ExtractorParseError(f"{field_name}: expected one of {sorted(allowed)}, got {value!r}")
+        raise ExtractorParseError(f"{field_name}: expected one of {sorted(allowed)}")
     return value
 
 
 def _validate_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str):
         raise ExtractorParseError(f"{field_name}: expected string, got {type(value).__name__}")
+    if _INVALID_TEXT.search(value):
+        raise ExtractorParseError(f"{field_name}: invalid Unicode or NUL")
     return value
 
 
@@ -105,12 +125,7 @@ def _validate_str_list(value: Any, field_name: str, *, min_len: int = 0) -> list
         raise ExtractorParseError(f"{field_name}: expected list, got {type(value).__name__}")
     if len(value) < min_len:
         raise ExtractorParseError(f"{field_name}: requires at least {min_len} item(s), got {len(value)}")
-    out: list[str] = []
-    for i, item in enumerate(value):
-        if not isinstance(item, str):
-            raise ExtractorParseError(f"{field_name}[{i}]: expected string, got {type(item).__name__}")
-        out.append(item)
-    return out
+    return [_validate_str(item, f"{field_name}[{i}]") for i, item in enumerate(value)]
 
 
 def _map_candidate_dict(
@@ -174,15 +189,24 @@ def _map_candidate_dict(
     promotion_reason = _validate_str(item.get("promotion_reason", ""), "promotion_reason")
 
     # Keep legacy payloads unchanged. Never accept model-supplied IDs or arbitrary metadata.
-    fields = {key: item[key] for key in ("scope", "aspect", "value", "relation") if key in item}
+    fields = {key: _validate_str(item[key], key) for key in ("scope", "aspect", "value", "relation") if key in item}
     try:
         payload: dict[str, Any] = proposal_fields(**fields) if fields else {}
     except ValueError as exc:
         raise ExtractorParseError(str(exc)) from exc
+    for key, allowed in _SELECTION_LABELS.items():
+        if key in item:
+            payload[key] = _validate_enum(item[key], allowed, key)
     if (
         recommended_action in ("needs_review", "reject", "conflict")
         or candidate_type == "ConflictCandidate"
         or payload.get("relation") in ("conflict", "exception")
+        or payload.get("basis") == "inferred"
+        or payload.get("retention") == "uncertain"
+        or (
+            payload.get("retention") == "dated"
+            and (candidate_type == "Preference" or payload.get("relation") == "change")
+        )
     ):
         payload["model_deferred"] = True
 
@@ -196,7 +220,9 @@ def _map_candidate_dict(
         payload["search_phrases"] = phrases
     labels = item.get("topics")
     if isinstance(labels, list):
-        topics = normalize_topics([s for s in labels if isinstance(s, str) and len(s) <= 48])[:3]
+        topics = normalize_topics(
+            [s for s in labels if isinstance(s, str) and len(s) <= 48 and not _INVALID_TEXT.search(s)]
+        )[:3]
         if topics:
             payload["topics"] = topics
     candidate = Candidate(
@@ -264,8 +290,15 @@ def parse_extractor_output(
     candidates: list[Candidate] = []
     all_warnings: list[str] = []
     cap_warning: str | None = None
+    invalid_count = 0
 
     for idx, item in enumerate(items):
+        # A skipped claim must never leave a draft or a diagnostic containing
+        # its text. A sibling from the same event may still be worth keeping.
+        if isinstance(item, dict) and (
+            item.get("basis") == "proposed" or item.get("retention") in ("temporary", "private")
+        ):
+            continue
         if isinstance(item, dict) and item.get("title") == CAP_WARNING_TITLE:
             cap_warning = str(item.get("assertion") or f"batch truncated at item {idx}")
             continue
@@ -280,6 +313,7 @@ def parse_extractor_output(
         except ExtractorParseError as e:
             # One malformed candidate must not discard the rest of a
             # usable batch — the model is assumed unreliable.
+            invalid_count += 1
             all_warnings.append(f"candidates[{idx}] skipped: {e}")
             continue
         candidates.append(cand)
@@ -290,6 +324,7 @@ def parse_extractor_output(
         warnings=all_warnings,
         cap_warning=cap_warning,
         raw_count=len(items),
+        invalid_count=invalid_count,
     )
 
 

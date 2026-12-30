@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from octop_memory.core import Memory
-from octop_memory.operations.migration import EXPORT_VERSION
+from octop_memory.operations.migration import EXPORT_VERSION, protection
 from octop_memory.operations.migration.export import export_namespace
 from octop_memory.operations.migration.portable.models import (
     HOST_DEFAULT_PATHS,
@@ -125,22 +125,6 @@ def pack(
     """
     src = _resolve_source(source)
 
-    # Verify the source is not empty
-    if src.raw_event_count == 0:
-        # Recount (SourceInfo may have been constructed manually)
-        from octop_memory.operations.migration.portable.sources import _count_table
-
-        uri = Path(src.db_path).resolve().as_uri() + "?mode=ro"
-        try:
-            with closing(sqlite3.connect(uri, uri=True)) as conn:
-                count = _count_table(conn, f"{src.namespace}_raw_events")
-        except sqlite3.Error:
-            logger.warning("failed to recount raw events for %s", src.namespace, exc_info=True)
-            count = 0
-
-        if count == 0:
-            raise ValueError(f"nothing to migrate: namespace {src.namespace!r} has no raw_events data.")
-
     # Determine the output path
     packed_at = datetime.now(UTC)
     ts = packed_at.strftime("%Y%m%d-%H%M")
@@ -167,16 +151,19 @@ def pack(
         with closing(Memory(namespace=src.namespace, backend_config={"db_path": str(snapshot)})) as memory:
             export_summary = export_namespace(memory, tmp_jsonl_gz, gzip_compress=True)
 
+        protected = protection.RECEIPTS in export_summary.counts
+        if not protected and not export_summary.counts["raw_events"]:
+            raise ValueError(f"nothing to migrate: namespace {src.namespace!r} has no raw_events data.")
         if progress:
             progress(export_summary.total_rows, export_summary.total_rows, "packing")
 
         # Build the manifest
         manifest: dict[str, Any] = {
             "pkg_version": PKG_VERSION,
-            "export_version": EXPORT_VERSION,
+            "export_version": protection.PROTECTED_VERSION if protected else EXPORT_VERSION,
             "source_host_kind": src.host_kind,
             "source_namespace": src.namespace,
-            "source_db_path": src.db_path,
+            **({} if protected else {"source_db_path": src.db_path}),
             "agent_name": src.agent_name,
             "packed_at": packed_at.isoformat(),
             "tool_version": _TOOL_VERSION,

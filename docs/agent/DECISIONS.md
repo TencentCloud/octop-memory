@@ -603,3 +603,24 @@ the remaining slots and budget. The contact does not become the next pronoun tar
 A low relative score does not establish that no answer exists. Check a concrete conflict
 against the whole visible set. For an empty first-person event lookup, require a unique
 account owner and matching calendar windows to use a later report. Preserve record times.
+
+## Selective writing and scoped recall (unreleased)
+
+⚠️ Recall/write path change. Extend the source checks in ADR-065 and the retrieval
+limits in ADR-066 and ADR-067. Preserve the existing host ownership of manual documents.
+
+- Ask the six selection questions in the existing batch request. Keep the shortest
+  sufficient quote, its speaker and the conditions that determine future use. This
+  avoids a separate model round trip per claim. A missing condition or uncertain
+  source can require review. An explicit conflict inspection produces advice only.
+- Store a verified appointment's effective day separately from approval time. An
+  immediate replacement would hide the current role too soon. Reopening the prior
+  term after a withdrawal would invent a change. Conflicting dates can leave a gap.
+- Retain scoped restrictions across source cleanup and migration. A protected stream
+  needs a compatible reader and the original host identity. This costs metadata
+  and limits portable rewrites, but prevents a restore from silently lifting a stop.
+- Match the requested object and leave audience checks to the host. Recover one missing
+  piece of evidence from the existing shortlist only when independent support justifies
+  replacing a lower-ranked item. Keep lexical-first vector fallback opt-in because a
+  plausible keyword match can still miss a better semantic answer. Compare false
+  injections, complete evidence coverage and latency together before enabling it.

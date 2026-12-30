@@ -62,13 +62,19 @@ For raw hits, the multi-source recall path sets `role_hint` to `user`, `assistan
 
 ### Candidate evidence
 
-Candidate v3.0 asks the model to check each standalone assertion against the full source, including negation, duration and corrections. Keep one continuous passage of up to 200 characters in `verbatim_quote`. An exact longer passage can be verified from its stored span and digest. For a single source the service can compare one explicit amount, date or quantity per dimension on each side. These checks cannot prove the claim.
+The v3.1 extractor in this checkout asks the model to assess each claim separately. Who spoke, and about whom? What was confirmed or changed? When would it help, and for how long? Keep a minimal standalone assertion with its conditions, negation and corrections. Approval alone does not prove execution.
+
+Default capture can keep a short reply such as “Thursday” when it answers an eligible adjacent question. Quote the user and cite the question for context. Custom `capture.min_message_chars`, role restrictions and privacy settings still apply.
+
+The parser skips claims marked `basis=proposed`, `retention=temporary` or `retention=private`. Promotion can automatically accept a supported fact, including a dated event. It holds `basis=inferred`, `retention=uncertain` and dated preferences or changes for review. Keep a continuous passage of up to 200 characters in `verbatim_quote`. Longer quotes can be checked against the stored span and digest. For a single source the service can compare one explicit amount, date or quantity per dimension on each side. These checks cannot prove the claim.
 
 For a property with one current value, the model can add `scope`, `aspect` and a literal `value` from the quote. Each label is at most 160 characters. An optional `relation` distinguishes `new`, `repeat`, `change`, `conflict` and `exception`. Older Candidates need no migration. For example, “English for this week's report only” is a temporary exception. “From now on, use English for weekly reports” proposes a lasting change.
 
 A verified repeat can add evidence. Without property labels, merging requires the same assertion or a second model verdict of `repeat`. Promotion can compare one eligible pair if identity resolution left the model call available. An unresolved similar pair stays in `conflict` when the model is unavailable or abstains. Approving similarity alone adds a fact and leaves the old one active. For new promotion decisions, a replacement requires an explicit model change or conflict, a recorded target that still matches uniquely and human approval.
 
 When a Candidate is in `needs_review` with a reason starting with `evidence review:`, show the assertion alongside the quoted event. For example, “only this week” can change the meaning of a standing preference. The checks flag some discrepancies and can miss others. A reviewer can explicitly approve or reject the draft. The stale-candidate fallback skips these drafts and rechecks evidence for older ones.
+
+Run `octop-memory --db ./demo.sqlite --namespace demo entity dream --review-conflicts` on an existing store to inspect recent conflicts. The default limit is 20. Set `--limit` to 1–100 or repeat `--candidate-id ID` within that limit. This mode reports IDs, verdicts and reason codes without model calls, approvals or changes to facts, drafts, cursors or journals. Normal database initialization and migrations still run.
 
 **Explicit prompt quotation (Python).** Default prefetch remains Atom-only. Pass both IDs when available. This feature does not change ordinary tool search.
 
@@ -150,6 +156,8 @@ The graph must accept int64 `input_ids` and `attention_mask`, optionally `token_
 
 Pass the inner object as `Memory(..., embedding_config=config["embedding"])` in Python. The CLI and built-in MCP read the top-level section. Search through `MemoryService.recall()` or MCP `memory_search`; a returned path opens with `memory_get`. Call `memory.close()` when the host releases its instance.
 
+With managed embeddings enabled, `embedding.prompt_fallback_only` accepts only a boolean (default `false`). Set it to `true` to try lexical Atom retrieval first during automatic prefetch. Hybrid retrieval runs only if no eligible lexical candidates remain and time permits. Both passes share one deadline. Explicit MCP and multi-source searches are unchanged. Reopen the instance without rebuilding the index. Startup and write costs still apply.
+
 For Atom-only retrieval, try these settings independently inside the `embedding` section. Both default to off. Reopen the instance after a change. Neither requires a new index.
 
 ```json
@@ -195,9 +203,17 @@ Use `query_max_length` to shorten only the query. It accepts an integer from 8 t
 
 Managed Chroma filters resolved owner IDs before taking the nearest neighbors and verifies returned Atoms against the current SQL ledger. On an entity merge, the database commits before the projection repairs owner metadata. Re-run the sync command after a failed repair or changes by an older writer. Unchanged text with only an outdated owner does not require embedding again. Local ONNX providers in one process reuse a CPU session for the same graph file identity, thread count and revision while a provider is alive. Tokenizers, prefixes, namespaces and data remain separate. Model initialization still affects the first request.
 
-Automatic recall combines lexical and optional semantic ranks across eligible Atoms. A direct request to forget something is excluded as evidence. A recognized request records a cutoff for the exact short statement within the same scope. Earlier matches and linked replies are screened at recall, projection, tool search, `memory_get` and Codex MCP review. Inactive Atoms and excluded raw links appear missing. A later restatement is fresh evidence.
+## Recall and withdrawals
 
-Upgrades cannot reconstruct missing cutoffs from old control messages. Earlier evidence may still be available in those stores. Audit records remain stored. Existing summaries, host files, older projections and paraphrases need separate handling. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
+Automatic recall checks the requested person, project, identifier and time window. For supported personal weekly report and meeting questions, pass a timezone-aware `now`. A verified one-week change or cancellation applies to the local week indicated by the original statement. Conflicting evidence can leave the result empty. These lookups never schedule actions.
+
+Recognized requests such as “Just translate this” skip automatic recall. When it detects a request to publish a roster, automatic recall filters private explanations and individual restrictions, checks the cited sources and disables raw quotations even with `include_evidence=True`. Hosts must still authorize tool reads and publication. For strict isolation, skip recall and history tools.
+
+Supply stable host and user IDs. Without a user ID, the session and thread define the scope. Verified participants control only their own statements in that conversation. A recognized withdrawal excludes earlier matches for an exact short statement or supported field and screens linked replies. A later statement can supply fresh evidence. A lasting field opt-out also blocks new matches until explicit resumption.
+
+Runtime capture can omit restricted text and a linked reply before indexing. An independent clause can still support a fact while history tools hide the original mixed message. Extraction, approval, recall, projection, tool search and Codex review recheck sources. Excluded Atom and raw paths appear missing in `memory_get`.
+
+Withdrawal restricts use. Existing archive text can remain. After raw garbage collection, retained markers can keep evidence blocked, but a missing mixed source can no longer authorize its surviving clause. Older stores may lack markers. Check legacy summaries, host files, indexes and paraphrases separately. See [retention limits](agent/KNOWN_RISKS.md#retrieval-quality-and-validation).
 
 To verify a prior request or recommendation, search original dialogue explicitly. Use IDs from the active runtime to exclude the current thread and session.
 
@@ -305,11 +321,13 @@ Stop hooks pass new transcript bytes to a local parser, which calls `memory_capt
 
 The Codex installer also exposes `memory_get` and `memory_save` through Streamable HTTP MCP. Recall hits include a `path` that `memory_get` can open. A local header helper reads the token from the hook configuration. Set `OCTOP_CODEX_READ_ONLY=1` for a read-only token to expose only `memory_get` and disable capture. After installation, restart the MCP connection in Settings, check `/mcp`, and review the hooks in Settings or with `/hooks` in the CLI.
 
-With a writable token, set `OCTOP_CODEX_EXTRACTION=codex` at install time to use the current Codex chat model. After capture, Stop requests one continuation for a turn with stored user evidence. The model may use `memory_propose` to submit a single batch of up to three independently updateable facts, each with a standalone assertion and its own event ID and exact evidence quote. This uses Codex model quota. `memory_save` remains an explicit durable write. Choose `OCTOP_CODEX_EXTRACTION=server` to restore server extraction. Both the installer and server must support proposals.
+With a writable token, set `OCTOP_CODEX_EXTRACTION=codex` at install time to use the current Codex chat model. After capture, Stop requests one continuation for a turn with stored user evidence. The model may use `memory_propose` to submit up to three independent facts per turn, each with a standalone assertion, event ID and exact quote. This uses Codex model quota. `memory_save` remains an explicit durable write. Choose `OCTOP_CODEX_EXTRACTION=server` to restore server extraction. Both the installer and server must support proposals.
 
 For a Codex terminal using an Octop-hosted model, choose a model on its read/write token in Shared Memory and run the generated setup prompt. The installer sets `OCTOP_CODEX_EXTRACTION=octop` and `OCTOP_CODEX_REVIEW_URL` to the Octop review endpoint (HTTPS or loopback). The Stop hook queues evidence IDs, the selected model reviews only this token’s captured user messages, and sends each assertion with a separate exact evidence quote. The provider credential stays in Octop.
 
-Both review modes classify intent and duration for each clause. A standing request phrased as a question can qualify. Skip temporary instructions and information requests. For Octop compatibility, return only `new`, `repeat`, `change` or `conflict`. Omit temporary clauses while retaining the durable ones in the same turn. Native review calls `memory_codex_related`. Delegated review uses `memory_codex_review_evidence`. Both reject batches with withdrawn sources. Proposal retries recheck the evidence. Related drafts and Atoms are screened against every citation, including later additions.
+Both review modes classify intent and duration per clause. A standing request phrased as a question can qualify. Skip temporary instructions and information requests. For Octop compatibility, return only `new`, `repeat`, `change` or `conflict`. Native review calls `memory_codex_related`. Delegated review uses `memory_codex_review_evidence`.
+
+Retries recheck the caller, turn and citations. A retry can add a missed `new` property with its own quote, `scope`, `aspect` and verbatim `value`, up to the same three-fact limit. Existing IDs and order stay stable. After partial withdrawal, only eligible entries can be returned and no further additions are allowed. For mixed messages, the surviving clause must also support the labels shown in related drafts and Atoms.
 
 For `host-facts/v2`, a new fact enters review. A repeat must match the assertion or the same scoped property with the previous value supported by the new quote. Known labels must agree. If the wording differs, the receiving assertion also undergoes evidence checks. A draft held for evidence review cannot receive a merge. A valid `change` always enters `conflict`, even when the correction is explicit. For a replacement, supply the matching record's `target_id` and quote the new value and the user's change instruction together. Approval rechecks that the linked target remains eligible and unique. The old Atom or draft remains in place until approval. History is retained.
 
@@ -488,7 +506,12 @@ Check layer, content, and namespace, then verify the model prompt actually uses 
 Enabled file indexing scans root MEMORY.md/USER.md/DREAMS.md, date-named `memory/*.md` including slug variants,
 and `topics/*.md`/`projects/*.md`. Custom allowlists use safe relative Markdown globs, not the whole workspace.
 Hits are SQLite index snapshots, even with PG memory; file indexing is not completed semantic document review.
-Migration uses core CLI `portable list-sources / pack / adopt / doctor`; exported `.hmpkg` contains memory and must not be committed.
+
+## JSONL and portable migration
+
+Use the core CLI `portable list-sources / pack / adopt / doctor`. JSONL and `.hmpkg` can contain archived text. Keep both out of source control and import only from trusted sources. Checksums cannot authenticate the sender.
+
+Exports with retention records use JSONL v2, also inside `.hmpkg`. They require a compatible reader. For `portable adopt`, keep the default `--host-rewrite keep` to preserve withdrawal scopes. Protected imports validate retention records and footer counts, apply atomically and preserve active local stops and holds. Protected exports of `atoms` or `candidates` require `raw_events`. For `entity_pages`, include `entities`, `atoms` and `raw_events`. Exports without protection records remain v1. Legacy archives may lack the evidence needed to restore restrictions.
 
 ## Upgrading the raw search index
 
