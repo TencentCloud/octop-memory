@@ -45,6 +45,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Fixed
 
+- Candidate extraction can retry a batch once when every item has an incompatible subject role or a missing or invalid recommended action. Recovered candidates require review. An unsuccessful retry leaves the extraction cursor unchanged.
+
 - Preserve valid JSON containing nested code fences and keep failed extraction batches retryable. Recheck withdrawn or restricted evidence during approval, consolidation, page regeneration and cleanup.
 - Keep account writes and duplicate detection scoped to one owner. Conflicting transcript speakers, ambiguous accounts and unsafe preference changes stay in review. Personal follow-ups and contact lookups check the resolved person.
 - Explicit history lookup keeps evidence from completed terms when another term times out. Search warns about incomplete results, including when there are no hits.

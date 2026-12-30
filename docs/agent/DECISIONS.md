@@ -29,6 +29,12 @@ This supports tests, inspection, and retries, but callers must distinguish failu
 The extractor currently calls the model in batches and stops at the first failed batch. Only after the entire extraction
 pass succeeds does Runtime atomically commit candidates and the `extracted_ids/v1/<session>` cursor, then advance memory state.
 Runtime does not persist partial successes batch by batch; candidate/cursor write failures roll back together.
+A rejected role or action must never silently change ownership or authorize promotion.
+Re-extract a wholly rejected batch once when the shared budget permits. Keep valid
+siblings without a second model pass. Hold all candidates from a field correction
+for review because a new generation can drop a previous restriction or change identity.
+A failed or empty correction leaves the cursor
+available for a later pass.
 See [extraction and durable progress](PROJECT_MAP.md#extraction-and-durable-progress) for budgets and downstream-stage boundaries.
 
 ## ADR-004: Rule-first promotion (Accepted)
