@@ -181,6 +181,8 @@ Shape of the installer-managed `config.json`:
 
 The server tracks usage per issued token. Revoking one client's token disables only that client while other terminals in the same space keep working.
 
+If no token is configured in `config.json`, both recall and transcript capture can use `OCTOP_MEMORY_MCP_URL`, `OCTOP_MEMORY_MCP_TOKEN` and the optional `OCTOP_TOKEN_HEADER` (default `Authorization`). When the file contains a token, the hooks use the connection settings from that file together, without mixing in environment values.
+
 ## Verification
 
 ```bash
