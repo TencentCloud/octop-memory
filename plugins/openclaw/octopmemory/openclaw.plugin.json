@@ -35,7 +35,11 @@
     "backend": {
       "label": "Storage backend",
       "placeholder": "sqlite",
-      "help": "sqlite (default) writes a local file; postgres shares a PostgreSQL cluster across agents. Postgres requires OCTOP_MEMORY_DSN to be set in this process's own environment before the bridge is spawned — never put a DSN in this config, it would leak into process listings."
+      "help": "sqlite (default) stores a local file. postgres reads OCTOP_MEMORY_DSN from the bridge environment. remote uses HTTP MCP for trusted owner-private sessions."
+    },
+    "remote_config": {
+      "label": "Private MCP configuration file",
+      "help": "Absolute path written by octop-memory install openclaw --url. Keep the bearer token in this private file."
     }
   },
   "configSchema": {
@@ -51,13 +55,43 @@
       "mode": {
         "type": "string",
         "enum": ["self-hosted"],
-        "description": "Deployment mode. Only 'self-hosted' is supported; the process still owns its own storage (see 'backend' for sqlite vs. shared postgres)."
+        "description": "The plugin uses a self-hosted Python bridge. The backend selects its storage or remote connection."
       },
       "backend": {
         "type": "string",
-        "enum": ["sqlite", "postgres"],
+        "enum": ["sqlite", "postgres", "remote"],
         "default": "sqlite",
-        "description": "Storage engine for this namespace. postgres requires OCTOP_MEMORY_DSN set in the environment of the process that spawns the bridge (inherited by the subprocess automatically) — the DSN must never be placed in this config file, since it embeds a password and config-json is visible in process listings."
+        "description": "Local SQLite, PostgreSQL via OCTOP_MEMORY_DSN, or HTTP MCP via remote_config. Remote memory requires the host to authorize an owner-private audience."
+      },
+      "remote_config": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Absolute path to a private connection file read by the Python bridge. Required for remote only."
+      },
+      "llm": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Local extraction configuration. Remote mode uses the server model.",
+        "properties": {
+          "endpoint": { "type": "string" },
+          "model": { "type": "string" },
+          "model_heavy": { "type": "string" },
+          "api_key_env": { "type": "string" },
+          "api_key": { "type": "string", "description": "Legacy field. Prefer api_key_env." },
+          "timeout_seconds": { "type": "number" },
+          "max_retries": { "type": "integer" }
+        }
+      },
+      "extraction": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Local extraction policy. Remote capture requests candidates only.",
+        "properties": {
+          "promote": { "type": "boolean" },
+          "regen_pages": { "type": "boolean" },
+          "max_candidates": { "type": "integer" },
+          "page_regen_limit": { "type": "integer" }
+        }
       },
       "db_path": {
         "type": "string",
@@ -195,7 +229,7 @@
           },
           "extract_on_agent_end": {
             "type": "boolean",
-            "description": "Trigger L0->L1/L2/L3 extraction (bridge extract) after each agent_end capture. Only takes effect when llm.endpoint is configured. Default true."
+            "description": "Request extraction on agent_end. Local storage needs llm.endpoint. Remote capture uses the server model. Default true."
           }
         }
       },

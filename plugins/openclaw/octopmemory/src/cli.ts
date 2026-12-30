@@ -48,10 +48,11 @@ export function registerOctopmemoryCli(
 ): void {
   const program = programArg as CommanderProgram;
   const bridgeProvider = getBridge ?? (() => Promise.reject(new Error("octopmemory bridge is unavailable")));
+  const remote = api.pluginConfig?.backend === "remote";
 
   const root = program.command("octopmemory").description("Inspect, search, and maintain OctopMemory.");
 
-  root
+  if (!remote) root
     .command("setup")
     .description("One-click setup: resolve/bootstrap the Python bridge, write config, smoke-test.")
     .option("--quick", "Use zero-dependency defaults (balanced profile, FTS-only).")
@@ -73,6 +74,9 @@ export function registerOctopmemoryCli(
       const { runSetup, SetupError } = await import("./setup.js");
       const o = opts as Record<string, unknown>;
       try {
+        if (o.backend === "remote") {
+          throw new SetupError("Configure remote memory with octop-memory install openclaw --url <endpoint>.");
+        }
         await runSetup({
           profile: o.profile as never,
           namespace: o.namespace as string | undefined,
@@ -100,6 +104,10 @@ export function registerOctopmemoryCli(
     .command("status")
     .description("Show bridge health, active config, and storage counts.")
     .action(async () => {
+      if (remote) {
+        console.log("Remote Octop Memory configured. Run octop-memory doctor openclaw and verify an owner-private turn.");
+        return;
+      }
       await withBridge(bridgeProvider, async (bridge) => {
         const stats = await bridge.call("stats", {});
         console.log(renderStatus(stats));
@@ -140,6 +148,8 @@ export function registerOctopmemoryCli(
         console.log(renderShowResult(result));
       });
     });
+
+  if (remote) return;
 
   root
     .command("reindex")

@@ -67,18 +67,19 @@ def has_user_notes(markdown: str) -> bool:
 def merge_user_notes(generated_body: str, preserved_notes: str) -> str:
     """Splice ``preserved_notes`` into ``generated_body``.
 
-    - If ``preserved_notes`` is empty, return ``generated_body`` unchanged.
+    - If ``preserved_notes`` is empty, keep only the generated summary.
     - If ``generated_body`` already contains a ``## My Notes`` block, we
       DROP that LLM-emitted version (the LLM is forbidden to write into
       the notes section; this is defensive normalization).
     - The preserved block is appended with one blank line separator.
     """
     body = generated_body or ""
-    if not preserved_notes:
-        return body.rstrip()
-
     cleaned_body, _llm_notes = extract_user_notes(body)
     cleaned_body = cleaned_body.rstrip()
+    # Model-invented notes could otherwise become permanent on the next
+    # regeneration, even after the original evidence was withdrawn.
+    if not preserved_notes:
+        return cleaned_body
 
     if not cleaned_body:
         return preserved_notes.rstrip()

@@ -22,9 +22,11 @@ themselves, per its README).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,10 @@ DEFAULT_EXTENSIONS_DIR = DEFAULT_OPENCLAW_HOME / "extensions"
 DEFAULT_HOST_FILES_ALLOW = ["topics/*.md", "projects/*.md"]
 
 PLUGIN_ID = "octopmemory"
+_REMOTE_NOTICE = (
+    "Remote hooks need an owner-private OpenClaw session with memoryAudience support. "
+    "Restart the gateway and verify in an owner DM."
+)
 # Must match the TS plugin's fallback and setup.ts defaultNamespace() so the
 # CLI, the plugin, and docs/integrations.md all resolve the same SQLite path.
 DEFAULT_NAMESPACE = "openclaw__default"
@@ -167,7 +173,166 @@ def _resolve_bridge_config(bridge_python: str | None) -> dict[str, str]:
     return {"python": sys.executable, "log_level": "info"}
 
 
+# Only these fields change when switching between a local store and MCP.
+# Keep unrelated fields (particularly llm.api_key) solely in the original file.
+_MANAGED_FIELDS = (
+    "profile",
+    "mode",
+    "backend",
+    "db_path",
+    "namespace",
+    "host_files_root",
+    "host_files_allow",
+    "bridge",
+    "capture",
+    "recall",
+    "privacy",
+    "compaction",
+)
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    """Atomically publish a private file, with no shared temporary name."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+        tmp_path.replace(path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+class _RemoteFiles:
+    """Own only the credentials created for this specific OpenClaw config."""
+
+    def __init__(self, config: Path) -> None:
+        suffix = "" if config.name == "openclaw.json" else "-" + hashlib.sha256(config.name.encode()).hexdigest()[:16]
+        home = config.parent.resolve() / "octopmemory"
+        self.connection = home / f"remote{suffix}.json"
+        self.state = home / f"remote{suffix}.local.json"
+
+    def read(self, current: dict[str, Any]) -> dict[str, Any] | None:
+        if current.get("remote_config") != str(self.connection):
+            return None
+        if self.state.parent.is_symlink() or self.state.is_symlink() or not self.state.is_file():
+            return None
+        # A saved bridge path can be executed on --local. Trust only
+        # owner-private restore settings from the expected installation.
+        info = self.state.stat()
+        if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            return None
+        try:
+            state = _load_or_init(self.state)
+        except click.UsageError:
+            return None
+        if state.get("owner") != PLUGIN_ID or not isinstance(state.get("local"), dict):
+            return None
+        return state
+
+    def _unchanged(self, state: dict[str, Any]) -> bool:
+        if self.connection.is_symlink():
+            return False
+        if not self.connection.exists():
+            return True
+        if not self.connection.is_file() or self.connection.stat().st_size > 16384:
+            return False
+        return state.get("digest") == hashlib.sha256(self.connection.read_bytes()).hexdigest()
+
+    def install(self, current: dict[str, Any], url: str, token: str, path: Path, payload: bytes) -> None:
+        from octop_memory.adapters.remote import RemoteMemory
+
+        state = self.read(current)
+        if state is None or not self._unchanged(state):
+            if self.connection.parent.is_symlink() or any(
+                f.is_symlink() or f.exists() for f in (self.state, self.connection)
+            ):
+                raise click.ClickException("Refusing to overwrite unmanaged or modified OpenClaw connection files.")
+            local = {k: current[k] for k in _MANAGED_FIELDS if k in current} if "remote_config" not in current else {}
+            state = {"owner": PLUGIN_ID, "local": local}
+        # Roll back both private files on a failed publication. No plaintext
+        # credential backup is written to disk.
+        before = {f: f.read_bytes() if f.exists() else None for f in (self.connection, self.state)}
+        try:
+            RemoteMemory.write_file(self.connection, url, token)
+            state["digest"] = hashlib.sha256(self.connection.read_bytes()).hexdigest()
+            _write_private(self.state, json.dumps(state).encode())
+            _write_private(path, payload)
+        except (OSError, RuntimeError):
+            for file, old_bytes in before.items():
+                if old_bytes is None:
+                    file.unlink(missing_ok=True)
+                else:
+                    _write_private(file, old_bytes)
+            raise
+
+    def remove(self, current: dict[str, Any], *, keep_local: bool) -> None:
+        state = self.read(current)
+        if state is not None:
+            if self._unchanged(state):
+                self.connection.unlink(missing_ok=True)
+            else:
+                click.echo("Preserved an externally modified connection file.")
+            if not keep_local:
+                self.state.unlink(missing_ok=True)
+
+
+def _configure_remote(
+    previous: dict[str, Any],
+    files: _RemoteFiles,
+    *,
+    profile: str | None,
+    namespace: str | None,
+    bridge_python: str | None,
+    recall_mode: str | None,
+    agent_end_hook: bool | None,
+    extract: bool | None,
+) -> dict[str, Any]:
+    preset = profile or previous.get("profile", "balanced")
+    if preset not in PROFILE_CHOICES:
+        raise click.UsageError("Unknown OpenClaw memory profile.")
+    cfg = _profile_config(preset)
+    # Preserve explicit privacy/capture restrictions even on the first switch.
+    keep_settings = not profile or profile == previous.get("profile")
+    if preset == "balanced":
+        cfg["capture"]["min_message_chars"] = 0
+    if keep_settings:
+        cfg = _deep_merge(cfg, {key: previous[key] for key in ("recall", "capture", "privacy") if key in previous})
+    cfg.update(
+        backend="remote",
+        remote_config=str(files.connection),
+        namespace=namespace or previous.get("namespace") or DEFAULT_NAMESPACE,
+        bridge=_resolve_bridge_config(bridge_python),
+    )
+    if previous.get("backend") == "remote" and not bridge_python and previous.get("bridge"):
+        cfg["bridge"] = previous["bridge"]
+    cfg.pop("host_files_allow", None)
+    cfg["compaction"].update(enabled=False, host_file_index_after_flush=False)
+    recall = cfg["recall"]
+    preserve_mode = previous.get("backend") == "remote" or recall.get("mode") == "off"
+    recall.update(mode=recall_mode or (recall["mode"] if preserve_mode else "hybrid"), host_files_policy="off")
+    capture = cfg["capture"]
+    capture.update(host_files_watcher=False, include_tool_calls=False, include_tool_results=False)
+    capture["include_roles"] = [r for r in capture["include_roles"] if r in ("user", "assistant")]
+    if agent_end_hook is not None:
+        capture["agent_end_hook"] = agent_end_hook
+    capture["extract_on_agent_end"] = extract if extract is not None else capture.get("extract_on_agent_end", True)
+    return cfg
+
+
+def _connection_file(config: dict[str, Any]) -> Path:
+    raw = config.get("remote_config")
+    if not isinstance(raw, str) or not Path(raw).is_absolute():
+        raise click.ClickException("Remote OpenClaw needs an absolute remote_config path. Reinstall with --url.")
+    return Path(raw)
+
+
 @openclaw_group.command(name="setup")
+@click.option("--url", help="Use HTTP MCP and a dedicated space token from OCTOP_MEMORY_TOKEN.")
+@click.option("--local", is_flag=True, help="Restore the local backend instead of HTTP MCP.")
+@click.option("--extract/--no-extract", default=None, help="Request extraction after capture (remote default: on).")
 @click.option(
     "--openclaw-config",
     type=click.Path(dir_okay=False, path_type=Path),
@@ -178,9 +343,8 @@ def _resolve_bridge_config(bridge_python: str | None) -> dict[str, str]:
 @click.option(
     "--profile",
     type=click.Choice(PROFILE_CHOICES),
-    default="balanced",
-    show_default=True,
-    help="Scenario preset for recall/capture/privacy defaults.",
+    default=None,
+    help="Scenario preset for recall/capture/privacy defaults (initial default: balanced).",
 )
 @click.option(
     "--namespace",
@@ -238,36 +402,37 @@ def _resolve_bridge_config(bridge_python: str | None) -> dict[str, str]:
 @click.option(
     "--recall-mode",
     type=click.Choice(["off", "tool_hint", "hybrid"]),
-    default="tool_hint",
-    show_default=True,
+    default=None,
     help=(
-        "Memory prompt mode: off=no memory prompt, tool_hint=tools-only hint, "
-        "hybrid=hybrid auto-recall mode (currently falls back to explicit tool guidance)."
+        "Memory prompt mode: off=no memory prompt, tool_hint=tools-only hint (local default), "
+        "hybrid=prefetch active facts when the host invokes the recall prefetch hook (remote default)."
     ),
 )
 @click.option(
-    "--no-agent-end-hook",
-    is_flag=True,
-    default=False,
-    help="Disable D52-C agent_end auto-capture (default on).",
+    "--agent-end-hook/--no-agent-end-hook",
+    default=None,
+    help="Enable or disable agent_end auto-capture (default on).",
 )
 @click.option(
     "--dry-run",
     is_flag=True,
     default=False,
-    help="Print the resulting JSON to stdout instead of writing it.",
+    help="Preview managed plugin settings without writing any files.",
 )
 def setup_cmd(
     openclaw_config: Path,
-    profile: str,
+    profile: str | None,
+    url: str | None,
+    local: bool,
+    extract: bool | None,
     namespace: str | None,
     db_path: Path | None,
     workspace: Path | None,
     host_files_allow: tuple[str, ...],
     no_host_files_watcher: bool,
     bridge_python: str | None,
-    recall_mode: str,
-    no_agent_end_hook: bool,
+    recall_mode: str | None,
+    agent_end_hook: bool | None,
     dry_run: bool,
 ) -> None:
     """Wire ``plugins.slots.memory: octopmemory`` into ``openclaw.json``.
@@ -278,82 +443,179 @@ def setup_cmd(
     """
     cfg = _load_or_init(openclaw_config)
     plugins = cfg.setdefault("plugins", {})
+    if not isinstance(plugins, dict) or any(not isinstance(plugins.get(k, {}), dict) for k in ("slots", "entries")):
+        raise click.UsageError("Expected JSON objects for OpenClaw plugins, slots and entries.")
     slots = plugins.setdefault("slots", {})
     entries = plugins.setdefault("entries", {})
-
     slots["memory"] = PLUGIN_ID
+    entry = entries.setdefault(PLUGIN_ID, {})
+    if not isinstance(entry, dict) or not isinstance(entry.get("hooks", {}), dict):
+        raise click.UsageError("Invalid OpenClaw memory plugin entry.")
+    current = entry.get("config", {})
+    if not isinstance(current, dict) or current.get("backend", "sqlite") not in ("sqlite", "postgres", "remote"):
+        raise click.UsageError("Invalid OpenClaw memory configuration. Check the backend before setup.")
+    if any(not isinstance(current.get(k, {}), dict) for k in ("recall", "capture", "privacy", "bridge")):
+        raise click.UsageError("Expected JSON objects for OpenClaw memory settings.")
+    if local and url is not None:
+        raise click.UsageError("Choose --url or --local.")
+    was_remote = current.get("backend") == "remote"
+    if "remote_config" in current and not was_remote:
+        raise click.UsageError("OpenClaw has remote_config without backend=remote. Check the existing settings.")
+    remote = url is not None or (was_remote and not local)
+    files = _RemoteFiles(openclaw_config)
+    token = os.getenv("OCTOP_MEMORY_TOKEN", "")
+    if remote:
+        from octop_memory.adapters.remote import RemoteError, RemoteMemory
 
-    plugin_cfg = _profile_config(profile)
-    # Always write the namespace: when omitted the TS plugin derives one from
-    # its runtime plugin id (e.g. 'openclaw__octopmemory'), which diverges
-    # from the documented default and from setup.ts.
-    plugin_cfg["namespace"] = namespace or DEFAULT_NAMESPACE
-    # Always write an explicit db_path, under the OpenClaw home. Sandboxed
-    # deployments (openclaw-security/bwrap) replace $HOME with a tmpfs inside
-    # plugin subprocesses and only bind a whitelist back in — ~/.openclaw is
-    # on it, the old implicit default ~/.octopmemory is not, so a store
-    # there is invisible to the bridge. Explicit also keeps the migration
-    # tools (portable adopt/doctor) pointed at the same file.
-    resolved_db = (
-        db_path.expanduser()
-        if db_path is not None
-        else openclaw_config.parent / "octopmemory" / plugin_cfg["namespace"] / "memory.sqlite"
-    )
-    plugin_cfg["db_path"] = str(resolved_db)
-    plugin_cfg["bridge"] = _resolve_bridge_config(bridge_python)
-    plugin_cfg["recall"]["mode"] = recall_mode
-    plugin_cfg["capture"]["agent_end_hook"] = not no_agent_end_hook
-    patterns = _split_csv_options(host_files_allow) or list(DEFAULT_HOST_FILES_ALLOW)
-    plugin_cfg["host_files_allow"] = patterns
-    if no_host_files_watcher:
-        plugin_cfg["capture"]["host_files_watcher"] = False
-        plugin_cfg.pop("host_files_root", None)
-    elif workspace is not None or plugin_cfg["capture"].get("host_files_watcher") is True:
-        workspace_root = workspace or _default_openclaw_workspace()
-        plugin_cfg["capture"]["host_files_watcher"] = True
-        plugin_cfg["host_files_root"] = str(workspace_root.expanduser().resolve())
+        if db_path is not None or workspace is not None or host_files_allow:
+            raise click.UsageError("Remote memory cannot use --db-path, --workspace or --host-files-allow.")
+        try:
+            if url is not None:
+                if not token and not dry_run:
+                    raise click.UsageError("Set OCTOP_MEMORY_TOKEN to a dedicated space token.")
+                RemoteMemory.validate(url, token or "dry-run")
+            else:
+                RemoteMemory.from_file(
+                    _connection_file(current),
+                    source="openclaw",
+                    namespace=current.get("namespace") or DEFAULT_NAMESPACE,
+                )
+        except RemoteError as exc:
+            raise click.UsageError(str(exc)) from exc
+        managed = _configure_remote(
+            current,
+            files,
+            profile=profile,
+            namespace=namespace,
+            bridge_python=bridge_python,
+            recall_mode=recall_mode,
+            agent_end_hook=agent_end_hook,
+            extract=extract,
+        )
+        if url is None:
+            managed["remote_config"] = current["remote_config"]
     else:
-        plugin_cfg.pop("host_files_root", None)
+        saved = files.read(current) if was_remote else None
+        if was_remote and current.get("remote_config") == str(files.connection) and saved is None:
+            raise click.ClickException("Cannot verify the original local settings. Check the private connection files.")
+        prior = (saved["local"] if saved else {}) if was_remote else current
+        managed = _local_settings(
+            prior,
+            openclaw_config,
+            profile,
+            namespace,
+            db_path,
+            bridge_python,
+            recall_mode,
+            agent_end_hook,
+            extract,
+            workspace,
+            host_files_allow,
+            no_host_files_watcher,
+        )
 
-    entries[PLUGIN_ID] = {
-        "enabled": True,
-        # OpenClaw >=2026.4.29 gates "conversation hooks" (agent_end, llm_input,
-        # llm_output, ...) behind an explicit per-plugin opt-in. Without this
-        # field the host never delivers agent_end, so auto-capture is silently
-        # dead while everything else looks healthy.
-        "hooks": {"allowConversationAccess": True},
-        "config": plugin_cfg,
-    }
-
-    payload = json.dumps(cfg, indent=2, ensure_ascii=False)
+    # Keep custom plugin options in place and never duplicate local LLM
+    # credentials in a recovery file or dry-run output.
+    plugin_cfg = {k: v for k, v in current.items() if k not in _MANAGED_FIELDS and k != "remote_config"}
+    plugin_cfg.update(managed)
+    entry.update(enabled=True, config=plugin_cfg)
+    entry.setdefault("hooks", {}).setdefault("allowConversationAccess", True)
+    prompt_disabled = entry["hooks"].get("allowPromptModification") is False
     if dry_run:
-        click.echo(payload)
+        preview = {
+            "enabled": True,
+            "hooks": {
+                "allowConversationAccess": entry["hooks"]["allowConversationAccess"],
+                **({"allowPromptModification": False} if prompt_disabled else {}),
+            },
+            "config": managed,
+        }
+        click.echo(json.dumps({"plugins": {"slots": {"memory": PLUGIN_ID}, "entries": {PLUGIN_ID: preview}}}, indent=2))
         return
 
-    openclaw_config.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic write so a Ctrl-C in the middle doesn't truncate the user's
-    # existing config.
-    tmp = openclaw_config.with_suffix(openclaw_config.suffix + ".tmp")
-    tmp.write_text(payload + "\n", encoding="utf-8")
-    tmp.replace(openclaw_config)
+    payload = (json.dumps(cfg, indent=2, ensure_ascii=False) + "\n").encode()
+    if url is not None:
+        try:
+            files.install(current, url, token, openclaw_config, payload)
+        except (OSError, RuntimeError) as exc:
+            raise click.ClickException("Cannot write OpenClaw memory configuration.") from exc
+    else:
+        _write_private(openclaw_config, payload)
+        if was_remote and local:
+            files.remove(current, keep_local=False)
     click.echo(f"wrote {openclaw_config}")
     click.echo(f"  plugins.slots.memory = {PLUGIN_ID}")
-    click.echo(f"  plugins.entries.{PLUGIN_ID}.hooks.allowConversationAccess = true")
-    click.echo(f"  plugins.entries.{PLUGIN_ID}.config.namespace = {plugin_cfg['namespace']}")
-    click.echo(f"  plugins.entries.{PLUGIN_ID}.config.db_path = {plugin_cfg['db_path']}")
-    bridge_cfg = plugin_cfg["bridge"]
-    bridge_key = "command" if "command" in bridge_cfg else "python"
-    click.echo(f"  plugins.entries.{PLUGIN_ID}.config.bridge.{bridge_key} = {bridge_cfg[bridge_key]}")
-    if plugin_cfg["capture"].get("host_files_watcher"):
+    click.echo(
+        f"  plugins.entries.{PLUGIN_ID}.hooks.allowConversationAccess = {entry['hooks']['allowConversationAccess']}"
+    )
+    click.echo(f"  plugins.entries.{PLUGIN_ID}.config.namespace = {plugin_cfg.get('namespace', DEFAULT_NAMESPACE)}")
+    if remote:
+        click.echo("  backend = remote (HTTP MCP). Install a matching remote-capable OpenClaw plugin.")
+        if prompt_disabled:
+            click.echo("  allowPromptModification=false prevents automatic remote turns. Check host permissions.")
+        click.echo(f"  {_REMOTE_NOTICE}")
+    elif "db_path" in plugin_cfg:
+        click.echo(f"  plugins.entries.{PLUGIN_ID}.config.db_path = {plugin_cfg['db_path']}")
+    bridge_cfg = plugin_cfg.get("bridge", {})
+    for key in ("command", "python"):
+        if key in bridge_cfg:
+            click.echo(f"  plugins.entries.{PLUGIN_ID}.config.bridge.{key} = {bridge_cfg[key]}")
+            break
+    if "host_files_root" in plugin_cfg:
         click.echo(f"  plugins.entries.{PLUGIN_ID}.config.host_files_root = {plugin_cfg['host_files_root']}")
     click.echo("")
     click.echo("Next steps:")
-    click.echo("  1. Install the plugin: openclaw plugins install @octop-memory/openclaw")
+    if remote:
+        click.echo("  1. Use the matching OpenClaw plugin build with remote_config support.")
+    else:
+        click.echo("  1. Install the plugin: openclaw plugins install @octop-memory/openclaw")
     click.echo("     (or from source: cd plugins/openclaw/octopmemory && npm install && npm run build,")
     click.echo(f"      then cp -r — not symlink — into {DEFAULT_EXTENSIONS_DIR}/{PLUGIN_ID})")
     click.echo("  2. Restart OpenClaw (openclaw gateway restart).")
     click.echo("")
     click.echo(f"Verify: octop-memory openclaw doctor --openclaw-config {openclaw_config}")
+
+
+def _local_settings(
+    prior: dict[str, Any],
+    config: Path,
+    profile: str | None,
+    namespace: str | None,
+    db_path: Path | None,
+    bridge_python: str | None,
+    recall_mode: str | None,
+    agent_end_hook: bool | None,
+    extract: bool | None,
+    workspace: Path | None,
+    host_files_allow: tuple[str, ...],
+    no_host_files_watcher: bool,
+) -> dict[str, Any]:
+    local = {k: prior[k] for k in _MANAGED_FIELDS if k in prior}
+    fresh = not local
+    if fresh or profile is not None:
+        local.update(_profile_config(profile or "balanced"))
+    if fresh or namespace:
+        local["namespace"] = namespace or DEFAULT_NAMESPACE
+    if db_path or fresh or namespace:
+        resolved_db = db_path or config.parent / "octopmemory" / local["namespace"] / "memory.sqlite"
+        local["db_path"] = str(resolved_db.expanduser())
+    if bridge_python or fresh:
+        local["bridge"] = _resolve_bridge_config(bridge_python)
+    if recall_mode is not None or profile:
+        local.setdefault("recall", {})["mode"] = recall_mode or "tool_hint"
+    if agent_end_hook is not None:
+        local.setdefault("capture", {})["agent_end_hook"] = agent_end_hook
+    if extract is not None:
+        local.setdefault("capture", {})["extract_on_agent_end"] = extract
+    if host_files_allow:
+        local["host_files_allow"] = _split_csv_options(host_files_allow)
+    if no_host_files_watcher:
+        local.setdefault("capture", {})["host_files_watcher"] = False
+        local.pop("host_files_root", None)
+    elif workspace or (fresh and local.get("capture", {}).get("host_files_watcher")):
+        local.setdefault("capture", {})["host_files_watcher"] = True
+        local["host_files_root"] = str((workspace or _default_openclaw_workspace()).expanduser().resolve())
+    return local
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +643,7 @@ def doctor_cmd(openclaw_config: Path, extensions_dir: Path) -> None:
     checks pass; WARN-only is still considered healthy.
     """
     failed: list[str] = []
+    remote = False
 
     def ok(msg: str) -> None:
         click.echo(f"  [OK]   {msg}")
@@ -417,7 +680,31 @@ def doctor_cmd(openclaw_config: Path, extensions_dir: Path) -> None:
                 fail(f"plugins.entries.{PLUGIN_ID}.enabled = false")
             else:
                 ok(f"plugins.entries.{PLUGIN_ID}.enabled = true")
+                memory_cfg = entry.get("config", {})
+                remote = memory_cfg.get("backend") == "remote"
+                if remote:
+                    from octop_memory.adapters.remote import RemoteError, RemoteMemory
+
+                    try:
+                        RemoteMemory.from_file(
+                            _connection_file(memory_cfg),
+                            source="openclaw",
+                            namespace=memory_cfg.get("namespace") or DEFAULT_NAMESPACE,
+                        )
+                        ok("Private HTTP MCP configuration is valid (offline check only)")
+                    except (RemoteError, click.ClickException) as exc:
+                        fail(str(exc))
+                    click.echo(f"  {_REMOTE_NOTICE}")
+                elif "remote_config" in memory_cfg:
+                    fail("OpenClaw has remote_config without backend=remote")
                 hooks_cfg = entry.get("hooks")
+                if remote and isinstance(hooks_cfg, dict) and hooks_cfg.get("allowPromptModification") is False:
+                    automatic = memory_cfg.get("recall", {}).get("mode") == "hybrid" or (
+                        memory_cfg.get("capture", {}).get("agent_end_hook", True)
+                        and memory_cfg.get("privacy", {}).get("store_raw_content", True)
+                    )
+                    if automatic:
+                        fail("allowPromptModification=false prevents before_prompt_build for remote turns")
                 if isinstance(hooks_cfg, dict) and hooks_cfg.get("allowConversationAccess") is True:
                     ok(f"plugins.entries.{PLUGIN_ID}.hooks.allowConversationAccess = true")
                 else:
@@ -449,6 +736,10 @@ def doctor_cmd(openclaw_config: Path, extensions_dir: Path) -> None:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if manifest.get("kind") == "memory" and manifest.get("id") == PLUGIN_ID:
                     ok(f"manifest kind=memory id={PLUGIN_ID}")
+                    if remote:
+                        props = manifest.get("configSchema", {}).get("properties", {})
+                        if "remote" not in props.get("backend", {}).get("enum", []) or "remote_config" not in props:
+                            fail("This OpenClaw plugin lacks HTTP MCP support. Install a matching plugin build.")
                 else:
                     fail(f"manifest kind/id mismatch: {manifest.get('id')!r} / {manifest.get('kind')!r}")
             except (json.JSONDecodeError, OSError) as exc:
@@ -477,25 +768,26 @@ def doctor_cmd(openclaw_config: Path, extensions_dir: Path) -> None:
     except ImportError as exc:
         fail(f"bridge server not importable: {exc}")
 
-    # FTS5 is a compile-time SQLite feature, not a pip dependency: the
-    # bridge's whole recall path is FTS5-backed, so a Python whose
-    # bundled SQLite lacks it cannot run at all. Detect it explicitly
-    # rather than letting capture/recall crash at runtime.
-    import sqlite3
+    if not remote:
+        # FTS5 is a compile-time SQLite feature, not a pip dependency: the
+        # bridge's whole recall path is FTS5-backed, so a Python whose
+        # bundled SQLite lacks it cannot run at all. Detect it explicitly
+        # rather than letting capture/recall crash at runtime.
+        import sqlite3
 
-    try:
-        conn = sqlite3.connect(":memory:")
         try:
-            conn.execute("CREATE VIRTUAL TABLE _probe_fts USING fts5(x)")
-        finally:
-            conn.close()
-        ok(f"SQLite {sqlite3.sqlite_version} with FTS5")
-    except sqlite3.OperationalError:
-        fail(
-            f"this Python's SQLite {sqlite3.sqlite_version} has no FTS5 module "
-            "→ use a python.org / Homebrew / conda interpreter, or point bridge.command/python "
-            "at a venv whose sqlite3 has FTS5"
-        )
+            conn = sqlite3.connect(":memory:")
+            try:
+                conn.execute("CREATE VIRTUAL TABLE _probe_fts USING fts5(x)")
+            finally:
+                conn.close()
+            ok(f"SQLite {sqlite3.sqlite_version} with FTS5")
+        except sqlite3.OperationalError:
+            fail(
+                f"this Python's SQLite {sqlite3.sqlite_version} has no FTS5 module "
+                "→ use a python.org / Homebrew / conda interpreter, or point bridge.command/python "
+                "at a venv whose sqlite3 has FTS5"
+            )
 
     click.echo("")
     if failed:
@@ -523,7 +815,8 @@ def uninstall_cmd(openclaw_config: Path) -> None:
     Does NOT delete the SQLite store or the plugin directory; that's a
     separate manual step. We deliberately leave the entries block in
     place so reactivating later (``openclaw setup``) keeps user-tuned
-    options.
+    options. For a remote install disable the entry and remove only
+    unmodified credentials owned by setup. Keep the settings for --local.
     """
     if not openclaw_config.exists():
         click.echo(f"nothing to remove: {openclaw_config} does not exist")
@@ -532,10 +825,17 @@ def uninstall_cmd(openclaw_config: Path) -> None:
     slots = cfg.get("plugins", {}).get("slots", {})
     if slots.get("memory") == PLUGIN_ID:
         del slots["memory"]
-        openclaw_config.write_text(
-            json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        entry = cfg["plugins"].get("entries", {}).get(PLUGIN_ID, {})
+        current = entry.get("config", {})
+        remote = current.get("backend") == "remote"
+        if remote:
+            # Do not leave active conversation hooks behind when detaching the slot.
+            entry["enabled"] = False
+        _write_private(openclaw_config, (json.dumps(cfg, indent=2, ensure_ascii=False) + "\n").encode())
+        if remote:
+            files = _RemoteFiles(openclaw_config)
+            files.remove(current, keep_local=True)
+            click.echo("Remote hooks disabled. Revoke this installation's token on the memory service.")
         click.echo(f"removed plugins.slots.memory ({PLUGIN_ID}) from {openclaw_config}")
     else:
         click.echo(f"no-op: plugins.slots.memory = {slots.get('memory')!r}, not {PLUGIN_ID!r}")
@@ -616,6 +916,8 @@ def _load_or_init(path: Path) -> dict[str, Any]:
         return {}
     try:
         loaded: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise click.UsageError("Expected an OpenClaw JSON object. Refusing to overwrite.")
         return loaded
     except json.JSONDecodeError as exc:
         raise click.UsageError(f"openclaw config at {path} is not valid JSON: {exc}; refusing to overwrite") from exc

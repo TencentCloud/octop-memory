@@ -18,6 +18,7 @@ Alphabetical list of community and cross-team PR contributors (in addition to co
 | [@HankGuo](https://github.com/HankGuo) | Honor `session_id` filter in standalone MCP `memory_candidates` ([#75](https://github.com/TencentCloud/octop-memory/pull/75)) |
 | [@Iamgs05](https://github.com/Iamgs05) | Accept the command-level `--json` flag for `atom list` and `recall` ([#94](https://github.com/TencentCloud/octop-memory/pull/94)) |
 | [@Juanjuanoio](https://github.com/Juanjuanoio) | Keep authenticated MCP requests running after usage-counter write errors ([#106](https://github.com/TencentCloud/octop-memory/pull/106)) |
+| [@liukewia](https://github.com/liukewia) | Release merge confirmation ([#137](https://github.com/TencentCloud/octop-memory/pull/137)) and task-specific agent guides ([#147](https://github.com/TencentCloud/octop-memory/pull/147)) |
 | [@mig-builds](https://github.com/mig-builds) | SQLite walkthrough of decision replacement and evidence history ([#98](https://github.com/TencentCloud/octop-memory/pull/98)) |
 | [@sofar-3rd](https://github.com/sofar-3rd) | Standalone HTTP MCP quickstart ([#97](https://github.com/TencentCloud/octop-memory/pull/97)) |
 | [@sravan793](https://github.com/sravan793) | Installation hint for missing dependencies in the standalone MCP service ([#91](https://github.com/TencentCloud/octop-memory/pull/91)) |
@@ -39,6 +40,7 @@ Alphabetical list of contributors who filed actionable bug reports, root-cause a
 | [@Juanjuanoio](https://github.com/Juanjuanoio) | Usage-counter write failures rejecting authenticated MCP requests ([#105](https://github.com/TencentCloud/octop-memory/issues/105)) |
 | [@leidake](https://github.com/leidake) | Unbounded extraction session batching & in-memory cursor restart bug ([#25](https://github.com/TencentCloud/octop-memory/issues/25)) |
 | [@ningblue](https://github.com/ningblue) | Interrogative recall bad case report ([#53](https://github.com/TencentCloud/octop-memory/issues/53)) |
+| [@vincentyang2026](https://github.com/vincentyang2026) | False positives in Chinese conflict detection ([#109](https://github.com/TencentCloud/octop-memory/issues/109)) |
 
 ## Bad Case Contributors & Octop Memory Officers (记忆官)
 

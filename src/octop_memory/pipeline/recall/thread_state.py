@@ -5,8 +5,8 @@ Sits one level above the backend's ``upsert_active_entity`` /
 without thinking about LRU eviction or pin-time. Two push paths
 (D41a-D = A + C):
 
-- :func:`push_recall_hits` — fed by reranker output: every entity
-  that contributed a top-K snippet bumps to the head of the stack.
+- :func:`push_recall_hits` — topical results can update the stack when
+  the query has no resolved entity. They cannot establish personal focus.
 - :func:`push_query_mentions` — fed by the parser: literal entity
   names found in the query text bump even if recall didn't hit them
   (covers the "user explicitly named the entity but we have no

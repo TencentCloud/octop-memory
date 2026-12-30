@@ -25,7 +25,9 @@ def _is_image_block(line: str) -> bool:
 
 def raw_search_text(content: str) -> str:
     """Exclude serialized image blocks and image-only placeholders from search."""
-    if "{" not in content and "\n" not in content:
+    # Ordinary multi-line answers need no per-line processing. Every JSON
+    # image block starts with "{", and placeholders must occur verbatim.
+    if "{" not in content and ("\n" not in content or not any(marker in content for marker in IMAGE_PLACEHOLDERS)):
         text = content.strip()
         return "" if text in IMAGE_PLACEHOLDERS else text
 

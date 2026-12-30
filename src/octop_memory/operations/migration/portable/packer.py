@@ -11,15 +11,16 @@ import io
 import json
 import logging
 import sqlite3
-import sys
 import zipfile
 from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from octop_memory.core import Memory
-from octop_memory.operations.migration import EXPORT_VERSION
+from octop_memory.operations.migration import EXPORT_VERSION, protection
 from octop_memory.operations.migration.export import export_namespace
 from octop_memory.operations.migration.portable.models import (
     HOST_DEFAULT_PATHS,
@@ -92,36 +93,14 @@ def _resolve_source(source: SourceInfo | str) -> SourceInfo:
     )
 
 
-def _open_memory_ro(db_path: str, namespace: str) -> Memory:
-    """Open the SQLite db in read-only mode and return a Memory instance.
-
-    Note: Memory itself does not support a read-only mode. We first verify the
-    db can be opened read-only, then open it normally (read-only usage only).
-    """
-    # First verify it can be opened read-only
-    uri = f"file:{db_path}?mode=ro"
+def _snapshot_source(db_path: str, snapshot: Path) -> None:
+    """Include committed WAL rows without running schema upgrades on the source."""
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     try:
-        conn = sqlite3.connect(uri, uri=True)
-        # Check whether there are un-checkpointed WAL writes
-        try:
-            wal_path = Path(db_path + "-wal")
-            if wal_path.exists() and wal_path.stat().st_size > 0:
-                print(
-                    f"[portable] warning: {db_path} is in WAL mode with un-checkpointed "
-                    f"writes; read-only access still works but data may not be up to date.",
-                    file=sys.stderr,
-                )
-        except OSError:
-            logger.warning("failed to inspect WAL for %s", db_path, exc_info=True)
-        conn.close()
+        with closing(sqlite3.connect(uri, uri=True)) as source, closing(sqlite3.connect(snapshot)) as target:
+            source.backup(target)
     except (sqlite3.Error, OSError) as exc:
-        raise ValueError(f"failed to open source database {db_path} read-only: {exc}") from exc
-
-    return Memory(
-        namespace=namespace,
-        backend="sqlite",
-        backend_config={"db_path": db_path},
-    )
+        raise ValueError(f"failed to snapshot source database {db_path}: {exc}") from exc
 
 
 def pack(
@@ -146,23 +125,6 @@ def pack(
     """
     src = _resolve_source(source)
 
-    # Verify the source is not empty
-    if src.raw_event_count == 0:
-        # Recount (SourceInfo may have been constructed manually)
-        from octop_memory.operations.migration.portable.sources import _count_table
-
-        uri = f"file:{src.db_path}?mode=ro"
-        try:
-            conn = sqlite3.connect(uri, uri=True)
-            count = _count_table(conn, f"{src.namespace}_raw_events")
-            conn.close()
-        except sqlite3.Error:
-            logger.warning("failed to recount raw events for %s", src.namespace, exc_info=True)
-            count = 0
-
-        if count == 0:
-            raise ValueError(f"nothing to migrate: namespace {src.namespace!r} has no raw_events data.")
-
     # Determine the output path
     packed_at = datetime.now(UTC)
     ts = packed_at.strftime("%Y%m%d-%H%M")
@@ -178,31 +140,30 @@ def pack(
     if progress:
         progress(0, -1, "opening")
 
-    # Open Memory (after read-only verification, open normally to use the export API)
-    memory = _open_memory_ro(src.db_path, src.namespace)
+    # Opening Memory upgrades older schemas. Run those migrations on a
+    # private SQLite snapshot and keep the temporary export private too.
+    with TemporaryDirectory(prefix="octop-memory-pack-") as temp:
+        snapshot = Path(temp) / "memory.sqlite"
+        _snapshot_source(src.db_path, snapshot)
+        tmp_jsonl_gz = Path(temp) / "data.jsonl.gz"
+        if progress:
+            progress(0, -1, "exporting")
+        with closing(Memory(namespace=src.namespace, backend_config={"db_path": str(snapshot)})) as memory:
+            export_summary = export_namespace(memory, tmp_jsonl_gz, gzip_compress=True)
 
-    # First export to an in-memory gzip JSONL
-    if progress:
-        progress(0, -1, "exporting")
-
-    tmp_jsonl_gz = out_path.with_suffix(".tmp.jsonl.gz")
-    try:
-        export_summary = export_namespace(
-            memory,
-            tmp_jsonl_gz,
-            gzip_compress=True,
-        )
-
+        protected = protection.RECEIPTS in export_summary.counts
+        if not protected and not export_summary.counts["raw_events"]:
+            raise ValueError(f"nothing to migrate: namespace {src.namespace!r} has no raw_events data.")
         if progress:
             progress(export_summary.total_rows, export_summary.total_rows, "packing")
 
         # Build the manifest
         manifest: dict[str, Any] = {
             "pkg_version": PKG_VERSION,
-            "export_version": EXPORT_VERSION,
+            "export_version": protection.PROTECTED_VERSION if protected else EXPORT_VERSION,
             "source_host_kind": src.host_kind,
             "source_namespace": src.namespace,
-            "source_db_path": src.db_path,
+            **({} if protected else {"source_db_path": src.db_path}),
             "agent_name": src.agent_name,
             "packed_at": packed_at.isoformat(),
             "tool_version": _TOOL_VERSION,
@@ -217,11 +178,6 @@ def pack(
             zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
             # Write data.jsonl.gz
             zf.write(tmp_jsonl_gz, "data.jsonl.gz")
-
-    finally:
-        # Clean up the temp file
-        if tmp_jsonl_gz.exists():
-            tmp_jsonl_gz.unlink()
 
     file_size = out_path.stat().st_size
 
