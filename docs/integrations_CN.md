@@ -2,11 +2,72 @@
 
 [English](integrations.md) · **中文**
 
-本页维护外部 Agent 的接入方式、宿主适配和验证约定；当前已有 OpenClaw、Hermes，以及编码终端客户端安装器。
+本页介绍 OpenClaw、Hermes、Wally 和编码终端的接入方式、宿主适配和验证方法。
 核心 API 与开发流程见
 [README](../README_CN.md) 和 [CONTRIBUTING](../CONTRIBUTING.md)，全部文档见 [文档导航](README.md)。
 
-按场景阅读：[Python 宿主](#python-宿主) · [JSON-RPC bridge](#json-rpc-bridge) · [终端客户端](#终端客户端) · [OpenClaw](#openclaw) · [Hermes](#hermes) · [排错](#共同验证与排错) · [旧安装迁移](#更名与已有安装迁移)。
+按场景阅读：[安装宿主适配器](#安装宿主适配器) · [Python 宿主](#python-宿主) · [JSON-RPC bridge](#json-rpc-bridge) · [终端客户端](#终端客户端) · [OpenClaw](#openclaw) · [Hermes](#hermes) · [排错](#共同验证与排错) · [旧安装迁移](#更名与已有安装迁移)。
+
+## 安装宿主适配器
+
+**用的是 Octop 内置 Agent？** 它由 [Octop 与 octop-harness](agent/PROJECT_MAP.md#repository-integration-map) 负责接线，在产品内管理记忆。下表用于外部宿主。自研 Agent 可直接看[接口选择](#自研-agent)。
+
+请使用 Python 3.12+ 虚拟环境。已有记忆服务时按下方命令安装 CLI。自建服务时改用 `octop-memory[server]>=1.0.10`，其中已包含 CLI。
+
+```bash
+python -m pip install 'octop-memory[cli]>=1.0.10'
+octop-memory adapters
+octop-memory install codex --help
+```
+
+`adapters` 列出支持的宿主和能力，`adapters --json` 便于脚本读取。它不检查本机启用状态。若找不到此命令，请检查当前环境和安装来源。可把[接入提示词](../plugins/harness/AI-SETUP.md)交给本机助手，凭据只在本机提供。
+
+### 选择运行宿主
+
+- **七种终端以及远程模式的 Hermes 和 OpenClaw** 连接 [HTTP MCP 服务](../SERVER.md#cli)。已有服务请向管理员领取地址和凭据。自建可按[快速开始](../README_CN.md#多终端共享记忆-mcp)创建空间和 token。同一用户要跨端共享时，在同一空间为每个安装分别签发 `read,write` token。不同用户应隔离空间。在本机私下设置环境变量 `OCTOP_MEMORY_TOKEN`，安装后清除。命令钩子需要能运行 Node.js 和 Python。
+- **Wally Open** 先按[扩展配置](../plugins/wally/README_CN.md)将账号分别映射到独立空间和 token。在 Wally 服务进程设置 `OCTOP_WALLY_CONFIG` 指向私有 JSON 文件。不要给托管 CodeBuddy 再装独立 CLI 钩子。
+- **原生插件** 首次安装时用 `--url` 选择共享空间，省略则使用本地库。请先完成配套安装。为 [Hermes](#hermes) 设置单用户专属 profile，让网关解释器加载本次 Python 包，给 [OpenClaw](#openclaw) 安装本次源码构建的 npm 插件和 bridge。远程模式只在支持用户身份校验的 OpenClaw 所有者私聊中生效。
+
+**只执行对应的一行。** 将回环地址换成客户端可达的服务地址，跨机器使用 HTTPS。Wally 路径指向已有数据目录。
+
+| 宿主 | 安装命令 | 召回、采集与提取 |
+|---|---|---|
+| Codex | `octop-memory install codex --url http://127.0.0.1:8790/mcp/` | `UserPromptSubmit` 召回，`Stop` 采集。默认服务端提取，可选 Codex 或 Octop 代提取。 |
+| Claude Code | `octop-memory install claude-code --url http://127.0.0.1:8790/mcp/` | `UserPromptSubmit` 召回，`Stop` 采集并请求服务端提取。另注册 MCP 工具。 |
+| Cursor | `octop-memory install cursor --url http://127.0.0.1:8790/mcp/` | `beforeSubmitPrompt` 召回，`stop` 采集并请求服务端提取。只安装钩子。 |
+| CodeBuddy CLI | `octop-memory install codebuddy --url http://127.0.0.1:8790/mcp/` | 仅独立 CLI。`UserPromptSubmit` 召回，`Stop` 采集并请求服务端提取。只安装钩子。 |
+| Kiro | `octop-memory install kiro --url http://127.0.0.1:8790/mcp/` | 提示模型调用 MCP 搜索，`Stop` 采集并请求服务端提取。项目模式需另接 MCP。 |
+| DSH | `octop-memory install dsh --url http://127.0.0.1:8790/mcp/` | 仅全局安装。通过 npm 安装原生插件，由插件负责召回、采集和提取策略。 |
+| Antigravity | `octop-memory install antigravity --url http://127.0.0.1:8790/mcp/` | 新装默认 `PreInvocation` 召回，`Stop` 采集并请求服务端提取。保留 MCP 工具，旧安装保留原模式。 |
+| Wally Open | `octop-memory install wally --data-dir /path/to/wally-data` | 原生 Harness 和托管 CodeBuddy 共用一个扩展。默认召回、采集并请求服务端提取。 |
+| Hermes | `octop-memory install hermes --url http://127.0.0.1:8790/mcp/` | `prefetch` 召回，`sync_turn` 采集。远程默认请求服务端提取。首装省略 `--url` 时使用本地库，另行调度提取。 |
+| OpenClaw | `octop-memory install openclaw --url http://127.0.0.1:8790/mcp/` | 远程默认 `hybrid` 预取，`agent_end` 采集并请求服务端提取。首装省略 `--url` 时使用本地库，默认提示调用工具。 |
+
+### 启用与验证
+
+重启宿主或重新打开项目，在宿主内检查并信任已核对的钩子。Wally 也可用 `octop-memory install wally --zip wally.zip` 生成扩展包，上传启用后重启服务。Hermes 和 OpenClaw 重启各自网关，运行 `octop-memory doctor hermes` 或 `octop-memory doctor openclaw` 检查配置。用 `hermes memory status` 确认 provider。本地模式检查对应数据库和预取结果。远程模式还需核对实际服务读写，`doctor` 只检查安装和配置。
+
+对使用**服务端提取**的 HTTP 接入，在[记忆服务端配置模型](../SERVER.md#server-side-extraction)并重启服务。普通终端无需 `review` 权限。用测试空间和有权限的独立 MCP 客户端逐步验证，部分终端不会向模型开放这些工具。
+
+1. **采集**。在会话中说明一条虚构、可长期使用的约定，例如“青桐演示项目的默认数据库是 SQLite”。回合结束后用 `memory_raws(query="青桐")` 核对原文并记录 `session_id`。
+2. **提取**。用 `memory_candidates(session_id=...)` 查候选。`memory_capture(extract=true)` 只在有新原文时尝试提取。采集成功仍可能没有候选，先核对模型配置和提取结果。
+3. **生效**。核对来源后，由独立审核端使用 `review` 权限调用 `memory_promote(candidate_ids=[...])`。检查实际结果，再用 `memory_search(query="青桐", corpus="atom")` 确认命中已生效的长期记忆。
+4. **召回**。用同一空间的另一个接入端或新会话问“青桐演示项目用什么数据库？”查看钩子日志或实际注入的上下文。只有显式工具的客户端请主动搜索并用 `memory_get` 回读。模型回答本身无法证明发生过自动召回。
+
+### 已有安装与升级
+
+- 现有配置、命令和数据继续使用。切换入口无需迁库或另装 `octop-memory-harness`。要更新已复制的钩子，在原范围、原凭据和原提取模式下重跑对应安装。统一命令和[旧安装器](#终端客户端)选一个。不要对同一会话叠加全局和项目钩子。
+- 单项目加 `--project <dir>`，卸载沿用该参数。DSH 会跳过项目安装。保留 Codex 只读模式时，安装前设置 `OCTOP_CODEX_READ_ONLY=1` 并使用只读 token。
+- **Wally 仅采集版升级**时，省略的 `recall` 和 `extract` 均默认开启。如需保持旧行为，升级前显式将两项都设为 `false`。
+- **Antigravity** 旧版仅 MCP 重装保留原行为。升级到自动召回和采集时，先换用读写凭据，安装前设置 `OCTOP_ANTIGRAVITY_MCP_ONLY=0`。只读或纯工具模式见[设置说明](../plugins/harness/README_CN.md#antigravity-mcp)。
+- **原生插件升级**前先备份配置，完成待处理回合并停止网关。已有远程安装省略 `--url` 重装仍沿用远程连接。用 `--local` 显式切回本地库。Hermes 已有 provider 时另需 `--force`，请先核对自定义改动。OpenClaw 可用 `--dry-run` 预览。每次切换后重启网关。切换只改变后续读写，不复制或同步历史记录。
+- 终端卸载示例为 `octop-memory uninstall codex`。`octop-memory uninstall openclaw` 解除记忆槽位绑定并移除 CLI 管理的远程凭据。远程 Hermes 先运行 `octop-memory install hermes --local --force` 清除连接，再按宿主流程禁用 provider。Wally 通过扩展管理器移除。卸载保留记忆库，请另行撤销不再使用的 token。
+
+### 自研 Agent
+
+只需让模型主动查记忆时，注册 [Streamable HTTP MCP](../SERVER.md#mcp-client)。若需自动记忆，由宿主在发给模型前调用 `memory_search(corpus="atom", query=...)` 并注入相关结果，结束后用稳定的 `source`、`session_id`、`thread_id` 和用户原文、助手最终答复调用 `memory_capture(extract=true)`。批量上报时，为每条事件指定可重试的唯一 `payload.src_key`，不要把注入内容写回用户原话。按用户隔离空间，按上述流程核验。只注册工具不会触发回合钩子。
+
+本地 [Python 宿主](#python-宿主) 可直接接 `MemoryService.recall` 和 `capture_turn`，在回复路径外调度 `extract`。跨语言可用 [stdio bridge](#json-rpc-bridge)。要把宿主纳入安装清单，见[修改适配器](#修改适配器)。
 
 ## 接入方式与边界
 
@@ -27,7 +88,7 @@ Python 宿主优先使用 `MemoryService`；跨语言或隔离进程通过 stdio
 | 阶段 | 调用与契约 |
 |---|---|
 | 初始化 | `Memory(namespace=..., backend_config={"db_path": ...})`，再构造 `MemoryService(memory, llm=..., config=..., host=...)` |
-| 显式保存 | `service.save(content, topic=...)` 建立 canonical 记忆并返回 tree leaf，无需 LLM。未发布/develop 新增 `kind="Fact"/"Preference"/"Decision"/"Task"`；调用方选择，与 topic/实体类型分别处理。省略仍为 Fact；v1.0.3 尚无 kind 参数。 |
+| 显式保存 | `service.save(content, topic=...)` 建立 canonical 记忆并返回 tree leaf，无需 LLM。从 v1.0.4 起支持 `kind="Fact"/"Preference"/"Decision"/"Task"`；调用方选择，与 topic/实体类型分别处理。省略仍为 Fact；v1.0.3 尚无 kind 参数。 |
 | 回合结束 | `capture_turn(user=..., assistant=..., session_id=..., thread_id=...)` 按 policy 写 L0；是否放后台由宿主决定 |
 | 提炼 | `extract(session_id, incremental=True, promote=True, regen_pages=True)`；同步调用，应在回复路径外执行；检查 `failure_reason` 与各阶段结果 |
 | prompt 注入 | `recall(query, session_id=..., thread_id=..., manual_context=...)`，使用返回的 `rendered` 或 `snippets` |
@@ -57,13 +118,19 @@ OpenClaw hybrid 预取向 bridge 传入 `atomOnly: true`，并将宿主提供的
 
 ### 候选记忆的证据
 
-候选提炼 v3.0 要求模型对照完整来源，检查每条独立陈述的否定范围、适用期限和更正。用 `verbatim_quote` 连续摘录最多 200 个字符。超长原文可通过保存的区间和摘要值回查。只有一个来源时，系统还会按维度核对引文和陈述里各自唯一的金额、日期或带单位的数量。这些检查无法证明陈述一定正确。
+当前源码中的 v3.1 提炼器要求模型逐条判断事实。谁说的，描述的是谁？确认或更正了什么？以后何时用得上，适用多久？正文只保留能独立理解的最少信息，写清条件、否定和更正。用户同意一项操作也不能证明操作已经执行。
+
+当“周四”等短答能对应紧邻的有效问题时，默认采集可以保留用户原话。提炼时引用用户的回答，并关联问题作为上下文。自定义 `capture.min_message_chars`、角色限制和隐私设置仍然生效。
+
+解析器会跳过标有 `basis=proposed`、`retention=temporary` 或 `retention=private` 的条目。晋升时，证据充分的事实可以自动生效，包括有明确时间的事件。`basis=inferred`、`retention=uncertain` 以及有时间限制的偏好或变更会留待复核。用 `verbatim_quote` 连续摘录最多 200 个字符。超长引文可按保存的区间和摘要值回查。只有一个来源时，系统还会按维度核对引文和陈述里各自唯一的金额、日期或带单位的数量。这些检查无法证明陈述一定正确。
 
 对于只有一个当前值的属性，模型可以提供适用范围 `scope`、属性 `aspect` 和从原话逐字摘录的 `value`。每项最多 160 个字符。可选的 `relation` 包括 `new`、`repeat`、`change`、`conflict` 和 `exception`，旧候选无需迁移。例如，“这周周报用英文，下周照旧”是临时例外，“以后周报都用英文”才表示长期变更。
 
 核实重复后可以追加证据。缺少属性标签时，只有陈述相同或模型二次复核判为 `repeat` 才能合并。实体消歧没有用掉调用预算时，晋升阶段最多请模型比较一对允许送审的陈述。相似但无法确认、模型不可用或弃权时，候选保留为 `conflict`。仅凭相似度挂起的候选获批后只新增事实，原记忆仍有效。对于新的晋升决定，只有模型明确判定变更或冲突、记录的目标仍然唯一匹配，且人工批准后才能替换。
 
 如果候选状态为 `needs_review` 且审核原因以 `evidence review:` 开头，请并排展示正文与来源消息。例如，漏掉“仅限本周”就可能把临时要求记成长期偏好。规则只能发现部分偏差，审核人可以明确批准或拒绝。超期兜底会跳过此类候选，对旧草稿也会重新核验证据。
+
+对已有记忆库执行 `octop-memory --db ./demo.sqlite --namespace demo entity dream --review-conflicts` 可检查最近的冲突。默认检查 20 条，`--limit` 可设为 1–100，也可在限额内重复传入 `--candidate-id ID`。该模式只输出标识、判断结果和原因代码，不调用模型、不执行审批，也不修改事实、候选、游标或日志。打开数据库时仍会执行常规初始化和迁移。
 
 **显式查证时补一条原文（Python）**。默认自动预取仍只用正式记忆。有线程和会话两个标识时请同时传入。普通工具搜索保持原有行为。
 
@@ -90,7 +157,7 @@ if getattr(service, "supports_recall_evidence", False):
 
 Python Runtime 的 `extraction.max_tokens` 支持 `null`、`"auto"` 或正整数。宿主可查询 `MemoryService.supports_adaptive_extraction`。Octop 设置里填 `0` 可恢复自动预算。模型路由、推理开关和请求超时由宿主控制，适配器传入实际模型的输出上限和估算的剩余上下文。
 
-推理可能占用输出额度。明确截断时，若重试次数和输出空间允许，自动模式会先提高一次预算，再按需拆分。手填上限不会自动提高。候选提炼失败时游标保持不变，情节提炼在候选提交后执行。最近一次提炼可查看 `last_extract_run` 中的 `budget_retries`、`batch_splits`、`episode_failed` 和 `failure_reason`。重试和拆分会增加总成本与耗时，仍可能失败。
+推理可能占用输出额度。明确截断时，若重试次数和输出空间允许，自动模式会先提高一次预算，再按需拆分。手填上限不会自动提高。整批候选均因非人物主体带有角色、建议动作无效或缺失而被拒绝时，可使用剩余额度重新提炼一次。纠错找回的候选即使被模型建议直接写入，也需审核。候选提炼失败时游标保持不变，情节提炼在候选提交后执行。最近一次提炼可查看 `last_extract_run` 中的 `budget_retries`、`batch_splits`、`episode_failed` 和 `failure_reason`。重试和拆分会增加总成本与耗时，仍可能失败。
 
 ## Atom 向量检索
 
@@ -130,6 +197,8 @@ Python Runtime 的 `extraction.max_tokens` 支持 `null`、`"auto"` 或正整数
 模型需接收 int64 的 `input_ids`、`attention_mask`，可选 `token_type_ids`，第一个输出为逐 token 向量。池化方式应与 ONNX 模型说明一致。默认 `pooling="mean"` 对未被掩码屏蔽的词元取均值，原有集合可继续使用。仅当模型用第一个词元表示整段文本时，才设置 `pooling="cls"`，首个词元不能被屏蔽。两者均做 L2 归一化。更换池化方式、维度或模型会使用独立索引。重新打开记忆库，运行 `db sync-embeddings` 并检查状态后再评测。HTTP 提供者请省略 `pooling`。可选的 `query_prefix`、`document_prefix` 会原样拼接在文本前，含空格。更换外部权重文件或在原位置替换模型时，显式更新 `revision`。默认余弦阈值为 `0.75`，调整前需同时测试应命中与应留空的查询。阈值越低，越容易混入无关记忆。
 
 Python 传入 `Memory(..., embedding_config=config["embedding"])`，CLI 和内置 MCP 服务读取顶层的 `embedding`。通过 `MemoryService.recall()` 或 MCP `memory_search` 查询，用 `memory_get` 回读路径。宿主释放实例时调用 `memory.close()`。
+
+启用托管向量检索后，`embedding.prompt_fallback_only` 只接受布尔值，默认 `false`。设为 `true` 后，自动预取先做 Atom 词法检索。仅在合格候选为空且未超时时补跑混合检索，两次检索共用同一时间预算。MCP 主动查询和多源工具搜索保持原行为。修改后重开实例即可，无需重建索引，启动和写入成本仍然存在。
 
 仅检索 Atom 时，可以在 `embedding` 对象内分别试用下列设置。两项均默认关闭，修改后重开实例即可，无需重建索引。
 
@@ -176,9 +245,17 @@ Python 宿主调用 `MemoryService.recall` 时，可传入带时区的 `now` 确
 
 托管 Chroma 在截取近邻前按已解析的实体 ID 筛选，并回查 SQL 中的有效 Atom。实体合并时先提交数据库事务，再更新向量归属元数据。修复失败或有旧版写入时，请重新执行同步命令。仅归属发生变化而文本不变时无需重新计算向量。同一进程内，仍有实例存活时，使用相同模型图文件、线程数和修订号的本地 ONNX 实例可共用 CPU 会话。分词器、前缀、命名空间和数据独立。首次请求仍会受模型初始化耗时影响。
 
-自动召回在有效 Atom 内融合关键词和可选的语义排名。明确的遗忘请求不作为事实证据。系统为识别出的短陈述记录撤回时间。自动召回、向量投影、工具搜索、`memory_get` 和 Codex 的 MCP 复核都会核对同一范围内更早的完全匹配陈述及关联的直接回复。失效的 Atom 和被排除的原始证据路径会显示为不存在。撤回后重新表达的陈述可作为新证据。
+## 召回与撤回范围
 
-旧库若没有记录撤回时间，升级时无法从旧控制消息自动还原，更早的证据仍可能可用。底层审计记录保留。既有摘要、宿主文件、历史索引和近义改写需单独处理。详见[适用边界](agent/KNOWN_RISKS.md#retrieval-quality-and-validation)。
+自动召回会核对问题涉及的人物、项目、编号和时间范围。查询个人周报或例会安排时，请传入带时区的 `now`。对于能识别的问法，已核实的单周改期或取消仅在原话所指的当地自然周生效。证据冲突时，结果可能为空。查询不会创建定时任务。
+
+系统识别出“只翻译以下内容”等独立指令时，会跳过自动召回。识别出公开发布排班表的请求时，自动召回会过滤私人原因和个人限制，核验引用来源，即使设置 `include_evidence=True` 也不补入历史原文。宿主仍须分别核实工具读取和对外发布的权限。需要严格隔离时，请跳过召回和历史查询工具。
+
+请提供稳定的宿主和用户标识。缺少用户标识时，按会话和线程划定范围。已核实身份的参与者只能控制本次对话中自己的陈述。系统识别出撤回指令后，会排除同一范围内与指定短句或受支持属性匹配的旧证据，并检查关联回复。重新表达可成为新证据。若用户要求持续停记某项属性，则要等用户明确恢复后才接纳匹配的新证据。
+
+运行时采集可在建索引前省略受限内容及关联回复。同条消息里独立、可核实的另一句话仍可支持事实，历史工具会隐藏整条原文。提炼、审批、召回、向量投影、工具搜索和 Codex 复核都会重新检查来源。被排除的 Atom 和原文路径在 `memory_get` 中显示为不存在。
+
+撤回限制后续使用，已有归档仍可能保留原文。清理原始消息后，留存的标记可继续阻止使用已撤回的证据，但混合消息的原文一旦缺失，也无法再核实其中获准保留的部分。旧库可能缺少标记。历史摘要、宿主文件、索引和近义改写需单独核查。详见[适用边界](agent/KNOWN_RISKS.md#retrieval-quality-and-validation)。
 
 要查证过去的请求或建议，可以显式检索原始对话。从当前运行时读取线程和会话 ID，排除正在进行的对话。
 
@@ -232,7 +309,7 @@ stdin/stdout 每行一个 JSON 对象，日志写 stderr。例如依次发送：
 
 响应包含同一 id 和 `result` 或 `error`。协议/参数错误使用 JSON-RPC error；
 模型提炼不可用可能在正常 result 的 `failure_reason` 中报告，不能只看是否有 error。
-常用方法为 `capture`、`extract`、`promote`、`memory_search`、`memory_get`、`stats`、`reindex`、
+本地模式常用方法为 `capture`、`extract`、`promote`、`memory_search`、`memory_get`、`stats`、`reindex`、
 `reconcile_manual_documents` 与 `manual_document_review_status`；字段以
 [dispatch / handlers](../src/octop_memory/adapters/bridge/handlers.py) 和
 [Runtime](../src/octop_memory/application/runtime.py) 为准，不承诺与 Service 方法名一一对应。
@@ -240,13 +317,16 @@ stdin/stdout 每行一个 JSON 对象，日志写 stderr。例如依次发送：
 
 ## 当前适配
 
+下表比较两个原生插件。远程模式下两者共用 Python HTTP MCP 客户端。空间由 token 绑定，不能通过设置相同的本地 namespace 实现共享。一个宿主实例仅应绑定一个可信用户的空间。服务不可用或凭据无效时，远程请求失败，插件不会改读写本地库。完整清单见[安装宿主适配器](#安装宿主适配器)。
+
 | | OpenClaw | Hermes |
 |---|---|---|
 | 插件 | npm `@octop-memory/openclaw` | native provider（本仓 `plugins/hermes/octopmemory`）|
-| 接入 | TypeScript → stdio `octopmemory-bridge` | Python provider → 进程内 `Bridge` |
+| 接入 | TypeScript → stdio `octopmemory-bridge` | Python provider → 进程内调用 |
 | Python 环境 | 独立 uv/pipx 环境，bridge 路径必须可用 | 必须装进 Hermes 实际使用的解释器 |
-| 存储 | 默认 SQLite，可配置 PostgreSQL | 当前 provider 构造 SQLite |
-| 自动提炼触发 | `agent_end` capture 后，在开关启用且配置 `llm.endpoint` 时调用 | 当前 `sync_turn()` 只 capture，不自动调用 extract |
+| 本地存储 | 默认 SQLite，可配置 PostgreSQL | SQLite |
+| 本地自动提取 | `agent_end` 采集后按开关和 `llm.endpoint` 提取 | `sync_turn` 仅采集 |
+| 远程模式 | 所有者私聊预取 Atom，`agent_end` 上报本轮并请求服务端提取 | `prefetch` 召回 Atom，`sync_turn` 上报本轮并请求服务端提取 |
 | 默认 namespace | `openclaw__default` | `hermes__default` |
 | 配置 | `openclaw.json` 中 `plugins.entries.octopmemory.config` | `$HERMES_HOME/octopmemory.json` |
 
@@ -256,39 +336,48 @@ Hermes 适配要求具备 `MemoryProvider` 接口的 v0.10.0+。安装说明不�
 
 ## 终端客户端
 
-Antigravity 使用 `octop-memory-harness install --terminals antigravity --url https://<memory-host>/mcp/`，凭据由环境变量 `OCTOP_MEMORY_TOKEN` 提供。全局条目写入 `~/.gemini/config/mcp_config.json`。加上 `--project <dir>` 时，项目的 `.agents/mcp_config.json` 启动本机 Python stdio 转发器，由它从用户目录读取端点和 token，再访问 HTTP MCP。重新打开项目，用 `memory_search` 搜索，然后把命中的 `path` 传给 `memory_get`。Embedding 配置由记忆服务读取。卸载时指定同一范围。
+两种接入方式均沿用 Codex 的服务端提取流程。选择与运行环境对应的一种，避免重复召回和采集。
 
-`plugins/harness` 为 Claude Code、Codex、Cursor、Kiro、DSH 安装召回与上报 hook。分发包名是 `octop-memory-harness`。每个终端安装使用自己的空间 token 调用记忆 MCP，不打开本地记忆库，也不把凭据写进仓库。
+- 独立运行的 [CodeBuddy CLI](../plugins/harness/README_CN.md#codebuddy-cli) 使用 `UserPromptSubmit` 和 `Stop` 双钩子。将 `OCTOP_MEMORY_TOKEN` 设为专用空间凭据，再执行 `octop-memory install codebuddy --url http://127.0.0.1:8790/mcp/`。独立安装器仍支持 `octop-memory-harness install --terminals codebuddy --url http://127.0.0.1:8790/mcp/`。从仅采集版升级时要重新安装钩子。
+- Wally Harness 和 Wally 托管的 CodeBuddy 共用 [Wally 扩展](../plugins/wally/README_CN.md)。
 
-一行安装命令使用已发布的 `main` 分支。发布前可以用本地 checkout 验证安装器的改动。
+两种方式都使用专用的 `read,write` 空间凭据。回合前只召回已生效的 Atom，回合后调用 `memory_capture(extract=true)`。先在记忆服务端配置 LLM。新原文可生成候选，审核和晋升沿用空间规则。`review` 权限留给独立的审核端。
+
+[Antigravity](../plugins/harness/README_CN.md#antigravity-mcp) 在新安装中默认通过 `PreInvocation` 和 `Stop` 接入相同流程。旧的仅 MCP 安装继续使用原方式。设置 `OCTOP_ANTIGRAVITY_READ_ONLY=1` 配合 `read` token 仅自动召回，或设置 `OCTOP_ANTIGRAVITY_MCP_ONLY=1` 仅注册工具。每次只设置一个模式变量。
+
+`plugins/harness` 中的独立安装器 `octop-memory-harness` 为 Claude Code、Codex、Cursor、Kiro、CodeBuddy CLI 和 Antigravity 安装召回与上报钩子。DSH 使用自己的原生插件。每个终端安装使用自己的空间 token 调用记忆 MCP，不打开本地记忆库，也不把凭据写进仓库。
+
+以下旧脚本默认从远端 `main` 安装，可能缺少尚未发布的功能。请先在本机私下设置 `OCTOP_MEMORY_TOKEN` 并替换服务地址。使用[统一 CLI](#安装宿主适配器)或本地独立包时跳过脚本。
 
 macOS / Linux：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plugins/harness/install.sh \
-  | sh -s -- --url https://<memory-host>/mcp/ --token "$OCTOP_TOKEN"
+  | sh -s -- --url https://memory.example.com/mcp/ --terminals codex
 ```
 
 Windows PowerShell：
 
 ```powershell
 irm https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plugins/harness/install.ps1 -OutFile install.ps1
-.\install.ps1 -Url https://<memory-host>/mcp/ -Token $env:OCTOP_TOKEN
+.\install.ps1 -Url https://memory.example.com/mcp/ -Terminals codex
 ```
 
-脚本依次尝试 `uvx`、`pipx`、临时虚拟环境。也可以 `pip install octop-memory-harness`（源码树里是 `pip install ./plugins/harness`），再执行 `octop-memory-harness install --url ... --token ...`。
+脚本依次尝试 `uvx`、`pipx`、临时虚拟环境。也可以 `pip install octop-memory-harness`（源码树里是 `pip install ./plugins/harness`），再执行 `octop-memory-harness install --terminals codex --url https://memory.example.com/mcp/`。
 
 - 每枚 token 对应一个接入端，例如 `--terminals codex`。同一空间接入另一个终端时，另行签发 token。
-- `--project <dir>` 只注册一个仓库。hook 脚本和含 token 的文件仍留在用户目录。
+- `--project <dir>` 只注册一个仓库。DSH 跳过项目安装，Kiro 的项目模式需另配 MCP。hook 脚本和含 token 的文件仍留在用户目录。
 - `octop-memory-harness uninstall` 卸掉本安装器写入的注册和文件。
 
 Stop hook 把新增的 transcript 字节交给本地解析器，再调用 `memory_capture(events=...)`。服务端不解析 transcript。字节游标只在上报成功后前进。DSH 加载原生插件 `dsh-octop-memory`（`dsh.engines.dsh` 至少 `0.2.0`），不走 hook 桥接。
 
 Codex 安装器还会通过 Streamable HTTP MCP 开放 `memory_get` 和 `memory_save`。自动召回的结果含有可交给 `memory_get` 的 `path`。HTTP 请求头由本机辅助命令从 hook 配置读取 token。使用只读凭据时设置 `OCTOP_CODEX_READ_ONLY=1`，仅开放 `memory_get` 并停用会话上报。安装后在设置中重启 MCP 连接，用 `/mcp` 确认工具，并在设置或 CLI 的 `/hooks` 中审核钩子。
 
-使用读写 Token 时，安装前可设置 `OCTOP_CODEX_EXTRACTION=codex`。Stop 上报本轮原文后，如果有可引用的用户消息，就让当前 Codex 对话模型续跑一轮，消耗 Codex 模型额度。每轮可以跳过或一次通过 `memory_propose(facts=[...])` 提交 1–3 条有原话依据的事实。每条正文只写一个可独立更新的事实、偏好或决定，另附对应用户消息的 ID 和原文短引。用户明确要求长期保存时仍可用 `memory_save`。设置 `OCTOP_CODEX_EXTRACTION=server` 并重新安装可恢复服务端提取。安装器和服务端都需要支持候选提议。
+使用读写 Token 时，安装前可设置 `OCTOP_CODEX_EXTRACTION=codex`。Stop 上报本轮原文后，如果有可引用的用户消息，就让当前 Codex 对话模型续跑一轮，消耗 Codex 模型额度。模型可通过 `memory_propose(facts=[...])` 每轮提交最多三条独立事实。每条正文只写一个可独立更新的事实、偏好或决定，另附对应用户消息的 ID 和原文短引。用户明确要求长期保存时仍可用 `memory_save`。设置 `OCTOP_CODEX_EXTRACTION=server` 并重新安装可恢复服务端提取。安装器和服务端都需要支持候选提议。
 
-两种复核方式都由模型逐句判断意图和适用期限。用疑问句表达的长期要求可以保留，临时指令和纯提问会跳过。为兼容 Octop，复核只返回 `new`、`repeat`、`change` 或 `conflict`。同一轮里可以跳过临时要求，保留长期事实。Codex 自提取调用 `memory_codex_related`，Octop 代提取调用 `memory_codex_review_evidence`。两者遇到包含已撤回来源的批次都会拒绝。重试提交时会重新核验原话。筛选相关草稿和 Atom 时会检查每条引用，包括后来追加的证据。
+两种复核方式都由模型逐句判断意图和适用期限。用疑问句表达的长期要求可以保留，临时指令和纯提问会跳过。为兼容 Octop，复核只返回 `new`、`repeat`、`change` 或 `conflict`。Codex 自提取调用 `memory_codex_related`，Octop 代提取调用 `memory_codex_review_evidence`。
+
+重试时会重新核验调用者、轮次和各条引用。遗漏的独立属性可用 `new` 补交，需提供独立引文、适用范围 `scope`、属性 `aspect` 和原话中的值 `value`。每轮累计最多三条，原有 ID 和顺序不变。部分撤回后，回执只能返回仍获授权的条目，不再接受补交。混合消息中获准保留的部分也必须能支持相关草稿和 Atom 展示的标签。
 
 `host-facts/v2` 的新事实进入待审。重复提议需与原陈述相同，或在相同范围下指向同一属性，且新引文能支持旧值。已有标签必须一致。措辞不同时，系统还会核对原陈述与新引文。证据存疑的草稿不能成为合并目标。通过证据和归属检查的 `change` 一律进入 `conflict`，即便用户明确改口也一样。若要替换，请提供匹配记录的 `target_id`，并在同一段原话中引用新值和变更要求。审批时系统再次确认关联目标仍可用且唯一。人工批准前保留原 Atom 或草稿，批准替换后保留历史。
 
@@ -300,7 +389,36 @@ Codex 安装器还会通过 Streamable HTTP MCP 开放 `memory_get` 和 `memory_
 
 ## OpenClaw
 
-### 安装与激活
+### 共享空间
+
+先安装本次 Python CLI 和 bridge。远程模式还需要配套版本标签（v1.0.10 或更高）中的 TypeScript 插件。请从该版本源码根目录执行下列命令，或直接[安装](https://docs.openclaw.ai/cli/plugins)同一构建提供的本地 `.tgz`。升级时先备份并核对原有插件。发布的同版本号旧包可能没有远程支持。
+
+```bash
+cd plugins/openclaw/octopmemory
+npm ci --legacy-peer-deps
+npm pack
+openclaw plugins install ./octop-memory-openclaw-0.9.0.tgz
+```
+
+再在本机私下设置 `OCTOP_MEMORY_TOKEN`。请在预览后核对插件路径、记忆槽位、会话权限、隐私和采集开关，再运行写入步骤。
+
+```bash
+octopmemory-bridge --probe
+octop-memory install openclaw --url http://127.0.0.1:8790/mcp/ --dry-run
+octop-memory install openclaw --url http://127.0.0.1:8790/mcp/
+unset OCTOP_MEMORY_TOKEN
+openclaw gateway restart
+octop-memory doctor openclaw
+```
+
+- **召回和采集**。使用支持[记忆访问范围](https://docs.openclaw.ai/plugins/sdk-overview/memory-and-context#memory-audience)的宿主，在所有者私聊中测试。需 `memoryAudience.kind=owner-private`、Agent ID 匹配并通过 `assertMemoryAudienceCurrent` 校验。群聊或缺少该信息的旧宿主不能使用远程会话工具、预取和采集。后一种情况可继续用本地模式。
+- `before_prompt_build` 需提供 `currentUserMessage` 和会话、运行标识。允许 `allowConversationAccess`，`allowPromptModification` 不能为 `false`。默认 `hybrid` 预取只注入有效 Atom。成功回合的 `agent_end` 仅上报本轮用户原文和最终答复，排除历史、注入内容与工具结果。缺少本轮原文时跳过自动流程。
+- `--no-extract` 关闭服务端提取请求，`--no-agent-end-hook` 关闭自动采集。`privacy.store_raw_content=false` 同样阻止自动上报原文。关闭采集仍可能通过预取或工具向服务端发送查询。远程使用服务端模型，保留 `memory_search` 和 `memory_get`。可在本机用 `openclaw octopmemory search` 和 `show` 核验，远程不注册聊天命令 `/octopmemory`，本地文件索引、压缩和重建索引也停用。
+- 配置块的 `backend` 为 `remote`，`remote_config` 指向私有连接文件，默认 `~/.openclaw/octopmemory/remote.json`。切勿将其中的 token 复制到宿主 JSON、命令行或仓库。换凭据时用新 token 和 `--url` 重新安装。用 `octop-memory install openclaw --local` 恢复本地设置，重启网关。切回本地或解除绑定时只清理 CLI 管理且未手改的连接凭据。
+
+### 本地安装与激活
+
+首次安装使用 `octop-memory install openclaw`。本地模式默认提示模型调用工具。要预取请加 `--recall-mode hybrid`。已有适配器的用户可沿用下方原有流程。请选择一种安装方式。
 
 ```bash
 uv tool install 'octop-memory[cli]'
@@ -317,7 +435,7 @@ setup 配置 `plugins.slots.memory=octopmemory`、conversation access、namespac
 单独在任意目录执行 npm install 不等于将插件注册到宿主。
 
 ```bash
-octop-memory openclaw setup --profile proactive --namespace my_project
+octop-memory openclaw setup --profile proactive --recall-mode hybrid --namespace my_project
 octop-memory openclaw setup --db-path /path/to/memory.sqlite
 octop-memory openclaw setup --bridge-python /path/to/python
 octop-memory openclaw print-config --profile privacy
@@ -331,6 +449,8 @@ setup 默认数据位于 `~/.openclaw/octopmemory/<namespace>/memory.sqlite`；�
 
 ### 配置与 profile
 
+以下为本地行为。切换到远程时请保留原先关闭的召回和采集、短消息阈值与隐私设置。使用 `--dry-run` 核验后再写入。
+
 配置顺序为 profile 默认值 < 显式 override。不要把旧 profile 表当作运行时配置真源；
 完整字段、defaults 和合并逻辑见 [config.ts](../plugins/openclaw/octopmemory/src/config.ts)，
 宿主校验见 [openclaw.plugin.json](../plugins/openclaw/octopmemory/openclaw.plugin.json)。
@@ -339,7 +459,7 @@ setup 默认数据位于 `~/.openclaw/octopmemory/<namespace>/memory.sqlite`；�
 |---|---|
 | `balanced` | 默认工具提示、原始对话 capture，raw 作 fallback |
 | `low_latency` | 减少搜索来源与捕获范围 |
-| `proactive` | `hybrid` 自动召回；依赖宿主调用 prefetch hook |
+| `proactive` | 安装时显式加 `--recall-mode hybrid` 并确认宿主调用预取钩子 |
 | `privacy` | 收紧来源，raw 正文替换为占位文本，仍可保留 metadata |
 | `archive` | 更完整的对话留存，包括更多 tool 内容 |
 | `eval` | 用于合成评测，避免短消息过滤影响 fixture |
@@ -371,12 +491,34 @@ setup 默认数据位于 `~/.openclaw/octopmemory/<namespace>/memory.sqlite`；�
 
 `recall.mode=off` 只关闭 prompt section，不自动关闭 capture 或删除历史。
 `tool_hint` 提示模型使用工具；`hybrid` 在 host 调用 `recallPrefetcher` 后渲染结果。
-OpenClaw 的 `capture.extract_on_agent_end` 还需要配置 `llm.endpoint` 才触发自动提炼；无模型时只捕获 L0。
+OpenClaw 本地模式的 `capture.extract_on_agent_end` 还需要配置 `llm.endpoint` 才触发自动提炼；无模型时只捕获 L0。
 旧字段 `recall.limit` / `total_chars` 保留兼容，新配置使用 `default_max_results` / `max_prompt_chars`。
 
 ## Hermes
 
-### 安装与激活
+### 共享空间
+
+**仅适用于单用户专属 profile。** 同一个 `HERMES_HOME` 共用一套远程凭据，宿主可能不提供作者或聊天类型。请勿将该 profile 用于群聊、多人网关或其他用户的私聊。
+
+用 `hermes --print-runtime-command` 确认网关解释器。在该 Python 环境里安装 `octop-memory[cli]>=1.0.10` 并验证 `import octop_memory.adapters.remote`。在本机私下设置 `OCTOP_MEMORY_TOKEN`。下面是初次安装步骤，已有 provider 时请先备份，再给安装命令加 `--force`。自定义路径可指定 `--hermes-home` 和 `--hermes-source`，诊断时沿用。
+
+```bash
+octop-memory install hermes --url http://127.0.0.1:8790/mcp/
+unset OCTOP_MEMORY_TOKEN
+hermes gateway restart
+hermes memory status
+octop-memory doctor hermes
+```
+
+`prefetch` 从所绑定空间召回已生效的 Atom。主 Agent 的 `sync_turn` 在后台发送当轮原始问答并请求服务端提取。不会上传历史对话、宿主文件和压缩快照。显式搜索和回读用 `memory_search` 和 `memory_get`。只有用户明确要求长期保存时，主 Agent 才应使用直接写入的 `memory_save`。
+
+`$HERMES_HOME/octopmemory.json` 中的 `capture.include_roles` 和 `capture.min_message_chars` 仍限制上报。`capture.extract_on_agent_end=false` 关闭远程提取请求。`privacy.store_raw_content=false` 阻止自动上传原文，预取和工具仍可能发送查询。模型配置在记忆服务端。`doctor` 检查本机 provider、连接配置和解释器。还需按[验证步骤](#启用与验证)检查真实读写。
+
+用新 token、`--url` 和 `--force` 重装可轮换连接。执行 `octop-memory install hermes --local --force` 清除远程连接并切回原本地库，重启网关。不要直接删除或改名连接目录。
+
+### 本地安装与激活
+
+首次使用 `octop-memory install hermes` 复制并激活本地 provider。重启网关后用 `hermes memory status` 和 `octop-memory doctor hermes` 验证。下方为原生安装方式，已用统一命令的用户可跳过。
 
 Hermes 的插件安装器支持 `owner/repo/path/to/plugin` 子目录规格，可以直接从本仓安装 provider，
 不需要独立的插件仓库：
@@ -400,7 +542,7 @@ hermes memory status
 在该解释器中安装 `octop-memory[cli]` 后再重启网关。
 
 仓库没有向 PyPI 发布独立的 `octop-memory-hermes` 插件包（按该命令执行会 404）；
-`plugins/hermes/octopmemory/installer.py` 是仓库内 E2E 验证使用的 copy + 激活工具，不属于发布的安装路径。
+`octop-memory install hermes` 命令与仓库内的端到端验证共用 `plugins/hermes/octopmemory/installer.py` 复制并激活 provider。
 维护者也可用 `scripts/build-hermes-plugin.sh` 生成独立插件目录另行分发。本仓不假定插件已被上游内置收录。
 
 ### 配置和文件
@@ -409,14 +551,17 @@ hermes memory status
 |---|---|
 | `$HERMES_HOME/config.yaml` | 选择 `memory.provider` |
 | `$HERMES_HOME/octopmemory.json` | 插件配置；省略时使用默认值 |
-| `$HERMES_HOME/octopmemory/memory.sqlite` | 默认数据文件 |
+| `$HERMES_HOME/octopmemory/memory.sqlite` | 本地默认数据文件 |
+| `$HERMES_HOME/octopmemory/remote/connection.json` | 远程地址与专用凭据。目录表示启用远程模式，POSIX 目录与文件权限分别为 `0700`、`0600` |
 | `$HERMES_HOME/memories/` | 默认 host Markdown root |
 
 `hermes memory setup` 调用 provider 的 `get_config_schema()` / `save_config()`；点号 key 会转换为嵌套配置，
 并深合并已有文件。配置支持 profile、namespace、db_path、recall/capture/privacy、llm/extraction 与 host files，
 实际字段见 [provider 源码](../plugins/hermes/octopmemory/__init__.py)。不要将 OpenClaw 的 TS profile 默认值照搬到 Hermes。
 当前 Hermes/Python Runtime 的 `profile` 只是保留的配置标签，不会展开 OpenClaw 的 profile 策略；
-需要隐私或低延迟策略时，显式设置 `recall`、`capture`、`privacy` 等字段，并检查 status 中的有效配置。
+需要隐私或低延迟策略时，显式设置 `recall`、`capture`、`privacy` 等字段，并检查实际配置。
+
+**本地模式配置示例**
 
 ```json
 {
@@ -434,7 +579,7 @@ hermes memory status
 显式提炼返回 `failure_reason`，不影响 raw 捕获。`extraction` 控制 `promote`、`regen_pages`、
 `max_candidates`、`max_tokens` 与 `page_regen_limit`。
 
-当前 provider 的 `sync_turn()` 只在后台调用 capture，`on_memory_write()` / `on_pre_compress()`
+本地模式下，`sync_turn()` 只在后台调用 capture，`on_memory_write()` / `on_pre_compress()`
 也只写 raw；这些 hook 不自动调用 `extract`。仅填入模型配置不会自行生成 Candidate/Atom。
 需要提炼时由额外宿主调度调用共享 Runtime/Bridge 的 `extract`；
 provider 没有另设自动提炼开关。Hermes 的 `prefetch()` 直接调用只取 Atom 的 prompt recall；只有 raw capture 时，在保存事实或抽取晋升前不会自动注入上下文。`recall.raw_policy` 等配置用于主动搜索。
@@ -443,7 +588,9 @@ provider 没有另设自动提炼开关。Hermes 的 `prefetch()` 直接调用�
 
 ## 共同验证与排错
 
-先在测试环境完成几轮合成对话，再搜索实际写入的词：
+远程模式按[启用与验证](#启用与验证)检查服务端原文、候选、审核结果和跨端召回。若命中错误，请核对绑定空间、token、后端和当前用户。请勿通过打印私有配置排错。
+
+本地模式先在测试环境完成几轮合成对话，再搜索实际写入的词。
 
 ```bash
 openclaw octopmemory status
@@ -461,15 +608,20 @@ hermes octopmemory search "Python" -n 5 --corpus all
 | Hermes import 失败 | `hermes --print-runtime-command` 返回的实际解释器是否能 import，而非终端默认 Python |
 | 插件未加载 | memory slot/provider、安装目录、重启和宿主 status |
 | 没有 raw | conversation access、capture 开关、roles、短消息阈值、privacy、实际 db/namespace |
-| 没有 atom | 有效 LLM、实际是否触发 extract、`failure_reason` 和 Candidate 状态；Hermes `sync_turn()` 本身不触发提炼 |
-| 工具能搜但 prompt 没注入 | OpenClaw recall.mode、host 是否调用 prefetch；不要用 doctor 成功推断自动注入 |
+| 没有 atom | 有效 LLM、实际是否触发 extract、`failure_reason` 和 Candidate 状态；Hermes 本地模式的 `sync_turn()` 只采集 |
+| 工具能搜但 prompt 没注入 | OpenClaw 的 `recall.mode`、是否允许修改提示词。远程还需检查会话权限和 `currentUserMessage` |
 | host 文件没命中 | `host_files_root`、watcher、allowlist；默认不扫描整个工作目录 |
 
-启用 host 文件索引后，默认扫描根目录 `MEMORY.md`、`USER.md`、`DREAMS.md`，
+本地模式启用 host 文件索引后，默认扫描根目录 `MEMORY.md`、`USER.md`、`DREAMS.md`，
 符合日期命名规则的 `memory/*.md`（含带 slug 的日记），以及 `topics/*.md` / `projects/*.md`。
 自定义 allowlist 需安全相对 Markdown glob，不扫描整个 workspace。文件命中使用 SQLite 索引快照，
 即使 memory backend 为 PG，该文件索引仍是独立 SQLite；索引命中不代表已完成手动文档语义审核。
-迁移使用核心 CLI 的 `portable list-sources / pack / adopt / doctor`；导出的 `.hmpkg` 含记忆数据，不提交到仓库。
+
+## JSONL 与便携包迁移
+
+使用核心 CLI 的 `portable list-sources / pack / adopt / doctor`。JSONL 和 `.hmpkg` 都可能包含归档原文，请勿提交到源码仓库，只从可信来源导入。校验和无法证明发送者身份。
+
+含保护记录的导出使用 JSONL v2，`.hmpkg` 内部数据也遵循这一规则，需要兼容的读取端。执行 `portable adopt` 时须保留默认的 `--host-rewrite keep`，以维持撤回范围。受保护的导入会校验保护记录和文件尾计数，在同一事务中完成写入，保留目标库已生效的停记和暂停使用限制。按 v2 导出 `atoms` 或 `candidates` 时须包含 `raw_events`。导出 `entity_pages` 时须包含 `entities`、`atoms` 和 `raw_events`。没有保护记录时仍导出 v1。旧归档可能缺少恢复限制所需的证据。
 
 ## 升级原始记忆搜索索引
 
@@ -498,7 +650,16 @@ PostgreSQL 每个数据库执行一次，所有命名空间共用。建索引期
 
 ## 修改适配器
 
-共用业务逻辑放 `application/`；宿主层只转换 hook/tool contract。现有 OpenClaw/Hermes 适配暴露
+在 `plugins/<host>/adapter.json` 中声明宿主 ID、`installer`、`transport`、`before_turn`、`after_turn` 和 `extraction`。同时支持本地与远程的宿主用 `backends` 声明两种模式。
+例如，[CodeBuddy](../plugins/codebuddy/adapter.json) 注册提交问题和完成回合两个钩子。
+[Antigravity](../plugins/antigravity/adapter.json) 使用 `PreInvocation` 和 `Stop`。
+[Hermes](../plugins/hermes/adapter.json) 根据本地或远程模式决定是否请求自动提取。清单列出可用能力，实际行为还取决于安装时选择的模式和开关。
+
+终端适配器把 `install.py.inc` 和 `uninstall.py.inc` 放在清单旁，按需添加 `common.py.inc`。
+安装器将这些文件组合成可独立运行的脚本。升级时保持已部署的钩子路径和会话前缀稳定。
+用同一临时用户目录验证新旧安装命令，再卸载并确认其他配置得到保留。
+
+共用的记忆处理逻辑放在 `application/`。OpenClaw 和 Hermes 适配器暴露
 `memory_search(query, maxResults?, minScore?, corpus?)` 与 `memory_get(path, from?, lines?, corpus?)`。
 搜索结果含 `hits[]`，路径读取返回 `path/excerpt`；corpus 和字段以实际工具 schema 为准。
 原始事件用文字配文检索和排序，过滤序列化图片块和独占一行的图片占位语。通过 Memory 读取原始虚拟路径仍可取得原始证据。

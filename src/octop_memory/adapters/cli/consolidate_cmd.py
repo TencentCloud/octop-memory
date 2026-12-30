@@ -2,8 +2,8 @@
 
 Sibling of ``gc``: a bounded, dry-run-able lifecycle pass that scans each
 entity's live atoms and deprecates paraphrase duplicates (keeping the
-best one). Without ``--dev-llm`` only high-Jaccard near-duplicates merge;
-with a dev LLM the grey-zone paraphrases get confirmed too.
+best one). By default, only normalized exact matches can merge.
+``--dev-llm`` enables bounded confirmation of possible paraphrases.
 """
 
 from __future__ import annotations
@@ -43,9 +43,9 @@ def consolidate_group() -> None:
     "dev_llm",
     default=None,
     help=(
-        "(dev-only) confirm grey-zone paraphrase duplicates with this LLM. "
-        "Format: 'ollama:<model>' or 'remote:<base_url>:<model>'. "
-        "Without it only high-Jaccard near-duplicates are merged (no LLM calls)."
+        "(dev-only) Confirm possible paraphrases within --max-llm-calls. "
+        "Use 'ollama:<model>' or 'remote:<base_url>:<model>'. "
+        "By default only normalized exact matches can merge, with no LLM calls."
     ),
 )
 @click.pass_context

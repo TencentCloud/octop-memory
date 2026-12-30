@@ -5,17 +5,28 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import batched
 from typing import Any, Protocol, Self, runtime_checkable
 
+from octop_memory.domain.datetime import as_utc
+from octop_memory.domain.disclosure import permitted_prefix
 from octop_memory.domain.retention import (
-    PROMPT_EXCLUSION_PREFIX as PROMPT_EXCLUSION_PREFIX,
+    ORIGIN_PREFIX,
+    WITHDRAWN_REPLY,
+    OriginInput,
+    OriginReader,
+    RecallOrigin,
+    ReplyParentReader,
+    origin_policy,
+    reply_field_key,
+    speaker_text,
+    withdrawal_addresses,
+    withdrawal_blocked,
 )
 from octop_memory.domain.retention import (
-    WITHDRAWN_REPLY,
-    OriginReader,
-    ReplyParentReader,
+    PROMPT_EXCLUSION_PREFIX as PROMPT_EXCLUSION_PREFIX,
 )
 from octop_memory.domain.retention import (
     prompt_exclusion_key as prompt_exclusion_key,
@@ -41,6 +52,20 @@ from octop_memory.types import (
     Topic,
 )
 
+# Only opaque retention families are transferable. Other metadata includes host
+# credentials, application state and document snapshots and must remain local.
+RETENTION_PREFIXES = (
+    "withdrawal/v1/",
+    "withdrawal/v2/",
+    "withdrawal/field/v1/",
+    "withdrawal/pending/v1/",
+    "withdrawal/link/v1/",
+    ORIGIN_PREFIX,
+    PROMPT_EXCLUSION_PREFIX,
+    "role_until/v1/",
+)
+LEGACY_BODY_LIMIT = 64 * 1024
+
 
 def purged_references(rows: Iterable[Any]) -> set[str]:
     """Decode only the two returned reference columns, never the underlying text."""
@@ -64,26 +89,194 @@ class PromptEvidenceReader(OriginReader, ReplyParentReader, Protocol):
         ...
 
 
-def reply_exclusions(
-    source: PromptEvidenceReader, parent_ids: Sequence[str], turns: Callable[[list[str]], Iterable[Any]]
+def purged_withdrawals(rows: Iterable[Any]) -> list[tuple[str, str]]:
+    """Only a withdrawal, unlike a quotation hold, must outlive the deleted raw row."""
+    return [(row["key"] + "/purged", WITHDRAWN_REPLY) for row in rows if row["value"] == WITHDRAWN_REPLY]
+
+
+def pruned_origin_key(event_id: str) -> str:
+    return ORIGIN_PREFIX + prompt_exclusion_key(event_id).removeprefix(PROMPT_EXCLUSION_PREFIX)
+
+
+def _blocked_origins(
+    checks: dict[str, tuple[str, tuple[str, ...]]], lookup: Callable[[list[str]], dict[str, str]]
+) -> set[str]:
+    needed: set[str] = set()
+    for _, addresses in checks.values():
+        needed.update(addresses)
+        needed.update(k + "/mode" for k in addresses if k.startswith("withdrawal/field/") and not k.endswith("/mode"))
+    if not needed:
+        return set()
+    controls = lookup(list(needed))
+    return {key for key, (stamp, selectors) in checks.items() if withdrawal_blocked(selectors, stamp, controls)}
+
+
+def _read_with_origins(
+    keys: list[str], lookup: Callable[[list[str]], dict[str, str]], retained: set[str] | None = None
 ) -> dict[str, str]:
-    """Carry a suppressed user's policy onto its direct replies before raw GC breaks the link."""
+    """Use the normal tombstone query for live replies and missing citations.
+
+    Only a hit on a retained origin needs a second lookup. The return value
+    projects still-active restrictions onto the ordinary /purged keys.
+    """
+    mapped = {
+        ORIGIN_PREFIX + key.removeprefix(PROMPT_EXCLUSION_PREFIX).removesuffix("/purged"): key
+        for key in keys
+        if key.startswith(PROMPT_EXCLUSION_PREFIX) and key.endswith("/purged")
+    }
+    receipts = lookup([*keys, *mapped])
+    checks: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for marker, key in mapped.items():
+        if record := receipts.pop(marker, None):
+            if retained is not None:
+                retained.add(marker)
+            stamp, *addresses = record.split("|")
+            checks[key] = stamp, tuple(addresses)
+    for key in _blocked_origins(checks, lookup):
+        receipts[key] = WITHDRAWN_REPLY
+    return receipts
+
+
+def recall_with_origins(
+    event_ids: Sequence[str],
+    rows: Iterable[OriginInput],
+    lookup: Callable[[list[str]], dict[str, str]],
+    guarded_texts: Callable[[list[str], list[str]], dict[str, str]],
+) -> dict[str, RecallOrigin]:
+    """Recheck absent citations without retaining bodies, users or mixed-turn permissions."""
+    retained: set[str] = set()
+    replies: set[str] = set()
+    long_users: dict[str, OriginInput] = {}
+
+    def sources() -> Iterator[OriginInput]:
+        for row in rows:
+            if row.event_type == "assistant_message":
+                replies.add(row.id)
+            elif row.event_type == "user_message" and len(row.hint) == 513:
+                long_users[row.id] = row
+            yield row
+
+    origins = origin_policy(sources(), lambda keys: _read_with_origins(keys, lookup, retained))
+    if retained:
+        for eid in replies:
+            if pruned_origin_key(eid) in retained:
+                origins[eid] = replace(origins[eid], detached_reply=True)
+    # Origin selectors cover field controls only. An archived private suffix
+    # must still be checked independently, even when selectors are present.
+    for batch in batched((eid for eid in long_users if not origins[eid].withdrawn), 32):
+        legacy = [eid for eid in batch if pruned_origin_key(eid) not in retained]
+        bodies = guarded_texts(list(batch), legacy)
+        if not bodies:
+            continue
+        fields = set(bodies).intersection(legacy)
+        links = lookup([reply_field_key(eid) for eid in fields]) if fields else {}
+        checks: dict[str, tuple[str, tuple[str, ...]]] = {}
+        for eid, text in bodies.items():
+            row = long_users[eid]._replace(hint=text)
+            direct = speaker_text(text, row.speaker)
+            if len(text) > LEGACY_BODY_LIMIT or permitted_prefix(direct) != direct:
+                # An unchecked suffix cannot establish that a source is safe.
+                origins[eid] = RecallOrigin(origins[eid].session_id, True)
+                continue
+            if eid not in fields:
+                continue
+            addresses = withdrawal_addresses(row, links.get(reply_field_key(eid)))
+            checks[eid] = as_utc(row.timestamp).isoformat(timespec="microseconds"), addresses
+        for eid in _blocked_origins(checks, lookup):
+            origins[eid] = RecallOrigin(origins[eid].session_id, True)
+    missing = {prompt_exclusion_key(eid) + "/purged": eid for eid in event_ids if eid not in origins}
+    if missing:
+        for key in _read_with_origins(list(missing), lookup):
+            origins[missing[key]] = RecallOrigin(None, True)
+    return origins
+
+
+def _retained_origins(
+    keep: dict[str, list[str]],
+    fetch: Callable[[list[str]], list[RawEvent]],
+    links: Callable[[list[str]], dict[str, str]],
+) -> dict[str, str]:
+    """Keep only original time and opaque selectors for still-dependent sources."""
+    markers: dict[str, str] = {}
+    for batch in batched(keep, 128):
+        bindings = links([reply_field_key(eid) for eid in batch])
+        for event in fetch(list(batch)):
+            row = OriginInput(
+                event.id,
+                event.host,
+                event.user,
+                event.session_id,
+                event.thread_id,
+                event.timestamp,
+                event.content,
+                event.event_type,
+                event.payload.get("speaker"),
+                event.payload.get("private_detail_omitted") is True,
+            )
+            addresses = withdrawal_addresses(row, bindings.get(reply_field_key(row.id)))
+            stamp = as_utc(row.timestamp).isoformat(timespec="microseconds")
+            value = "|".join((stamp, *addresses))
+            for eid in keep[event.id]:
+                # Even a parent without a supported selector must not be
+                # silently replaced by a different user in the same thread.
+                if addresses or eid != event.id:
+                    markers[pruned_origin_key(eid)] = value
+    return markers
+
+
+def reply_exclusions(
+    source: PromptEvidenceReader,
+    victims: dict[str, str],
+    cited: set[str],
+    turns: Callable[[list[str]], Iterable[Any]],
+    fetch: Callable[[list[str]], list[RawEvent]],
+    links: Callable[[list[str]], dict[str, str]],
+) -> dict[str, str]:
+    """Keep a policy for deleted citations and replies that outlive their user turn."""
+    parent_ids = [eid for eid, kind in victims.items() if kind == "user_message"]
     if not parent_ids:
         return {}
-    withdrawn = {key for key, origin in source.recall_origins(parent_ids).items() if origin.withdrawn}
-    held = withdrawn | source.blocked_evidence_ids(parent_ids)
-    if not held:
-        return {}
-    # Scan each affected conversation in order once. Resolving the parent of
-    # every later reply separately would be quadratic in a long session.
-    parents: dict[tuple[str, str | None, str | None], str] = {}
-    exclusions = {}
-    for row in turns(list(held)):
+    origins = source.recall_origins(parent_ids)
+    withdrawn = {key for key, origin in origins.items() if origin.withdrawn}
+    restricted = withdrawn | {key for key, origin in origins.items() if origin.suppress_reply}
+    held = restricted | source.blocked_evidence_ids(parent_ids)
+    parents: dict[tuple[str, str | None, str | None, str | None, str | None], tuple[int, str]] = {}
+    exclusions = {prompt_exclusion_key(eid): WITHDRAWN_REPLY for eid in withdrawn}
+    keep = {eid: [eid] for eid in parent_ids if eid in cited and eid not in withdrawn}
+    replies: dict[str, str] = {}
+    # The same ordering as reply_parent_ids, without rescanning the conversation
+    # for each reply. None indexes all users/turns; "" indexes legacy gaps.
+    for index, row in enumerate(turns(parent_ids)):
         scope = (row["host"], row["session_id"], row["thread_id"])
+        eid = row["id"]
+        actor = row["actor"] or ""
+        turn = row["turn_id"] or ""
         if row["event_type"] == "user_message":
-            parents[scope] = row["id"]
-        elif (parent := parents.get(scope)) in held:
-            exclusions[prompt_exclusion_key(row["id"])] = WITHDRAWN_REPLY if parent in withdrawn else "1"
+            for owner in (actor, None):
+                parents[*scope, owner, turn] = parents[*scope, owner, None] = index, eid
+            continue
+        # Some hosts give every event a new turn ID. Prefer an exact match
+        # and otherwise use the nearest compatible user, never a different one.
+        for target in (turn, None) if turn else (None,):
+            candidates = (
+                parents.get((*scope, owner, target), (-1, "")) for owner in ((actor, "") if actor else (None,))
+            )
+            if parent := max(candidates)[1]:
+                if parent in victims:
+                    replies[eid] = parent
+                break
+    # A second sweep must not attach an orphaned reply to an earlier speaker.
+    for batch in batched(replies, 512):
+        detached = links([pruned_origin_key(eid) for eid in batch])
+        for eid in batch:
+            if pruned_origin_key(eid) in detached:
+                continue
+            parent = replies[eid]
+            if parent in held:
+                exclusions[prompt_exclusion_key(eid)] = WITHDRAWN_REPLY if parent in restricted else "1"
+            if parent not in restricted and (eid not in victims or eid in cited):
+                keep.setdefault(parent, []).append(eid)
+    exclusions.update(_retained_origins(keep, fetch, links))
     return exclusions
 
 

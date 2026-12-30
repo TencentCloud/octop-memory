@@ -43,7 +43,7 @@ export function makeHybridRecallPrefetcher(
     if (cfg.recall.mode !== "hybrid") {
       return [];
     }
-    if (Array.isArray(ctx.recallResults) && ctx.recallResults.length > 0) {
+    if (cfg.backend !== "remote" && Array.isArray(ctx.recallResults) && ctx.recallResults.length > 0) {
       return ctx.recallResults.filter(isAtomResult);
     }
 
@@ -59,11 +59,16 @@ export function makeHybridRecallPrefetcher(
         maxResults: cfg.recall.default_max_results,
         corpus: cfg.recall.default_corpus,
         thread_id: ctx.threadId || ctx.sessionId || null,
+        ...(cfg.backend === "remote" ? { session_id: ctx.sessionId } : {}),
         atomOnly: true,
       })) as MemorySearchResponse;
       return normalizeRecallResults(response).filter(isAtomResult);
     } catch (err) {
-      logger?.warn?.("[octopmemory] hybrid auto-recall prefetch failed:", err);
+      if (cfg.backend === "remote") {
+        logger?.warn?.("[octopmemory] Remote prefetch failed or access expired.");
+      } else {
+        logger?.warn?.("[octopmemory] hybrid auto-recall prefetch failed:", err);
+      }
       return [];
     }
   };

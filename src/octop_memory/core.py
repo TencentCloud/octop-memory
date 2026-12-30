@@ -17,10 +17,17 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from octop_memory.domain import codex_review, proposals
 from octop_memory.domain.alias import normalize_alias
-from octop_memory.domain.capture import receipt_key, stored_event_key, verify_capture_revision
+from octop_memory.domain.capture import protect_delivery, receipt_key, stored_event_key, verify_capture_revision
+from octop_memory.domain.disclosure import OMITTED
 from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX, evidence_risk
 from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID, legacy_type
-from octop_memory.domain.retention import citation_controls, eligible_history, eligible_origins, withdrawal_target
+from octop_memory.domain.retention import (
+    citation_controls,
+    eligible_origins,
+    fact_history,
+    stopped_content,
+    withdrawal_target,
+)
 from octop_memory.domain.topics import normalize_topics
 from octop_memory.storage.backends import (
     _UNSET,
@@ -463,7 +470,14 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         self._backend.save_raw_batch(events)
 
     def capture_raw_batch(
-        self, caller: str, session: str, events: list[RawEvent], source_keys: list[str], *, policy: str = ""
+        self,
+        caller: str,
+        session: str,
+        events: list[RawEvent],
+        source_keys: list[str],
+        *,
+        policy: str = "",
+        reply_fields: dict[str, str] | None = None,
     ) -> tuple[int, list[RawEvent]]:
         """Persist one MCP batch and return evidence in delivery order, including retries."""
         backend = self._backend
@@ -499,10 +513,30 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                     continue
                 raw_id, prior_policy = existing[key]
                 if prior := saved.get(raw_id):
-                    verify_capture_revision(prior, event, compare_content=prior_policy == policy)
+                    projected = event
+                    if prior.payload.get(OMITTED) and prior.content and prior.content != event.content:
+                        # Compare the retained fragment under the original
+                        # delivery time, even if a later event resumed use.
+                        original = replace(event, timestamp=prior.timestamp)
+                        projected = replace(event, content=stopped_content(original, None, self.get_meta))
+                    verify_capture_revision(prior, projected, compare_content=prior_policy == policy)
                     evidence.append(prior)
+            if fresh:
+                protect_delivery(
+                    evidence, reply_fields or {}, self.get_meta, self.set_meta, fresh={e.id for e in fresh}
+                )
             backend.save_raw_batch(fresh)
             return len(fresh), evidence
+
+    def _advance_restrictions(self, updates: list[tuple[str, str]]) -> None:
+        """Monotonic cutoffs in the surrounding writer transaction."""
+        advance = getattr(self._backend, "advance_restrictions", None)
+        if advance is not None:
+            advance(sorted(updates))
+            return
+        for key, value in updates:
+            if value > (self.get_meta(key) or ""):
+                self.set_meta(key, value)
 
     def get_raw(self, event_id: str) -> RawEvent | None:
         """Fetch a raw event by id, or ``None`` if not found."""
@@ -589,13 +623,31 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 self.set_meta("codex.writer." + caller, "1")
             yield
 
-    def _checked_proposals(self, candidates: list[Candidate]) -> list[Candidate]:
+    def _checked_proposals(self, candidates: list[Candidate], *, replay: RawEvent | None = None) -> list[Candidate]:
         """A retry may reference other turns whose evidence has since been withdrawn."""
         refs = list(dict.fromkeys(ref for c in candidates for ref in (*c.raw_event_ids, c.quote_event_id)))
-        _, withdrawn = citation_controls(self._backend, refs)
-        if not withdrawn.isdisjoint(refs):
+        origins, withdrawn = citation_controls(self._backend, refs)
+        visible = [
+            c
+            for c in candidates
+            if codex_review.permitted_proposal(
+                c.quote_event_id, c.verbatim_quote, c.assertion, c.raw_event_ids, origins, withdrawn, c.payload
+            )
+        ]
+        # Old receipts may contain an independently authorized sibling. New
+        # batches must still fail atomically if a citation has become invalid.
+        if len(visible) != len(candidates) and not (replay and visible):
             raise ValueError("user evidence is unavailable")
-        return candidates
+        if replay:
+            # A repeat can legitimately point to a candidate from an older
+            # turn, but must have appended evidence from this caller's turn.
+            others = [c for c in visible if replay.id not in c.raw_event_ids]
+            if others:
+                ids = list(dict.fromkeys(ref for c in others for ref in c.raw_event_ids))
+                linked = {e.id for e in self.get_raw_events_by_ids(ids) if codex_review.same_review_turn(e, replay)}
+                if any(linked.isdisjoint(c.raw_event_ids) for c in others):
+                    raise ValueError("user evidence is unavailable")
+        return visible
 
     def propose_quote(
         self,
@@ -612,6 +664,8 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             event = self._proposal_evidence(fact, caller)
             candidate_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"octop:proposal:{event.id}:{fact.quote}"))
             if existing := self.get_candidate(candidate_id):
+                if existing.quote_event_id != event.id or existing.verbatim_quote != fact.quote:
+                    raise ValueError("user evidence is unavailable")
                 return self._checked_proposals([existing])[0]
             proposal = self._quote_candidate(fact, event, candidate_id, "host-quote/v1", review_model)
             self.add_candidate(proposal)
@@ -624,9 +678,17 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
             or event is None
             or event.user != caller
             or event.event_type != "user_message"
-            or not eligible_history(self._backend, [event])
+            or not (eligible := fact_history(self._backend, [event]))
         ):
             raise ValueError("user evidence is unavailable")
+        if eligible[0].content != event.content:
+            origins, withdrawn = citation_controls(self._backend, [event.id])
+            fields = proposals.proposal_fields(scope=fact.scope, aspect=fact.aspect, value=fact.value)
+            if not codex_review.permitted_proposal(
+                event.id, fact.quote, fact.assertion, [event.id], origins, withdrawn, fields
+            ):
+                raise ValueError("user evidence is unavailable")
+            event = eligible[0]
         if (
             event.payload.get("content_redacted")
             or not fact.quote.strip()
@@ -639,23 +701,13 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
     def propose_codex_facts(
         self, facts: list[CodexFact], *, caller: str, review_model: str | None = None
     ) -> list[Candidate]:
-        """Accept one atomic batch per captured Codex turn; retry returns the first batch."""
+        """Return the turn's receipt, appending independently evidenced omissions up to three facts."""
         if not 1 <= len(facts) <= 3:
             raise ValueError("expected one to three facts")
         events = [self._proposal_evidence(fact, caller) for fact in facts]
         first = events[0]
         turn = first.payload.get("turn_id")
-        if (
-            not turn
-            or not first.session_id
-            or any(
-                event.host != "codex"
-                or event.session_id != first.session_id
-                or event.payload.get("turn_id") != turn
-                or not (event.payload.get("codex_review") or event.payload.get("octop_model_review"))
-                for event in events
-            )
-        ):
+        if not all(codex_review.same_review_turn(event, first) for event in events):
             raise ValueError("facts must cite eligible user evidence from the same Codex turn")
         assertions = [fact.assertion.strip() for fact in facts]
         if len(set(assertions)) != len(facts) or any(not 1 <= len(text) <= 400 for text in assertions):
@@ -670,7 +722,7 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
                 "write an independent statement for assertion; preserve the user's exact words only in quote"
             )
 
-        # Fixed slots identify a complete turn even if a model rephrases facts on redelivery.
+        # A redelivery must preserve the original slot IDs and receipt order.
         key = json.dumps([caller, first.session_id, turn], ensure_ascii=False)
         slots = [str(uuid.uuid5(uuid.NAMESPACE_URL, f"octop:codex-facts:{key}:{i}")) for i in range(3)]
 
@@ -683,15 +735,34 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         receipt = "codex.facts." + slots[0]
         with self._review_writer(caller):
             prior = self.get_meta(receipt)
+            ids: list[str] = json.loads(prior) if prior is not None else []
+            accepted = [c for cid in ids if (c := self.get_candidate(cid))]
             if prior is not None:
-                return self._checked_proposals([c for cid in json.loads(prior) if (c := self.get_candidate(cid))])
-            if existing := existing_batch():
-                return self._checked_proposals(existing)  # turns captured before reconciliation receipts
-            accepted = []
-            for fact, event, slot in zip(facts, events, slots, strict=False):
+                # Empty, pruned or partially withdrawn receipts stay closed.
+                # Never reuse a hidden slot or compare against its old labels.
+                visible = self._checked_proposals(accepted, replay=first)
+                if not ids or len(visible) != len(ids) or len(ids) >= len(slots):
+                    return visible
+            elif existing := existing_batch():
+                return self._checked_proposals(existing, replay=first)  # turns before reconciliation receipts
+
+            # An exception can leave a hole. A repeat consumes one receipt entry
+            # even when it resolved to a candidate from another turn.
+            for index, (fact, event) in enumerate(zip(facts, events, strict=True)):
                 if fact.relation == "exception" or (fact.relation == "change" and not fact.value.strip()):
                     continue
-                accepted.append(self._apply_codex_fact(fact, event, slot, caller, review_model))
+                if ids and not codex_review.is_supplement(fact, event, accepted):
+                    continue
+                occupied = [row.id for row in accepted] if ids else []
+                slot = next(s for s in slots if s not in occupied) if ids else slots[index]
+                item = self._apply_codex_fact(fact, event, slot, caller, review_model, occupied)
+                if item is None:
+                    continue
+                accepted.append(item)
+                if len(accepted) == len(slots):
+                    break
+            if prior is not None and len(accepted) == len(ids):
+                return accepted  # already checked before comparing supplemental facts
             self.set_meta(receipt, json.dumps([c.id for c in accepted]))
             return self._checked_proposals(accepted)
 
@@ -703,13 +774,16 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         # Filter before matching or applying a repeat/change. A later citation can
         # be withdrawn independently of the original quote, including on a draft.
         ids = list(dict.fromkeys(ref for r in records for ref in (*r["raw_event_ids"], r["quote_event_id"])))
-        _, withdrawn = citation_controls(self._backend, ids)
+        origins, withdrawn = citation_controls(self._backend, ids)
         visible = []
         for record in records:
             refs = record.pop("raw_event_ids")
-            if record.pop("quote_event_id") in withdrawn or not withdrawn.isdisjoint(refs):
+            quote = record.pop("verbatim_quote")
+            if not codex_review.permitted_proposal(
+                record.pop("quote_event_id"), quote, record["assertion"], refs, origins, withdrawn, record
+            ):
                 continue
-            if withdrawal_target(record.pop("verbatim_quote")) or withdrawal_target(record["assertion"]):
+            if withdrawal_target(quote) or withdrawal_target(record["assertion"]):
                 continue
             if record.pop("candidate_assertion") != record["assertion"]:
                 # A dashboard edit may change even the subject of this atom.
@@ -718,8 +792,14 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         return visible
 
     def _apply_codex_fact(
-        self, fact: CodexFact, event: RawEvent, slot: str, caller: str, review_model: str | None
-    ) -> Candidate:
+        self,
+        fact: CodexFact,
+        event: RawEvent,
+        slot: str,
+        caller: str,
+        review_model: str | None,
+        occupied: list[str],
+    ) -> Candidate | None:
         from octop_memory.pipeline.promotion.checks import check_entity
 
         candidate = self._quote_candidate(fact, event, slot, "host-facts/v2", review_model)
@@ -774,6 +854,10 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
 
         identical = norm(target["assertion"]) == norm(candidate.assertion)
         if proposals.can_merge(fields, target, identical=identical, quote=fact.quote):
+            # A dashboard edit can make a new assertion resolve back to a
+            # receipted Candidate whose stored assertion has not changed.
+            if original.id in occupied:
+                return None
             if not identical and (risk := evidence_risk(replace(candidate, assertion=target["assertion"]), event)):
                 return queue(EVIDENCE_REVIEW_PREFIX + risk)
             self._backend.append_codex_evidence(original, atom, event.id, fact.quote)

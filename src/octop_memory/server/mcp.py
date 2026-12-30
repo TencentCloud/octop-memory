@@ -19,7 +19,7 @@ from octop_memory.core import Memory
 from octop_memory.domain.capture import capture_event_key
 from octop_memory.domain.codex_review import POLICY as CODEX_REVIEW_POLICY
 from octop_memory.domain.raw_search import raw_search_text
-from octop_memory.domain.retention import eligible_history
+from octop_memory.domain.retention import eligible_history, fact_history
 from octop_memory.server.registry import SpaceRegistry
 from octop_memory.types import CodexFact
 
@@ -203,10 +203,10 @@ def build_mcp(registry: SpaceRegistry) -> FastMCP:
                 or (delegated_turn and (e.session_id, e.payload.get("turn_id")) != delegated_turn)
                 for e in events
             )
-            or len(eligible_history(memory.backend, events)) != len(ids)
+            or len(reviewable := fact_history(memory.backend, events)) != len(ids)
         ):
             raise ValueError("Codex review evidence is unavailable")
-        texts = {event.id: event.content[:8000] for event in events}
+        texts = {event.id: event.content[:8000] for event in reviewable}
         return [{"id": key, "text": texts[key]} for key in ids]
 
     @mcp.tool()

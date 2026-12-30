@@ -6,31 +6,33 @@
 // Architecture:
 //   ┌─────────────────────────────────────────────────────────────┐
 //   │ OpenClaw host                                               │
+//   │  ├── recallPrefetcher ──► adapter.beforeTurn (hybrid)       │
 //   │  ├── promptBuilder ─────► sync prompt section               │
 //   │  ├── flushPlanResolver ─► static (flush-plan.ts, sync)      │
 //   │  ├── memory_search tool ─► Python bridge (search recall)    │
 //   │  ├── memory_get tool ────► Python bridge (path projection)  │
-//   │  └── agent_end hook ────► Python bridge (D52-C capture)     │
+//   │  └── agent_end hook ────► adapter.afterTurn (auto-capture)  │
 //   └─────────────────────────────────────────────────────────────┘
 //                                  │ stdin/stdout JSON-RPC
 //                                  ▼
 //                       octopmemory-bridge (Python)
 //                                  │
 //                                  ▼
-//                       octop-memory SQLite store
+//                    local store or remote MCP space
 //
-// The bridge subprocess starts lazily on the first tool/hook call so
-// plugin registration does not block on Python. The optional host_files
-// watcher is enabled by configuration and runs inside the bridge process.
+// The first tool or hook starts the shared bridge. Hosts supporting chat
+// commands also warm it in the background during registration. The optional
+// host_files watcher runs inside the bridge process.
 
 import { homedir } from "node:os";
 
-import { makeHybridRecallPrefetcher } from "./auto-recall.js";
+import { OpenClawAdapter } from "./adapter.js";
 import { BridgeClient } from "./bridge.js";
 import { registerChatCommand } from "./chat-command.js";
-import { type OctopMemoryPluginConfig, resolveEffectiveConfig } from "./config.js";
+import { type EffectiveOctopMemoryConfig, type OctopMemoryPluginConfig, resolveEffectiveConfig } from "./config.js";
 import { makeFlushPlanResolver } from "./flush-plan.js";
 import { makePromptSectionBuilder } from "./prompt-section.js";
+import { assertRemoteAccess } from "./remote-turns.js";
 import {
   type AnyAgentTool,
   type OpenClawPluginApi,
@@ -77,8 +79,7 @@ function readPluginCfg(api: OpenClawPluginApi): OctopMemoryPluginConfig {
   return (api.pluginConfig ?? {}) as OctopMemoryPluginConfig;
 }
 
-function namespaceFor(api: OpenClawPluginApi): string {
-  const cfg = resolveEffectiveConfig(readPluginCfg(api));
+function namespaceFor(api: OpenClawPluginApi, cfg: EffectiveOctopMemoryConfig): string {
   if (cfg.namespace) return cfg.namespace;
   // Fallback: when the host doesn't supply a namespace, derive it
   // from the plugin id. The OpenClaw shell can override via config
@@ -98,7 +99,7 @@ function defaultOpenClawWorkspace(): string {
 // Lazy bridge — one per plugin instance, started on first need.
 // ---------------------------------------------------------------------------
 
-function makeBridgeFactory(api: OpenClawPluginApi): () => Promise<BridgeClient> {
+function makeBridgeFactory(api: OpenClawPluginApi, cfg: EffectiveOctopMemoryConfig): () => Promise<BridgeClient> {
   let cached: BridgeClient | null = null;
   let pending: Promise<BridgeClient> | null = null;
 
@@ -109,10 +110,10 @@ function makeBridgeFactory(api: OpenClawPluginApi): () => Promise<BridgeClient> 
     }
     if (pending) return pending;
 
-    const cfg = resolveEffectiveConfig(readPluginCfg(api));
     const client = new BridgeClient({
-      namespace: namespaceFor(api),
+      namespace: namespaceFor(api, cfg),
       backend: cfg.backend,
+      remoteConfig: cfg.remote_config,
       command: cfg.bridge.command,
       python: cfg.bridge.python,
       logLevel: cfg.bridge.log_level,
@@ -131,7 +132,9 @@ function makeBridgeFactory(api: OpenClawPluginApi): () => Promise<BridgeClient> 
       },
       // Single-argument form: some hosts treat logger.info printf-style and
       // drop extra args, which swallowed bridge tracebacks entirely.
-      onStderr: (line) => api.logger?.info?.(`[octopmemory-bridge] ${line}`),
+      onStderr: (line) => {
+        if (cfg.backend !== "remote") api.logger?.info?.(`[octopmemory-bridge] ${line}`);
+      },
     });
     pending = client.start().then(() => {
       cached = client;
@@ -171,6 +174,32 @@ function makeMemorySearchTool(getBridge: () => Promise<BridgeClient>, threadId?:
   };
 }
 
+function bindTool(
+  tool: AnyAgentTool,
+  ctx: OpenClawPluginToolContext,
+  remote: boolean,
+  getBridge: () => Promise<BridgeClient>,
+): AnyAgentTool | null {
+  if (!remote) return tool;
+  if (ctx?.memoryAudience?.kind !== "owner-private" || ctx.memoryAudience.agentId !== ctx.agentId) return null;
+  return {
+    ...tool,
+    description: tool.name === "memory_search"
+      ? "Search shared Octop Memory. Use returned paths with memory_get."
+      : "Open a path returned by memory_search in the same shared space.",
+    execute: async (_id, params) => {
+      assertRemoteAccess(ctx);
+      const bridge = await getBridge();
+      assertRemoteAccess(ctx);
+      const details = await bridge.call(tool.name, tool.name === "memory_search"
+        ? { ...params, session_id: ctx.sessionId || ctx.sessionKey, thread_id: ctx.sessionId || ctx.sessionKey }
+        : params);
+      assertRemoteAccess(ctx);
+      return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+    },
+  };
+}
+
 function makeMemoryGetTool(getBridge: () => Promise<BridgeClient>): AnyAgentTool {
   return {
     label: "Memory Get",
@@ -189,109 +218,24 @@ function makeMemoryGetTool(getBridge: () => Promise<BridgeClient>): AnyAgentTool
 }
 
 // ---------------------------------------------------------------------------
-// agent_end auto-capture (D52-C path B; default on) + light extraction (D26)
+// OpenClaw turn hooks
 // ---------------------------------------------------------------------------
 
-export function attachAgentEndHook(api: OpenClawPluginApi, getBridge: () => Promise<BridgeClient>): void {
-  const cfg = resolveEffectiveConfig(readPluginCfg(api));
-  if (cfg.capture.agent_end_hook === false) {
+function registerAgentEnd(api: OpenClawPluginApi, adapter: OpenClawAdapter): void {
+  if (adapter.remote) api.on("before_prompt_build", adapter.remote.prepare);
+  if (!adapter.captureEnabled) {
     api.logger?.info?.("[octopmemory] agent_end auto-capture disabled by config");
     return;
   }
-  // Extraction needs an LLM on the Python side; without `llm.endpoint`
-  // the bridge would return failure_reason every turn, so skip the call
-  // entirely.
-  const extractEnabled = cfg.capture.extract_on_agent_end !== false && Boolean(cfg.llm?.endpoint);
-  api.on("agent_end", async (rawCtx) => {
-    const ctx = (rawCtx ?? {}) as Record<string, unknown>;
-    try {
-      const messages = Array.isArray(ctx.messages) ? (ctx.messages as Array<Record<string, unknown>>) : [];
-      if (messages.length === 0) return;
-
-      const events = messages
-        .map((m) => {
-          const role = typeof m.role === "string" ? m.role : "user";
-          const content = flattenMessageContent(m.content);
-          if (!content) return null;
-          return {
-            event_type: roleToEventType(role),
-            content,
-            payload: { role },
-          };
-        })
-        .filter((x): x is { event_type: string; content: string; payload: { role: string } } => x !== null);
-
-      if (events.length === 0) return;
-
-      const bridge = await getBridge();
-      await bridge.call("capture", {
-        session_id: ctx.sessionId ?? null,
-        thread_id: ctx.threadId ?? null,
-        user: ctx.userId ?? null,
-        host: "openclaw",
-        events,
-      });
-    } catch (err) {
-      // Capture failure must never block the agent's reply.
-      api.logger?.warn?.("[octopmemory] agent_end capture failed:", err);
-      return;
-    }
-
-    // D26 light extraction: candidates land within the same turn so the
-    // user's "remember this" instruction is recallable next turn. Failures only log —
-    // the bridge keeps the events for retry on the next agent_end.
-    const sessionId = typeof ctx.sessionId === "string" && ctx.sessionId ? ctx.sessionId : null;
-    if (!extractEnabled || !sessionId) return;
-    try {
-      const bridge = await getBridge();
-      await bridge.call("extract", { session_id: sessionId });
-    } catch (err) {
-      api.logger?.warn?.("[octopmemory] agent_end extraction failed:", err);
-    }
-  });
+  api.on("agent_end", adapter.afterTurn);
 }
 
-/**
- * Normalize a message `content` field to plain text.
- *
- * OpenClaw / Claude-style transcripts carry either a plain string or an
- * array of content blocks (`{ type: "text", text }`, tool blocks, image
- * blocks, ...). Only text is durable memory material — other block
- * types are skipped rather than dropping the whole message.
- */
-export function flattenMessageContent(content: unknown): string | null {
-  if (typeof content === "string") {
-    return content || null;
-  }
-  if (!Array.isArray(content)) return null;
-  const parts: string[] = [];
-  for (const block of content) {
-    if (typeof block === "string") {
-      if (block) parts.push(block);
-      continue;
-    }
-    if (block && typeof block === "object") {
-      const rec = block as Record<string, unknown>;
-      if (typeof rec.text === "string" && rec.text) {
-        parts.push(rec.text);
-      }
-    }
-  }
-  const joined = parts.join("\n").trim();
-  return joined || null;
-}
+// Keep the original helpers importable for standalone hook registrations.
+export { flattenMessageContent } from "./adapter.js";
 
-function roleToEventType(role: string): string {
-  switch (role) {
-    case "user":
-      return "user_message";
-    case "assistant":
-      return "assistant_message";
-    case "tool":
-      return "tool_result";
-    default:
-      return "user_message";
-  }
+export function attachAgentEndHook(api: OpenClawPluginApi, getBridge: () => Promise<BridgeClient>): void {
+  const cfg = resolveEffectiveConfig(readPluginCfg(api));
+  registerAgentEnd(api, new OpenClawAdapter(cfg, getBridge, api.logger));
 }
 
 // ---------------------------------------------------------------------------
@@ -329,7 +273,8 @@ export default definePluginEntry({
   kind: "memory",
   register(api: OpenClawPluginApi) {
     const cfg = resolveEffectiveConfig(readPluginCfg(api));
-    const getBridge = makeBridgeFactory(api);
+    const getBridge = makeBridgeFactory(api, cfg);
+    const adapter = new OpenClawAdapter(cfg, getBridge, api.logger);
 
     // Core capability — the slot-occupying registration.
     //
@@ -346,11 +291,12 @@ export default definePluginEntry({
     // is what we want.
     api.registerMemoryCapability({
       promptBuilder: makePromptSectionBuilder({
-        mode: cfg.recall?.mode,
+        // The real provider hook injects the query-specific context once.
+        mode: adapter.remote && cfg.recall.mode === "hybrid" ? "tool_hint" : cfg.recall.mode,
         maxPromptChars: cfg.recall?.max_prompt_chars,
       }),
-      recallPrefetcher: makeHybridRecallPrefetcher(cfg, getBridge, api.logger),
-      flushPlanResolver: makeFlushPlanResolver({
+      ...(adapter.remote ? {} : { recallPrefetcher: adapter.beforeTurn }),
+      flushPlanResolver: adapter.remote ? () => null : makeFlushPlanResolver({
         pluginOverrides: cfg.compaction,
       }),
       runtime: {
@@ -366,22 +312,23 @@ export default definePluginEntry({
     });
 
     // Tools — the agent-facing surface.
-    api.registerTool((ctx: OpenClawPluginToolContext) => makeMemorySearchTool(getBridge, ctx?.sessionKey), {
+    api.registerTool((ctx) => bindTool(makeMemorySearchTool(getBridge, ctx?.sessionKey), ctx, !!adapter.remote, getBridge), {
       names: ["memory_search"],
     });
-    api.registerTool((_ctx: OpenClawPluginToolContext) => makeMemoryGetTool(getBridge), {
+    api.registerTool((ctx) => bindTool(makeMemoryGetTool(getBridge), ctx, !!adapter.remote, getBridge), {
       names: ["memory_get"],
     });
 
     // Auto-capture (D52-C path B).
-    attachAgentEndHook(api, getBridge);
+    registerAgentEnd(api, adapter);
 
     // CLI bridge.
     registerCli(api, getBridge);
 
     // Chat slash command (/octopmemory ...). The manifest commandAlias
     // only covers CLI routing; chat dispatch needs this runtime surface.
-    registerChatCommand(api, getBridge);
+    // Slash commands lack a memory audience (e.g. an owner in a public room).
+    if (!adapter.remote) registerChatCommand(api, getBridge);
 
     api.logger?.info?.(
       `[octopmemory] registered (profile=${cfg.profile}, mode=${cfg.mode}, recall=${cfg.recall.mode}, ` +

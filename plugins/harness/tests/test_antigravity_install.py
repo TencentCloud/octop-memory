@@ -145,3 +145,88 @@ def test_project_relay_forwards_mcp_messages(tmp_path, monkeypatch):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_mcp_only_upgrade_requires_explicit_opt_in(tmp_path, monkeypatch):
+    """A pre-hooks registration contains only the MCP fingerprint."""
+    from octopmemory_harness.antigravity import _agy_identity
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("OCTOP_MEMORY_TOKEN", "fixture")
+    config = tmp_path / ".gemini/config/mcp_config.json"
+    hooks = config.with_name("hooks.json")
+    state = tmp_path / ".octop-memory/antigravity/global"
+    receipt = state / "registration.json"
+    config.parent.mkdir(parents=True)
+    state.mkdir(parents=True)
+    entry = {"serverUrl": URL, "headers": {"Authorization": "Bearer old"}}
+    config.write_text(json.dumps({"mcpServers": {"octop-memory": entry}}))
+    receipt.write_text(json.dumps({"entries": [_agy_identity(entry)]}))
+    personal = {"my-hook": {"Stop": [{"command": "echo other"}]}}
+    hooks.write_text(json.dumps(personal))
+    args = ["install", "--url", URL, "--terminals", "antigravity"]
+
+    assert cli.main(args) == 0
+    assert json.loads(hooks.read_text()) == personal
+    assert not (state / "hooks/config.json").exists()
+
+    monkeypatch.setenv("OCTOP_ANTIGRAVITY_READ_ONLY", "1")
+    assert cli.main(args) == 0
+    monkeypatch.delenv("OCTOP_ANTIGRAVITY_READ_ONLY")
+    assert cli.main(args) == 0
+    assert set(json.loads(hooks.read_text())["octop-memory"]) == {"PreInvocation"}
+    assert json.loads((state / "hooks/config.json").read_text())["readOnly"] is True
+
+    monkeypatch.setenv("OCTOP_ANTIGRAVITY_MCP_ONLY", "0")
+    assert cli.main(args) == 0
+    original = json.loads(hooks.read_text())
+    assert set(original["octop-memory"]) == {"PreInvocation", "Stop"}
+    original["octop-memory"]["enabled"] = False
+    hooks.write_text(json.dumps(original))
+    assert cli.main(args) == 0
+    assert json.loads(hooks.read_text()) == original
+
+    monkeypatch.setenv("OCTOP_ANTIGRAVITY_MCP_ONLY", "1")
+    assert cli.main(args) == 0
+    assert json.loads(hooks.read_text()) == personal
+    assert not (state / "hooks/config.json").exists()
+    assert "octop-memory" in json.loads(config.read_text())["mcpServers"]
+
+
+def test_hook_conflict_prevents_partial_writes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("OCTOP_MEMORY_TOKEN", "fixture")
+    hooks = tmp_path / ".gemini/config/hooks.json"
+    mcp = hooks.with_name("mcp_config.json")
+    hooks.parent.mkdir(parents=True)
+    custom = '{"octop-memory":{"Stop":[{"command":"custom"}]}}'
+    hooks.write_text(custom)
+    args = ["--terminals", "antigravity"]
+    assert cli.main(["install", "--url", URL, *args]) != 0
+    assert not mcp.exists()
+    assert hooks.read_text() == custom
+
+    hooks.unlink()
+    assert cli.main(["install", "--url", URL, *args]) == 0
+    registered = mcp.read_bytes()
+    hooks.write_text(custom)
+    monkeypatch.setenv("OCTOP_MEMORY_TOKEN", "rotated")
+    assert cli.main(["install", "--url", URL, *args]) != 0
+    assert cli.main(["uninstall", *args]) != 0
+    assert mcp.read_bytes() == registered
+    assert hooks.read_text() == custom
+
+
+def test_empty_first_launch_config_is_a_valid_install_target(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("OCTOP_MEMORY_TOKEN", "fixture")
+    folder = tmp_path / ".gemini/config"
+    folder.mkdir(parents=True)
+    (folder / "mcp_config.json").touch()
+    (folder / "hooks.json").write_text("\ufeff \n")
+    assert cli.main(["install", "--url", URL, "--terminals", "antigravity"]) == 0
+    assert set(json.loads((folder / "hooks.json").read_text())["octop-memory"]) == {"PreInvocation", "Stop"}
+    assert "octop-memory" in json.loads((folder / "mcp_config.json").read_text())["mcpServers"]
