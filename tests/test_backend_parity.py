@@ -1313,7 +1313,7 @@ class TestAdaptiveSearch:
         assert hits[0]["layer"] == "raw"
         assert sum(h["layer"] == "atom" for h in hits) >= 3
 
-    def test_adaptive_withdrawal_hides_derived_summary_and_keeps_diary(self, backend: Any) -> None:
+    def test_adaptive_withdrawal_hides_raw_and_keeps_diary(self, backend: Any) -> None:
         from octop_memory import MemoryService
         from octop_memory.application.runtime import _NotFoundError
 
@@ -1323,8 +1323,9 @@ class TestAdaptiveSearch:
         memory = Memory(namespace=backend._ns, backend=backend)
         service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
         q = "How did I feel after the cobalt interview?"
-        first = service.search(q, session_id="new")["hits"][0]
-        assert first["layer"] == "episode"
+        [first] = service.search(q, session_id="new")["hits"]
+        assert first["layer"] == "raw" and first["source_id"] == old.id
+        assert old.content in service.get(first["path"])["excerpt"]
         assert not service.search(q, session_id=old.session_id, thread_id="new")["hits"]
         assert not service.search(q, thread_id=old.thread_id, session_id="new")["hits"]
         assert not service.search(q, corpus="evidence", thread_id=old.thread_id)["hits"]
@@ -1399,33 +1400,24 @@ class TestAdaptiveSearch:
         assert hits[1]["path"] == "three.md"
         assert svc.search("cobalt menu", max_results=1)["hits"] == hits[:1]
 
-    def test_adaptive_time_only_and_missing_parent(self, backend: Any) -> None:
-        from octop_memory import MemoryService
+    def test_adaptive_time_only_question_does_not_open_diary(self, backend: Any) -> None:
+        from unittest.mock import patch
+
         from octop_memory.pipeline.recall import recall_for_prompt
 
         backend.save_raw(_make_raw())
         backend.save_episode(_make_episode(id="yesterday", occurred_at=datetime(2026, 5, 1, 12, tzinfo=UTC)))
-        backend.save_episode(_make_episode(id="tomorrow", occurred_at=datetime(2026, 5, 3, 12, tzinfo=UTC)))
-        backend.save_episode(
-            _make_episode(
-                id="orphan",
-                occurred_at=datetime(2026, 5, 1, 13, tzinfo=UTC),
-                raw_event_ids=["missing"],
-                quote_event_id="missing",
-            )
-        )
         memory = Memory(namespace=backend._ns, backend=backend)
-        result = recall_for_prompt(
-            memory,
-            "What happened to me yesterday?",
-            atom_only=False,
-            raw_policy="adaptive",
-            now=datetime(2026, 5, 2, 12, tzinfo=UTC),
-        )
-        assert [s.source_id for s in result.snippets if s.layer == "episode"] == ["yesterday"]
-        assert not MemoryService(memory, config={"recall": {"raw_policy": "never"}}).search("what happened yesterday?")[
-            "hits"
-        ]
+        with patch.object(memory, "list_episodes") as recent:
+            result = recall_for_prompt(
+                memory,
+                "What happened to me yesterday?",
+                atom_only=False,
+                raw_policy="adaptive",
+                now=datetime(2026, 5, 2, 12, tzinfo=UTC),
+            )
+            assert not result.snippets
+            recent.assert_not_called()
 
     def test_adaptive_lends_unused_slots_and_obeys_small_budget(self, backend: Any) -> None:
         from octop_memory.pipeline.recall import recall_for_prompt
@@ -1490,28 +1482,38 @@ class TestAdaptiveSearch:
             for h in MemoryService(memory, config={"recall": {"raw_policy": "never"}}).search(query)["hits"]
         )
 
-    def test_personal_episode_session_and_source_visibility(self, backend: Any) -> None:
+    def test_episode_paths_do_not_resolve_to_diary_entries(self, backend: Any) -> None:
+        from unittest.mock import patch
+
+        from octop_memory import MemoryService
+        from octop_memory.application.runtime import _HostFileUnavailableError
+
+        backend.save_raw(_make_raw())
+        backend.save_episode(_make_episode())
+        memory = Memory(namespace=backend._ns, backend=backend)
+        # As in other policies, a relative Markdown path requires a host file index.
+        with patch.object(memory, "get_episode") as read:
+            for policy in ("fallback", "always", "never", "adaptive"):
+                svc = MemoryService(memory, config={"recall": {"raw_policy": policy}})
+                with pytest.raises(_HostFileUnavailableError):
+                    svc.get("episode/ep-1.md")
+            read.assert_not_called()
+
+    def test_adaptive_personal_query_honors_raw_exclusion(self, backend: Any) -> None:
         from octop_memory import MemoryService
         from octop_memory.domain.retention import MANUAL_DOCUMENTS_RECALL_KEY
 
-        backend.save_raw(_make_raw(content="saved a release record"))
-        backend.save_episode(_make_episode(summary="user felt relieved after the cobalt interview", session_id="other"))
+        raw = _make_raw(content="My cobalt interview went well.")
+        backend.save_raw(raw)
+        backend.save_episode(_make_episode(summary="user felt relieved after the cobalt interview"))
         memory = Memory(namespace=backend._ns, backend=backend)
         svc = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
         q = "How did I feel after the cobalt interview?"
-        first = svc.search(q, max_results=1)["hits"][0]
-        assert first["layer"] == "episode" and first["path"] == "episode/ep-1.md"
-        assert svc.get(first["path"])["excerpt"] == first["snippet"]
-        assert not svc.search(q, thread_id="thr-1")["hits"]
-        assert not svc.search(q, thread_id="other")["hits"]
+        [hit] = svc.search(q, session_id="new")["hits"]
+        assert hit["layer"] == "raw" and hit["snippet"] == raw.content
         assert not svc.recall(q).snippets
-        assert not MemoryService(memory).search(q)["hits"]
-        memory.set_meta(MANUAL_DOCUMENTS_RECALL_KEY, json.dumps({"demoted_raw_ids": ["raw-1"]}))
+        memory.set_meta(MANUAL_DOCUMENTS_RECALL_KEY, json.dumps({"demoted_raw_ids": [raw.id]}))
         assert not svc.search(q)["hits"]
-        from octop_memory.application.runtime import _NotFoundError
-
-        with pytest.raises(_NotFoundError):
-            svc.get(first["path"])
 
     def test_content_dedup_and_loan(self, backend: Any) -> None:
         from octop_memory import MemoryService
@@ -1528,19 +1530,12 @@ class TestAdaptiveSearch:
     @pytest.mark.parametrize(
         ("query", "counts"),
         [
-            ("What is my preferred language?", (4, 1, 0, 0)),
-            ("我上次执行了什么命令？", (2, 3, 0, 0)),
-            ("How did we ship cobalt last time?", (2, 3, 0, 0)),
-            ("What happened yesterday?", (2, 3, 0, 0)),
-            ("旧项目之前的负责人是谁？", (2, 3, 0, 0)),
-            ("Summarize the project history", (2, 2, 0, 1)),
-            ("我最近几次面试情况怎么样？", (1, 2, 2, 0)),
-            ("你还记得我和老板上次发生的矛盾吗？", (1, 2, 2, 0)),
-            ("What happened to me yesterday?", (1, 2, 2, 0)),
-            ("我上周为什么心情不好？", (1, 1, 3, 0)),
-            ("帮我回忆一下我上次发版之后为什么焦虑？", (1, 1, 3, 0)),
-            ("How did I feel after the deployment?", (1, 1, 3, 0)),
-            ("How did I feel after the interview?", (1, 1, 3, 0)),
+            ("What is my preferred language?", (4, 1, 0)),
+            ("我上次执行了什么命令？", (2, 3, 0)),
+            ("How did we ship cobalt last time?", (2, 3, 0)),
+            ("What happened yesterday?", (2, 3, 0)),
+            ("旧项目之前的负责人是谁？", (2, 3, 0)),
+            ("Summarize the project history", (2, 2, 1)),
         ],
     )
     def test_preferred_slots(self, query: str, counts: tuple[int, ...]) -> None:
@@ -1548,10 +1543,10 @@ class TestAdaptiveSearch:
         from octop_memory.pipeline.recall.parser import parse_query
 
         intent = intent_for(parse_query(query))
-        assert tuple(intent.targets.count(k) for k in ("atom", "raw", "episode", "page_headline")) == counts
-        assert intent.episodes is bool(counts[2])
+        assert tuple(intent.targets.count(k) for k in ("atom", "raw", "page_headline")) == counts
+        assert len(intent.targets) == sum(counts)
 
-    def test_nonpersonal_search_never_reads_diary_or_changes_care_input(self, backend: Any) -> None:
+    def test_search_never_reads_diary_or_changes_care_input(self, backend: Any) -> None:
         from unittest.mock import patch
 
         from octop_memory import MemoryService
@@ -1563,8 +1558,20 @@ class TestAdaptiveSearch:
         since = _now() - timedelta(days=7)
         before = memory.list_episodes(after=since, limit=200)
         assert len(before) == 1
-        with patch.object(memory, "list_episodes") as recent, patch.object(memory, "search_episodes") as search:
+        with (
+            patch.object(memory, "list_episodes") as recent,
+            patch.object(memory, "search_episodes") as search,
+            patch.object(memory, "get_episode") as read,
+        ):
             for question in (
+                "我最近几次面试情况怎么样？",
+                "你还记得我和老板上次发生的矛盾吗？",
+                "What happened to me yesterday?",
+                "我上周为什么心情不好？",
+                "帮我回忆一下我上次发版之后为什么焦虑？",
+                "How did I feel after the deployment?",
+                "How did I feel after the interview?",
+                "I am building an interview practice app. What features should I add?",
                 "What happened yesterday?",
                 "How did we ship cobalt last time?",
                 "上次蓝莓项目是怎么发布的",
@@ -1582,23 +1589,30 @@ class TestAdaptiveSearch:
                 "我老婆叫什么名字？",
             ):
                 hits = svc.search(question)["hits"]
-                assert len(hits) < 5
-                assert all(h["layer"] != "episode" for h in hits)
+                assert all(h["layer"] != "episode" and not h["path"].startswith("episode/") for h in hits)
+                assert not svc.recall(question).snippets
             recent.assert_not_called()
             search.assert_not_called()
+            read.assert_not_called()
         assert memory.list_episodes(after=since, limit=200) == before
+        assert memory.get_episode(before[0].id) == before[0]
+        assert memory.search_episodes("interview") == before
 
-    def test_chinese_personal_history_with_visible_source(self, backend: Any) -> None:
+    def test_diary_only_words_do_not_trigger_personal_or_technical_search(self, backend: Any) -> None:
         from octop_memory import MemoryService
 
-        backend.save_raw(_make_raw(content="保留记录"))
-        backend.save_episode(_make_episode(summary="用户在蓝莓公司面试后感到开心"))
+        raw = _make_raw(content="蓝莓公司二轮技术考核时心跳特别快，答错了一题。")
+        backend.save_raw(raw)
+        backend.save_episode(_make_episode(summary="用户面试时很紧张", verbatim_quote=raw.content))
         memory = Memory(namespace=backend._ns, backend=backend)
         svc = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
-        for query in ("我在蓝莓公司的面试经历", "我上次在蓝莓公司面试后心情怎么样"):
-            hits = svc.search(query)["hits"]
-            assert hits and hits[0]["layer"] == "episode"
-        assert not svc.search("总结蓝莓公司的历史")["hits"]
+        for query in ("我上次面试是什么感受？", "我打算做一个面试练习工具，推荐一些功能", "我在面试别人时要注意什么？"):
+            for corpus in ("all", "memory", "evidence"):
+                hits = svc.search(query, corpus=corpus, thread_id="new", session_id="new")["hits"]
+                assert all(
+                    h["layer"] == "raw" and h["source_id"] == raw.id and "面试" not in h["snippet"] for h in hits
+                )
+        assert [ep.id for ep in memory.search_episodes("面试")] == ["ep-1"]
 
 
 class TestRawEventParity:

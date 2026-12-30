@@ -10,14 +10,14 @@ from itertools import pairwise
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.raw_search import WINDOW_CHARS, WINDOW_OVERLAP, focused_excerpt, raw_search_text, windows
-from octop_memory.domain.retention import eligible_history, is_runtime_error, withdrawal_target
+from octop_memory.domain.retention import is_runtime_error
 from octop_memory.pipeline.recall.budget import BudgetState, estimate_tokens
 from octop_memory.pipeline.recall.observations import is_observation
-from octop_memory.pipeline.recall.parser import ParsedQuery, tokenize_text, topic_terms
+from octop_memory.pipeline.recall.parser import ParsedQuery, tokenize_text
 from octop_memory.pipeline.recall.rerank import RankedSnippet
-from octop_memory.pipeline.recall.suppress import jaccard, manual_recall_policy
+from octop_memory.pipeline.recall.suppress import jaccard
 from octop_memory.storage.backends import RawWindowIndex
-from octop_memory.types import Episode, RawEvent
+from octop_memory.types import RawEvent
 
 if TYPE_CHECKING:
     from octop_memory.core import Memory
@@ -40,41 +40,6 @@ _HISTORY = re.compile(
     re.I,
 )
 _SUMMARY = re.compile(r"概览|总结|综述|总览|\b(?:summari[sz]e|summary|overview|recap)\b", re.I)
-# Time, first person and procedural wording are each insufficient to open the diary.
-_SELF = re.compile(r"我(?!们)|\b(?:i|me|my|mine|myself)\b", re.I)
-# In requests such as "show me", the speaker is the recipient, not the subject.
-_REQUEST = re.compile(
-    r"(?:帮|替|教|给|告诉|提醒)我|我(?:想知道|想了解|想问|想看)|"
-    r"\b(?:(?:show|tell|teach|help|remind|give|send|for)\s+me|i (?:want|need|would like) to)\b",
-    re.I,
-)
-_TASK = re.compile(
-    r"如何(?:准备|使用|部署|操作|安装)|怎么(?:准备|使用|操作|安装)|项目(?:进度|历史|概览|总结|的进度)|"
-    r"步骤|操作流程|操作指南|面试题|使用体验|用户体验|"
-    r"\b(?:steps?|procedure|workflow|tutorial|instructions?|user experience|interview questions?|"
-    r"project (?:history|overview|summary|progress)|deploy|install|implement|how should i)\b",
-    re.I,
-)
-_FEELING = re.compile(
-    r"心情|情绪|感受|感觉如何|感觉怎么样|焦虑|紧张|压力很大|压力大|难过|低落|伤心|生气|沮丧|开心|高兴|兴奋|害怕|担心|不安|疲惫|烦恼|失落|委屈|感到|当时的心态|"
-    r"\b(?:felt|feel(?:ing)?s?|mood|emotions?|anxious|anxiety|nervous|worried|stress(?:ed)?|"
-    r"sad|upset|angry|happy|excited|frustrated|afraid|overwhelmed|exhausted)\b",
-    re.I,
-)
-_EXPERIENCE = re.compile(
-    r"亲历|亲身|经历|遭遇|我(?:昨天|今天|上周|最近|上个月|身上)*发生了什么|我.{0,6}过得|面试|旅行|旅游|出差|生病|住院|毕业|生日|搬家|婚礼|约会|吵架|争吵|矛盾|闹翻|"
-    r"\b(?:happened to me|did i go through|my (?:day|week|weekend|life)|personal experience|"
-    r"my experiences?|i experienced|interviews?|trips?|vacations?|birthday|wedding|"
-    r"graduation|hospital stay|illness|argument with|fight|disagreement)\b",
-    re.I,
-)
-# Exclude literal lookups and technical requests even when the topic names a life event.
-_NON_DIARY = re.compile(
-    r"原话|原文|逐字|命令|按钮|菜单|字段|路径|界面|参数|代码|脚本|日志|配置|怎么部署|怎么设置|叫什么|几月几|哪一天|如何实现|"
-    r"\b(?:verbatim|commands?|buttons?|menus?|fields?|settings?|screens?|parameters?|"
-    r"code|scripts?|logs?|configure|how to|how (?:do|can) i (?!feel\b)|what is the name of|what time)\b",
-    re.I,
-)
 _FUNCTION_WORDS = """
 a an the or of to with my your his her their we you me it this that are were was is be
 which what how when who where can could do does did would should will have has had then
@@ -84,10 +49,6 @@ exactly called steps used use using find
 我想 想要 什么 哪些 多少 如何 怎么 是否 那个 这个 之前 上次 当时 现在 告诉 我的 一个
 """
 _STOP = frozenset(_FUNCTION_WORDS.split())
-# Cover overlapping Chinese n-grams from generic, first-person diary prompts.
-_DIARY_WORDS = frozenset(["happened", "feel", "felt", "feeling", "mood", "yesterday", "today", "last", "week"]).union(
-    tokenize_text("我心情 我的心情 心情不好 我经历了 经历了 我发生了 发生了什么 我感受 我的感受 昨天 今天 事情")
-)
 
 
 def phrases(text: str) -> tuple[str, ...]:
@@ -98,13 +59,8 @@ def phrases(text: str) -> tuple[str, ...]:
 @dataclass(frozen=True)
 class Intent:
     targets: tuple[str, ...]
-    date_only: bool
     anchors: tuple[str, ...]
     terms: frozenset[str]
-
-    @property
-    def episodes(self) -> bool:
-        return "episode" in self.targets
 
     @property
     def summary(self) -> bool:
@@ -112,18 +68,8 @@ class Intent:
 
 
 def _targets(parsed: ParsedQuery, anchors: tuple[str, ...]) -> tuple[str, ...]:
-    """Preferred order for the first five positions. Only diary intents admit Episodes."""
+    """Preferred source order for the first five positions."""
     text = parsed.text
-    # Quoted labels are evidence anchors, not assertions about the person asking.
-    subject = text
-    for anchor in anchors:
-        subject = subject.replace(anchor, " ")
-    subject = _REQUEST.sub(" ", subject)
-    if _SELF.search(subject) and not (_NON_DIARY.search(subject) or _TASK.search(subject)):
-        if _FEELING.search(subject):
-            return ("episode", "raw", "episode", "atom", "episode")
-        if _EXPERIENCE.search(subject):
-            return ("episode", "raw", "atom", "episode", "raw")
     if anchors or _DETAIL.search(text) or (_PROCESS.search(text) and not _SUMMARY.search(text)):
         return ("raw", "atom", "raw", "atom", "raw")
     if _SUMMARY.search(text):
@@ -137,30 +83,7 @@ def intent_for(parsed: ParsedQuery) -> Intent:
     text = parsed.text
     anchors = phrases(text)
     tokens = frozenset(tokenize_text(text))
-    targets = _targets(parsed, anchors)
-    # Only a personal, time-scoped question can use date alone as evidence.
-    date_only = bool(
-        "episode" in targets and parsed.time_window and not (set(topic_terms(parsed)) - _STOP - _DIARY_WORDS)
-    )
-    return Intent(targets, date_only, anchors, (tokens - _STOP) or tokens)
-
-
-def visible_episode(memory: Memory, episode: Episode, scope: frozenset[str]) -> bool:
-    """Do not reintroduce hidden evidence through a derived summary."""
-    ids = set(episode.raw_event_ids) | {episode.quote_event_id}
-    if episode.session_id in scope or ids.intersection(manual_recall_policy(memory).get("demoted_raw_ids", ())):
-        return False
-    if not episode.quote_event_id or withdrawal_target(episode.summary) or withdrawal_target(episode.verbatim_quote):
-        return False
-    parents = eligible_history(memory.backend, memory.get_raw_events_by_ids(sorted(ids)))
-    return len(parents) == len(ids) and all(
-        e.session_id not in scope
-        and e.thread_id not in scope
-        and not e.payload.get("manual_document_evidence")
-        and not e.payload.get("content_redacted")
-        and not is_runtime_error(e)
-        for e in parents
-    )
+    return Intent(_targets(parsed, anchors), anchors, (tokens - _STOP) or tokens)
 
 
 @dataclass(frozen=True)
@@ -174,18 +97,13 @@ def _matches(ranked: list[RankedSnippet], intent: Intent) -> list[_Match]:
     result = []
     for item in ranked:
         c = item.candidate
-        if not c.text.strip() or (c.layer == "episode" and not intent.episodes):
+        if not c.text.strip() or c.layer not in {"atom", "raw", "page_headline"}:
             continue
         lower = c.text.casefold()
         terms = intent.terms.intersection(tokenize_text(c.text))
         anchors = frozenset(a for a in intent.anchors if a.casefold() in lower)
         # An Atom may match through an alias or a verified semantic index.
-        if c.layer != "atom" and not (
-            terms
-            or anchors
-            or (c.layer == "page_headline" and intent.summary)
-            or (c.layer == "episode" and intent.date_only)
-        ):
+        if c.layer != "atom" and not (terms or anchors or (c.layer == "page_headline" and intent.summary)):
             continue
         result.append(_Match(item, terms, anchors))
     return result

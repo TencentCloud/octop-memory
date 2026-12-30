@@ -61,7 +61,6 @@ from octop_memory.pipeline.page.regenerator import eligible_entity_page, regener
 from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
 from octop_memory.pipeline.recall import recall_with_status
-from octop_memory.pipeline.recall.adaptive import visible_episode
 from octop_memory.pipeline.recall.budget import DEFAULT_TOTAL_TOKENS, estimate_tokens
 from octop_memory.pipeline.recall.evidence import PromptEvidencePolicy, search_evidence
 from octop_memory.pipeline.recall.observations import is_observation
@@ -536,13 +535,7 @@ class MemoryRuntime:
         from_line = _coerce_positive_int_or_none(params.get("from"), name="from")
         lines = _coerce_positive_int_or_none(params.get("lines"), name="lines")
 
-        cfg = self._recall_cfg()
-        ref = parse_path(
-            path,
-            allow_episode=cfg["raw_policy"] == "adaptive"
-            and cfg["host_files_policy"] != "only"
-            and self._privacy_cfg()["store_raw_content"],
-        )
+        ref = parse_path(path)  # raises PathError on bad shape
         body, kind_metadata = self._render_for_path(ref)
 
         excerpt = slice_lines(body, from_line=from_line, lines=lines)
@@ -1245,12 +1238,6 @@ class MemoryRuntime:
                 "importance": atom.importance,
                 "confidence": atom.confidence,
             }
-        if ref.kind == "episode":
-            assert ref.id is not None
-            episode = self._memory.get_episode(ref.id)
-            if episode is None or not visible_episode(self._memory, episode, frozenset()):
-                raise _NotFoundError(f"episode {ref.id!r} not found")
-            return episode.summary, {"id": episode.id, "occurred_at": episode.occurred_at.isoformat()}
         if ref.kind == "page":
             assert ref.id is not None
             page = eligible_entity_page(self._memory, ref.id)
@@ -1610,7 +1597,7 @@ def _project_snippet_path(snip: Any) -> str:
     layer = getattr(snip, "layer", "raw")
     source_id = getattr(snip, "source_id", "")
     timestamp_iso = getattr(snip, "timestamp_iso", "")
-    if layer in {"atom", "page", "episode"}:
+    if layer in {"atom", "page"}:
         return f"{layer}/{source_id}.md"
     date = (timestamp_iso[:_ISO_DATE_LEN]) if len(timestamp_iso) >= _ISO_DATE_LEN else "unknown"
     return raw_event_path(date, source_id)

@@ -302,8 +302,9 @@ invalidation, or promise that page journals and body commits share a transaction
 ## ADR-044: Canonical atoms only for automatic injection (Accepted; supersedes ADR-026 for injection)
 
 Raw fallback can inject casual conversation when there is no useful promoted fact. Restrict automatic recall at source gathering
-to atom and optional vector atom hits; no match returns empty. Raw, page headlines, episodes, and host files remain available
-through explicit search where supported, with existing raw policies and current-session exclusion. Add no model call or schema change.
+to atom and optional vector atom hits. No match returns empty. Raw, page headlines and host files remain available
+through explicit search where supported, with existing raw policies and current-session exclusion. Episodes have
+dedicated diary readers. Add no model call or schema change.
 
 `recall_for_prompt` defaults to `atom_only=True`; explicit tools pass False. OpenClaw hybrid prefetch sends `atomOnly: true`
 and filters externally supplied results at prefetch/render boundaries. Service and Hermes use the pipeline default. Cache scope
@@ -632,4 +633,8 @@ windows with 140-character overlap. Keep the source event and its retention cont
 This trades additional writes and disk space for a bounded lookup. Adaptive tool search gives
 complementary sources early positions and rewards additional query coverage later, without a
 second layer sort. Explicit history review and automatic prompt selection retain separate policies.
+Keep Episode summaries out of general search and path lookup. A first-person query about an interview
+can refer to software or to a past experience. Keywords alone cannot establish a request to read the diary.
+Eligible original messages remain searchable under the raw policy. Diary tools, digests and proactive care
+read Episodes independently.
 Revisit the ranking with held-out evidence, timeout and storage measurements before changing defaults.

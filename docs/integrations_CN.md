@@ -374,9 +374,11 @@ setup 默认数据位于 `~/.openclaw/octopmemory/<namespace>/memory.sqlite`；�
 }
 ```
 
-显式工具搜索可以把 `recall.raw_policy` 设为 `adaptive`，再重新创建服务。强相关事实可以占用重复原文的名额。
-只有回忆个人经历或情绪时才会检索 Episode。来源仍然可见时，可用 `episode/<id>.md` 回读摘要。
-自动注入仍只取 Atom。需要单独查证原对话时使用 `corpus="evidence"`。请提供当前线程和会话 ID。
+将 `recall.raw_policy` 设为 `adaptive` 并重新创建服务后，`MemoryService.search()` 会对事实、页面标题和允许使用的原文片段统一排序。
+自动注入默认仍只取 Atom。请提供当前线程和会话 ID 以排除当前对话。需要单独查证原对话时使用 `corpus="evidence"`。
+
+即使询问个人经历或情绪，`memory_search` 和 `memory_get` 也不返回 Episode 摘要。原始消息仍可在策略允许时作为原文片段返回。
+请通过独立的日记命令 `episode list`、`episode get` 和 `episode search` 查阅 Episode。日记提炼、周期摘要和主动关心继续独立运行。
 
 写入长原文时会建立重叠窗口索引。旧库请先备份，再在维护时段运行 `memory.upgrade_search_index()` 补索引。
 补齐前，只要整条事件索引可用，仍可检索尚未切窗的事件。原文片段仅作为不可信的历史资料。

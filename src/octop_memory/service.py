@@ -233,7 +233,7 @@ class MemoryService:
         """Multi-source search for the ``memory_search`` tool.
 
         Set the service's recall.raw_policy to ``adaptive`` to rank passages,
-        facts, pages and personal diary evidence under the same result cap.
+        facts and page headlines under the same result cap.
         Pass ``corpus="evidence"`` explicitly to look up original dialogue.
         Supply the current thread and session IDs to exclude both. Results
         are source excerpts, including assistant statements that may be

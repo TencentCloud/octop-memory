@@ -217,7 +217,7 @@ LLM settings. The other rows below describe the embedded runtime. Consult the
 | Setting | Default | Effect and overrides |
 |---|---|---|
 | `recall.default_max_results`, `recall.default_corpus` | `5`, `"all"` | Bridge search defaults when a request omits the count or corpus. Python `MemoryService.search()` supplies its own arguments, which default to `5` and `"all"`. |
-| `recall.raw_policy`, `recall.host_files_policy` | `"fallback"`, `"include"` | Recreate MemoryService or reload the host with `never`, `fallback`, `always` or `adaptive`. Host files accept `off`, `include`, `only`. Verify ordered `search` layers and `warning` separately from automatic Atom-only injection. |
+| `recall.raw_policy`, `recall.host_files_policy` | `"fallback"`, `"include"` | Recreate MemoryService or reload a supporting host with `never`, `fallback`, `always` or `adaptive`. Host files accept `off`, `include`, `only`. Verify ordered `search` layers and `warning` separately from automatic Atom-only injection. General search and path lookup exclude Episodes under every raw policy. |
 | `recall.layer_order` | `["atom", "host_file", "page", "raw"]` | Order result layers before applying the final tool search limit. Hits within a layer keep their relative order. |
 | `capture.include_roles`, `capture.min_message_chars`, `capture.skip_memory_echo` | `["user", "assistant"]`, `12`, `true` | Select roles, set the CJK-weighted minimum and skip recall echoes. Setting an explicit minimum disables the default short-reply exception described below, even if set to `12`. |
 | `capture.include_tool_calls`, `capture.include_tool_results`, `privacy.store_tool_payloads` | All `false` | Keep tool-call fields, admit tool results, and retain tool payloads respectively. The standalone MCP loads the server capture/privacy sections at startup. Structured `tool_result` takes precedence over legacy payload roles. Capturing tool results also requires `tool` in `include_roles`. |
@@ -445,6 +445,8 @@ A hook invocation can wrap provider retries, so use provider records for billing
 The cursor certifies candidate extraction, not every downstream stage. Pending candidates can resume through promote.
 Episodes use an independent prompt over eligible history. A fact-only instruction from a
 restricted turn never supplies a diary entry. Episode failures are nonfatal enrichment failures.
+The dedicated `Memory.list_episodes`, `Memory.get_episode` and `Memory.search_episodes` readers
+serve diary workflows. General tools may retrieve the original messages under the raw policy.
 `extract_run` overwrites `last_extract_run` meta only; it does not append journal rows, and the old heartbeat setting no longer controls writes.
 
 ### Manual document governance

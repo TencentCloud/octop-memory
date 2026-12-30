@@ -3,7 +3,7 @@
 Select focused validation by change scope; the commit gate is `make all`.
 Record actual code-task results in [HANDOFF](HANDOFF.md), not dated test-count baselines.
 
-For adaptive tool retrieval, run `pytest tests/test_backend_parity.py tests/test_migration_rename_preview.py -k 'adaptive or window or diary or rename'` on both databases. Exercise current-session exclusion, source withdrawal, overlapping text, index backfill, deletion, namespace copy, automatic prompt isolation and the independent recent-Episode reader.
+For adaptive tool retrieval, run `pytest tests/test_backend_parity.py tests/test_migration_rename_preview.py -k 'adaptive or window or diary or rename'` on both databases. Exercise current-session exclusion, source withdrawal, overlapping text, index backfill, deletion, namespace copy and automatic prompt isolation. Check that general searches never query the diary, even for personal questions, and that general path lookup rejects Episode paths. Verify that eligible original messages and dedicated diary readers still work.
 
 ## Basic checks
 

@@ -13,7 +13,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Added
 
-- Opt into `recall.raw_policy="adaptive"` for explicit searches that rank passages, facts and page summaries within the existing result and token limits. Only personal experiences and emotional recall can include Episode summaries. SQLite and PostgreSQL index overlapping windows of long events. Use `upgrade_search_index()` to backfill existing stores.
+- [#151](https://github.com/TencentCloud/octop-memory/pull/151) adds optional `recall.raw_policy="adaptive"` for explicit searches that rank passages, facts and page headlines within the existing result and token limits. Episode summaries stay in the separate diary and proactive care workflows. SQLite and PostgreSQL index overlapping windows of long events. Use `upgrade_search_index()` to backfill existing stores.
 - [#148](https://github.com/TencentCloud/octop-memory/pull/148) adds read-only conflict triage with `entity dream --review-conflicts`. With managed embeddings enabled, opt in to `embedding.prompt_fallback_only` to query vectors only after a complete lexical miss within the automatic recall deadline. Explicit searches keep their existing behavior.
 - Optional `embedding.contextual_query` and a local ONNX `embedding.reranker` for Atom-only search. Both reuse the existing projection and default to off. Local ONNX models may also use `pooling="cls"` in a separate projection. Masked mean remains the default.
 - Store independent topics across facts. People share one Person model with an account role. Upgrades retain legacy User inputs, IDs, evidence and v1 backups. Explicit participants stay out of owner diaries and ambiguous account writes enter review.

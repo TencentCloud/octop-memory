@@ -393,11 +393,15 @@ Common overrides, merged into `plugins.entries.octopmemory.config`:
 }
 ```
 
-For explicit tool searches, set `recall.raw_policy` to `adaptive` and recreate the service.
-This optional mode lets stronger facts take a slot from repeated quotations. A personal experience
-or emotion query can also return an Episode summary. Its `episode/<id>.md` path reads the summary
-while its sources remain visible. Automatic prompt injection still selects only Atoms.
-Use `corpus="evidence"` for a separate original-dialogue search. Supply the current thread and session IDs.
+To enable adaptive ranking in `MemoryService.search()`, set `recall.raw_policy` to `adaptive`
+and recreate the service. This mode ranks facts, page headlines and eligible passages together.
+Automatic prompt injection still selects only Atoms by default. Supply the current thread and
+session IDs to exclude current dialogue. Use `corpus="evidence"` to search original dialogue directly.
+
+`memory_search` and `memory_get` exclude Episode summaries, including for questions about personal
+experiences and emotions. The underlying messages can still appear as raw excerpts when policy allows.
+Use the separate diary commands `episode list`, `episode get` and `episode search` to read Episodes.
+Diary extraction, digests and proactive care continue independently.
 
 Long events are indexed in overlapping passages on write. For existing archives run
 `memory.upgrade_search_index()` in a maintenance window after backup. Until backfill, unindexed

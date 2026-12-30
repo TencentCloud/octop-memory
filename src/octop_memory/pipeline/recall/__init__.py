@@ -56,7 +56,7 @@ from octop_memory.types import AtomCard, RawEvent
 
 _log = logging.getLogger(__name__)
 
-RecallLayer = Literal["atom", "raw", "page", "episode"]
+RecallLayer = Literal["atom", "raw", "page"]
 """Which storage layer a snippet came from. Used by adapters / debug trace."""
 
 
@@ -352,13 +352,13 @@ RawPolicy = Literal["fallback", "never", "always", "adaptive"]
 """How raw transcript participates in ``recall_for_prompt``.
 
 Only applies when ``atom_only=False``. ``fallback`` (default): keep raw only when no durable
-(atom / page / episode) candidate exists. ``never`` drops raw always.
+(atom / page) candidate exists. ``never`` drops raw always.
 ``always`` keeps raw mixed in — used by ``memory_search`` when the
 runtime config asks for it. The eval baseline ``recall_multi_source``
 does not use this flag and still tops up to ``limit``.
 """
 
-_DURABLE_LAYERS = frozenset({"atom", "page_headline", "episode"})
+_DURABLE_LAYERS = frozenset({"atom", "page_headline"})
 
 
 def recall_for_prompt(
@@ -609,7 +609,7 @@ def _recall_for_prompt_impl(
     # 1. Cache lookup --------------------------------------------------
     # Comparisons embed owner labels in the rendered text. A merge can
     # change the correct label without changing either the route or fact.
-    from octop_memory.pipeline.recall.adaptive import allocate, intent_for, visible_episode
+    from octop_memory.pipeline.recall.adaptive import allocate, intent_for
 
     intent = intent_for(parsed) if raw_policy == "adaptive" and not atom_only else None
     typed_cache = (
@@ -703,12 +703,9 @@ def _recall_for_prompt_impl(
     sources = tuple(
         s
         for s in decision.sources
-        if (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
+        if s != "episode" and (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
     )
 
-    # A diary search must never widen a resolved-owner-only or restricted route.
-    if intent and intent.episodes and "raw" in sources and not decision.contextual:
-        sources = tuple(x for s in sources for x in (("episode", "raw") if s == "raw" else (s,)))
     if not sources:
         return RecallResult(snippets=[], rendered="")
 
@@ -798,16 +795,6 @@ def _recall_for_prompt_impl(
         visible.difference_update(manual_evidence)
         if visible:
             visible.difference_update(manual_recall_policy(memory).get("demoted_raw_ids", ()))
-        if intent and intent.episodes:
-            from octop_memory.types import Episode
-
-            excluded = _session_scope_keys(thread_id=thread_id, session_id=session_id)
-            candidates = [
-                c
-                for c in candidates
-                if c.layer != "episode"
-                or (isinstance(c.raw_payload, Episode) and visible_episode(memory, c.raw_payload, excluded))
-            ]
         # A review can also retire a page's supporting facts during inference.
         candidates = [
             c
@@ -1056,6 +1043,8 @@ def _recall_for_prompt_impl(
             continue
         if external and not public_fact(text, query=parsed.text):
             continue
+        if c.layer == "episode":
+            continue
         layer: RecallLayer = "page" if c.layer == "page_headline" else c.layer
         accepted.append(
             RecallSnippet(
@@ -1103,8 +1092,6 @@ def _role_for_layer(candidate: RerankCandidate) -> str:
     """Use the recorded event type, never role labels in raw content or payloads."""
     if candidate.layer == "page_headline":
         return "page"
-    if candidate.layer == "episode":
-        return "episode"
     if candidate.layer == "atom":
         return f"atom:{candidate.importance}"
     event = candidate.raw_payload
@@ -1128,7 +1115,7 @@ def _filter_prompt_raw(
     """Tighten raw for prompt inject: last-resort only, never this session.
 
     ``fallback`` (default) drops every raw candidate once any durable
-    atom / page / episode hit exists — do not top up to ``limit``.
+    atom / page hit exists — do not top up to ``limit``.
     ``never`` drops raw always. ``always`` keeps the mix.
 
     Regardless of policy, raw whose ``session_id`` or ``thread_id``

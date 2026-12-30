@@ -522,9 +522,8 @@ def gather_candidates(
                     continue
                 # Mark covered raw events so the raw source doesn't
                 # double-up on the same quote.
-                if not intent:
-                    raw_seen_ids.add(ep.quote_event_id)
-                    raw_seen_ids.update(ep.raw_event_ids)
+                raw_seen_ids.add(ep.quote_event_id)
+                raw_seen_ids.update(ep.raw_event_ids)
             stopwatch.split("episode")
             continue
 
