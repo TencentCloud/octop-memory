@@ -36,7 +36,7 @@ def _batch_size() -> int:
         value = int(os.environ.get(BATCH_ENV) or DEFAULT_BATCH_SIZE)
     except ValueError:
         return DEFAULT_BATCH_SIZE
-    return max(1, min(value, 500))
+    return max(1, min(value, DEFAULT_BATCH_SIZE))
 
 
 def _tool_error(body: dict) -> str:

@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 LIB = PLUGIN_ROOT / "octopmemory_harness" / "hook_scripts" / "lib"
 sys.path.insert(0, str(LIB))
@@ -97,6 +99,32 @@ def test_events_are_batched_with_stable_session_and_eof(monkeypatch, tmp_path, c
     assert payload["offset"] == path.stat().st_size
     assert {call["session_id"] for call in calls} == {"sess-1"}
     # Absolute-position keys: unique across batches.
+    keys = [event["payload"]["src_key"] for call in calls for event in call["events"]]
+    assert len(keys) == len(set(keys)) == 401
+
+
+@pytest.mark.parametrize(
+    ("configured", "sizes"),
+    [
+        ("50", [50, 50, 50, 50, 50, 50, 50, 50, 1]),
+        ("201", [200, 200, 1]),
+        ("500", [200, 200, 1]),
+        ("1000", [200, 200, 1]),
+    ],
+)
+def test_configured_batch_size_respects_server_cap(monkeypatch, tmp_path, capsys, configured, sizes):
+    monkeypatch.setenv("OCTOP_INGEST_BATCH_SIZE", configured)
+    path = _transcript(tmp_path, 401)
+    _code, calls = _run(
+        monkeypatch, tmp_path, _line_parser(), path,
+        responses=[_ok(size) for size in sizes],
+    )
+    payload = _out(capsys)
+
+    assert [len(call["events"]) for call in calls] == sizes
+    assert payload["ok"] is True
+    assert payload["imported"] == 401
+    assert payload["offset"] == path.stat().st_size
     keys = [event["payload"]["src_key"] for call in calls for event in call["events"]]
     assert len(keys) == len(set(keys)) == 401
 
