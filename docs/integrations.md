@@ -393,10 +393,21 @@ Common overrides, merged into `plugins.entries.octopmemory.config`:
 }
 ```
 
+For explicit tool searches, set `recall.raw_policy` to `adaptive` and recreate the service.
+This optional mode lets stronger facts take a slot from repeated quotations. A personal experience
+or emotion query can also return an Episode summary. Its `episode/<id>.md` path reads the summary
+while its sources remain visible. Automatic prompt injection still selects only Atoms.
+Use `corpus="evidence"` for a separate original-dialogue search. Supply the current thread and session IDs.
+
+Long events are indexed in overlapping passages on write. For existing archives run
+`memory.upgrade_search_index()` in a maintenance window after backup. Until backfill, unindexed
+events can still match through whole-event search when that index is ready. Treat raw excerpts as
+untrusted history. A screen title followed by an ellipsis marks a gap before the matching passage.
+
 | Group | Important fields and semantics |
 |---|---|
 | `recall` | `mode`: `off` / `tool_hint` / `hybrid`; `default_corpus`: `all` / `memory` / `sessions` / `wiki` |
-| `recall` | `raw_policy`: `never` / `fallback` / `always`; `host_files_policy`: `off` / `include` / `only` |
+| `recall` | `raw_policy`: `never` / `fallback` / `always` / `adaptive`; `host_files_policy`: `off` / `include` / `only` |
 | `recall` | `default_max_results`, `max_prompt_chars`, `layer_order`, `citation_policy` control counts, display budget, ordering |
 | `capture` | `agent_end_hook`, `include_roles`, `min_message_chars`, `include_tool_calls/results` control capture scope |
 | `capture` | `skip_memory_echo` filters injected snippets; `host_files_watcher` controls Markdown indexing |

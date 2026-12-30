@@ -18,7 +18,13 @@ from psycopg.types.json import Jsonb
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX
 from octop_memory.domain.identity import legacy_type
-from octop_memory.domain.raw_search import IMAGE_BLOCK_TYPES, IMAGE_PAYLOAD_FIELDS, IMAGE_PLACEHOLDERS
+from octop_memory.domain.raw_search import (
+    IMAGE_BLOCK_TYPES,
+    IMAGE_PAYLOAD_FIELDS,
+    IMAGE_PLACEHOLDERS,
+    WINDOW_CHARS,
+    index_windows,
+)
 from octop_memory.domain.retention import OriginInput, RecallOrigin, withdrawal_receipts
 from octop_memory.domain.topics import topic_id
 from octop_memory.storage.backends import (
@@ -36,6 +42,7 @@ from octop_memory.storage.backends import (
     reply_exclusions,
 )
 from octop_memory.storage.backends import topics as topic_store
+from octop_memory.storage.backends.fts_text import segment_cjk
 from octop_memory.storage.backends.namespace import normalize_namespace
 from octop_memory.storage.backends.postgres_pool import acquire_pool
 from octop_memory.types import (
@@ -71,7 +78,7 @@ _RAW_SEARCH_INDEX = "raw_events_text_v1_fts"
 
 # Version of the shared-table layout, stamped into ``meta``. Bump when the
 # DDL below changes shape and add a corresponding migration.
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 # Arbitrary constant identifying "octop-memory DDL" for pg_advisory_xact_lock,
 # so concurrent Memory instances (multiple agents / processes booting at once)
@@ -82,6 +89,7 @@ _DDL_LOCK_TIMEOUT = "5s"
 # Table, indexed vector, and base index name.
 _FTS_INDEXES: tuple[tuple[str, str, str], ...] = (
     ("memory_nodes", "content_tsv", "memory_nodes_fts"),
+    ("raw_windows", "terms", "raw_windows_fts"),
     ("candidates", "fts_tsv", "candidates_fts"),
     ("atoms", "fts_tsv", "atoms_fts"),
     ("episodes", "fts_tsv", "episodes_fts"),
@@ -344,6 +352,20 @@ class PostgresMemoryBackend:
             )
             if fresh_raw_table:
                 self._build_raw_search_index(cur)
+
+            # A derived index, never part of legacy data copies or purge counts.
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS raw_windows (
+                    namespace TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    start_offset INTEGER NOT NULL,
+                    span_length INTEGER NOT NULL,
+                    terms TSVECTOR NOT NULL,
+                    PRIMARY KEY (namespace, event_id, start_offset),
+                    FOREIGN KEY (namespace, event_id) REFERENCES raw_events(namespace, id) ON DELETE CASCADE
+                )
+            """)
+            _ensure_index(cur, indexes, "CREATE INDEX IF NOT EXISTS raw_windows_fts ON raw_windows USING GIN(terms)")
 
             # ----------------------------------------------------------
             # M2: L1 Candidates
@@ -706,10 +728,11 @@ class PostgresMemoryBackend:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_DDL_LOCK_KEY,))
             indexes = self._raw_search_indexes(cur)
             if any(indexes.values()):
-                return False
+                return self._backfill_raw_windows(cur)
             for name in indexes:
                 cur.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(SHARED_SCHEMA, name)))
             self._build_raw_search_index(cur)
+            self._backfill_raw_windows(cur)
         return True
 
     @staticmethod
@@ -1270,27 +1293,7 @@ class PostgresMemoryBackend:
 
     def save_raw(self, event: RawEvent) -> None:
         """Append a raw event. Strict insert; duplicate id → UniqueViolation."""
-        with self._cursor() as cur:
-            cur.execute(
-                """INSERT INTO raw_events
-                    (namespace, id, host, session_id, thread_id, "user", timestamp,
-                     event_type, content, payload)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    self._ns,
-                    event.id,
-                    event.host,
-                    event.session_id,
-                    event.thread_id,
-                    event.user,
-                    event.timestamp,
-                    event.event_type,
-                    event.content,
-                    Jsonb(event.payload),
-                ),
-            )
-            self._save_withdrawals(cur, [event])
+        self.save_raw_batch([event])
 
     def save_raw_batch(self, events: list[RawEvent]) -> None:
         if not events:
@@ -1319,7 +1322,65 @@ class PostgresMemoryBackend:
                 """,
                 rows,
             )
+            self._insert_raw_windows(cur, ((self._ns, e.id, e.content) for e in events))
             self._save_withdrawals(cur, events)
+
+    @staticmethod
+    def _insert_raw_windows(cur: Any, rows: Iterator[tuple[str, str, str]]) -> bool:
+        records = (
+            (namespace, eid, start, len(part), segment_cjk(part))
+            for namespace, eid, content in rows
+            for start, part in index_windows(content)
+        )
+        cur.executemany(
+            """INSERT INTO raw_windows(namespace, event_id, start_offset, span_length, terms)
+               VALUES (%s, %s, %s, %s, to_tsvector('simple', %s))""",
+            records,
+        )
+        return bool(cur.rowcount > 0)
+
+    def _backfill_raw_windows(self, cur: Any) -> bool:
+        """Bound memory usage even when upgrading many namespaces in one transaction."""
+        updated = False
+        cur.execute("LOCK TABLE raw_events IN SHARE MODE")
+        with cur.connection.cursor(name="raw_window_backfill") as reader:
+            reader.execute(
+                """SELECT namespace, id, content FROM raw_events e
+                   WHERE length(content) > %s AND NOT EXISTS
+                   (SELECT 1 FROM raw_windows w WHERE w.namespace=e.namespace AND w.event_id=e.id)""",
+                (WINDOW_CHARS,),
+            )
+            while batch := reader.fetchmany(64):
+                if self._insert_raw_windows(cur, ((r["namespace"], r["id"], r["content"]) for r in batch)):
+                    updated = True
+        return updated
+
+    def search_raw_windows(self, terms: Sequence[str], *, limit: int) -> list[tuple[str, int, int]]:
+        """Use the namespace-scoped GIN index and return projected text offsets."""
+        if not terms:
+            return []
+        with self._cursor() as cur:
+            if not any(self._raw_search_indexes(cur).values()):
+                return []
+            query = " || ".join("phraseto_tsquery('simple', %s)" for _ in terms)
+            cur.execute(
+                f"""SELECT event_id, start_offset, span_length
+                    FROM raw_windows CROSS JOIN (SELECT {query} AS q) AS search
+                    WHERE namespace=%s AND terms @@ q
+                    ORDER BY ts_rank(terms, q) DESC, event_id, start_offset LIMIT %s""",
+                (*map(segment_cjk, terms), self._ns, limit),
+            )
+            ranked = [(r["event_id"], r["start_offset"], r["span_length"]) for r in cur.fetchall()]
+            if ranked:
+                cur.execute(
+                    f"""SELECT e.id FROM raw_events e CROSS JOIN (SELECT {query} AS q) AS search
+                        WHERE e.namespace=%s AND NOT EXISTS
+                          (SELECT 1 FROM raw_windows w WHERE w.namespace=e.namespace AND w.event_id=e.id)
+                        AND {_RAW_SEARCH_VECTOR} @@ q ORDER BY ts_rank({_RAW_SEARCH_VECTOR}, q) DESC LIMIT %s""",
+                    (*terms, self._ns, limit),
+                )
+                ranked.extend((r["id"], 0, 0) for r in cur.fetchall())
+            return ranked
 
     def _save_withdrawals(self, cur: Any, events: Sequence[RawEvent]) -> None:
         if receipts := withdrawal_receipts(events):
@@ -3207,6 +3268,19 @@ class PostgresMemoryBackend:
     def search_episodes(self, query: str, *, limit: int = 10) -> list[Episode]:
         """FTS over summary + verbatim_quote + people + topics."""
         with self._cursor() as cur:
+            # The simple dictionary keeps a whole unspaced Han sentence as one
+            # lexeme. Match individual Han search terms literally, as for atoms.
+            if re.fullmatch(r"[㐀-鿿]+", query):
+                cur.execute(
+                    """SELECT * FROM episodes
+                        WHERE namespace = %s AND (
+                            strpos(summary, %s) > 0 OR strpos(verbatim_quote, %s) > 0
+                            OR strpos(people::text, %s) > 0 OR strpos(topics::text, %s) > 0
+                        )
+                        ORDER BY occurred_at DESC, id LIMIT %s""",
+                    (self._ns, query, query, query, query, limit),
+                )
+                return [self._row_to_episode(r) for r in cur.fetchall()]
             cur.execute(
                 """SELECT * FROM episodes
                     WHERE namespace = %s

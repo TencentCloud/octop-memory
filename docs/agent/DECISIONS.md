@@ -624,3 +624,12 @@ limits in ADR-066 and ADR-067. Preserve the existing host ownership of manual do
   replacing a lower-ranked item. Keep lexical-first vector fallback opt-in because a
   plausible keyword match can still miss a better semantic answer. Compare false
   injections, complete evidence coverage and latency together before enabling it.
+
+## ADR-068: Rank overlapping evidence within the requested tool budget (Proposed)
+
+A long turn can contain a relevant passage far from its opening. Index 900-character projected
+windows with 140-character overlap. Keep the source event and its retention controls authoritative.
+This trades additional writes and disk space for a bounded lookup. Adaptive tool search gives
+complementary sources early positions and rewards additional query coverage later, without a
+second layer sort. Explicit history review and automatic prompt selection retain separate policies.
+Revisit the ranking with held-out evidence, timeout and storage measurements before changing defaults.

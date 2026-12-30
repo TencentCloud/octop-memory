@@ -38,7 +38,7 @@ from octop_memory.types import AtomCard, EntityPage, RawEvent
 # Path kinds
 # ---------------------------------------------------------------------------
 
-PathKind = Literal["atom", "page", "raw", "host_root", "host_daily", "host_dreams", "host_file"]
+PathKind = Literal["atom", "episode", "page", "raw", "host_root", "host_daily", "host_dreams", "host_file"]
 """Discriminator for parsed paths.
 
 ``host_*`` are real files written by the OpenClaw host (compaction
@@ -84,6 +84,7 @@ class PathRef:
 _ID_RE = r"[A-Za-z0-9_\-]+"
 _DATE_RE = r"\d{4}-\d{2}-\d{2}"
 
+_EPISODE_RE = re.compile(rf"^episode/({_ID_RE})\.md$")
 _ATOM_RE = re.compile(rf"^atom/({_ID_RE})\.md$")
 _PAGE_RE = re.compile(rf"^page/({_ID_RE})\.md$")
 # Host-supplied transcript IDs can contain colons or path separators.
@@ -102,7 +103,7 @@ class PathError(ValueError):
     """
 
 
-def parse_path(path: str) -> PathRef:
+def parse_path(path: str, *, allow_episode: bool = False) -> PathRef:
     """Parse an agent-supplied path string into a typed :class:`PathRef`.
 
     Raises :class:`PathError` for unknown shapes — the bridge surfaces
@@ -121,6 +122,8 @@ def parse_path(path: str) -> PathRef:
             except ValueError as exc:
                 raise PathError("Invalid encoded raw event ID") from exc
         return PathRef(kind="raw", raw_path=path, date=m.group(1), id=event_id)
+    if allow_episode and (m := _EPISODE_RE.match(path)):
+        return PathRef(kind="episode", raw_path=path, id=m.group(1))
     if m := _ATOM_RE.match(path):
         return PathRef(kind="atom", raw_path=path, id=m.group(1))
     if m := _PAGE_RE.match(path):

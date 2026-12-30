@@ -61,8 +61,11 @@ from octop_memory.pipeline.page.regenerator import eligible_entity_page, regener
 from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
 from octop_memory.pipeline.recall import recall_with_status
+from octop_memory.pipeline.recall.adaptive import visible_episode
+from octop_memory.pipeline.recall.budget import DEFAULT_TOTAL_TOKENS, estimate_tokens
 from octop_memory.pipeline.recall.evidence import PromptEvidencePolicy, search_evidence
 from octop_memory.pipeline.recall.observations import is_observation
+from octop_memory.pipeline.recall.suppress import jaccard
 from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS, TimeoutExceededError, with_deadline
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
@@ -363,7 +366,7 @@ class MemoryRuntime:
             # Never widen automatic injection, a files-only profile or a raw ban.
             if (
                 atom_only
-                or raw_policy not in {"fallback", "always"}
+                or raw_policy not in {"fallback", "always", "adaptive"}
                 or host_files_policy == "only"
                 or not self._privacy_cfg()["store_raw_content"]
             ):
@@ -400,6 +403,7 @@ class MemoryRuntime:
             ]
             return {"hits": hits, "total": len(hits), "empty_reason": None if hits else "no_matches"}
 
+        adaptive = False
         upgrade_hint = None
         incomplete = False
 
@@ -416,12 +420,15 @@ class MemoryRuntime:
             managed = self._memory.managed_embedding
             if managed is not None and (active_search or not atom_only):
                 budget_ms += managed.query_budget_ms
+            if raw_policy == "adaptive" and not self._privacy_cfg()["store_raw_content"]:
+                raw_policy = "never"
+            adaptive = not atom_only and raw_policy == "adaptive"
             result, incomplete = recall_with_status(
                 self._memory,
                 query,
                 thread_id=thread_id,
                 session_id=session_id,
-                limit=max_results * 3,
+                limit=max_results if adaptive else max_results * 3,
                 # Another session or process can edit the same namespace.
                 # Explicit lookups must see the current evidence.
                 cache=None,
@@ -469,8 +476,27 @@ class MemoryRuntime:
                     }
                 )
 
-        hits = _apply_raw_policy(hits, raw_policy)
-        hits = _sort_hits_by_layer(hits, recall_cfg["layer_order"])
+        if adaptive:
+            # Keep the selected evidence order. Optional host files may fill
+            # spare positions subject to the same total budget and deduplication.
+            merged: list[dict[str, Any]] = []
+            remaining = DEFAULT_TOTAL_TOKENS
+            for entry in hits:
+                if len(merged) >= max_results:
+                    break
+                cost = estimate_tokens(entry["snippet"])
+                if not cost or cost > remaining:
+                    continue
+                if entry["layer"] == "host_file" and any(
+                    jaccard(entry["snippet"], other["snippet"]) >= 0.85 for other in merged
+                ):
+                    continue
+                merged.append(entry)
+                remaining -= cost
+            hits = merged
+        else:
+            hits = _apply_raw_policy(hits, raw_policy)
+            hits = _sort_hits_by_layer(hits, recall_cfg["layer_order"])
 
         # Truncate to ``max_results`` after the union — the caller asked
         # for at most N hits in total, not N per layer.
@@ -510,7 +536,13 @@ class MemoryRuntime:
         from_line = _coerce_positive_int_or_none(params.get("from"), name="from")
         lines = _coerce_positive_int_or_none(params.get("lines"), name="lines")
 
-        ref = parse_path(path)  # raises PathError on bad shape
+        cfg = self._recall_cfg()
+        ref = parse_path(
+            path,
+            allow_episode=cfg["raw_policy"] == "adaptive"
+            and cfg["host_files_policy"] != "only"
+            and self._privacy_cfg()["store_raw_content"],
+        )
         body, kind_metadata = self._render_for_path(ref)
 
         excerpt = slice_lines(body, from_line=from_line, lines=lines)
@@ -1213,6 +1245,12 @@ class MemoryRuntime:
                 "importance": atom.importance,
                 "confidence": atom.confidence,
             }
+        if ref.kind == "episode":
+            assert ref.id is not None
+            episode = self._memory.get_episode(ref.id)
+            if episode is None or not visible_episode(self._memory, episode, frozenset()):
+                raise _NotFoundError(f"episode {ref.id!r} not found")
+            return episode.summary, {"id": episode.id, "occurred_at": episode.occurred_at.isoformat()}
         if ref.kind == "page":
             assert ref.id is not None
             page = eligible_entity_page(self._memory, ref.id)
@@ -1572,7 +1610,7 @@ def _project_snippet_path(snip: Any) -> str:
     layer = getattr(snip, "layer", "raw")
     source_id = getattr(snip, "source_id", "")
     timestamp_iso = getattr(snip, "timestamp_iso", "")
-    if layer in {"atom", "page"}:
+    if layer in {"atom", "page", "episode"}:
         return f"{layer}/{source_id}.md"
     date = (timestamp_iso[:_ISO_DATE_LEN]) if len(timestamp_iso) >= _ISO_DATE_LEN else "unknown"
     return raw_event_path(date, source_id)

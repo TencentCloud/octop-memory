@@ -123,8 +123,8 @@
           },
           "raw_policy": {
             "type": "string",
-            "enum": ["never", "fallback", "always"],
-            "description": "Whether raw transcripts participate in recall: never, fallback, or always."
+            "enum": ["never", "fallback", "always", "adaptive"],
+            "description": "Controls raw evidence in explicit searches. Adaptive also selects relevant history and preserves automatic atom-only recall."
           },
           "host_files_policy": {
             "type": "string",

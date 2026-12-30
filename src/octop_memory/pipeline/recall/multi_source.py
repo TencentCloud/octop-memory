@@ -30,6 +30,7 @@ from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import eligible_origins, is_runtime_error
 from octop_memory.domain.topics import topic_id
 from octop_memory.pipeline.page.regenerator import eligible_entity_page
+from octop_memory.pipeline.recall.adaptive import Intent, window_hits
 from octop_memory.pipeline.recall.aggregate import (
     AggregateQuery,
     aggregate_query,
@@ -90,6 +91,7 @@ def gather_candidates(
     *,
     sources: Sequence[str] = ("atom", "raw"),
     per_source_limit: int = 10,
+    intent: Intent | None = None,
     sw: Stopwatch | None = None,
     entity_anchor_ids: Sequence[str] = (),
     topic_ids: Sequence[str] = (),
@@ -209,8 +211,9 @@ def gather_candidates(
                 if not admit(candidate, semantic=semantic):
                     continue
                 atom_candidates[atom.id] = candidate
-                raw_seen_ids.add(atom.quote_event_id)
-                raw_seen_ids.update(atom.raw_event_ids)
+                if intent is None:
+                    raw_seen_ids.add(atom.quote_event_id)
+                    raw_seen_ids.update(atom.raw_event_ids)
             # One vote per source. Agreement never consumes two prompt slots.
             if vector and candidate.vector_rank is None:
                 candidate.vector_rank = idx
@@ -223,7 +226,7 @@ def gather_candidates(
             break
 
         if source == "atom":
-            atom_budget = min(DEFAULT_ATOM_BUDGET_MS, max(1, stopwatch.remaining_ms))
+            atom_budget = min(DEFAULT_ATOM_BUDGET_MS * (2 if intent else 1), max(1, stopwatch.remaining_ms))
             try:
 
                 def read_atoms() -> list[AtomCard]:
@@ -328,7 +331,11 @@ def gather_candidates(
             continue
 
         if source == "raw":
-            deadline = time.monotonic() + min(DEFAULT_RAW_BUDGET_MS, stopwatch.remaining_ms) / 1000
+            # Explicit adaptive search can borrow unused time from earlier
+            # stages. Leave room for eligibility and later sources.
+            remaining = stopwatch.remaining_ms
+            raw_ms = max(DEFAULT_RAW_BUDGET_MS, remaining * 3 // 4) if intent else DEFAULT_RAW_BUDGET_MS
+            deadline = time.monotonic() + min(raw_ms, remaining) / 1000
             try:
                 batches, complete = collect_raw(
                     _raw_probes(
@@ -339,6 +346,7 @@ def gather_candidates(
                         ambiguous_names=ambiguous_names,
                         scope=raw_scope,
                         hidden=frozenset(raw_seen_ids),
+                        intent=intent,
                         deadline=deadline,
                         aggregate=aggregate,
                     ),
@@ -354,7 +362,12 @@ def gather_candidates(
                 break
             if not batches:
                 continue
-            events, weights = _rank_raw_probes(batches, parsed, aggregate, limit=per_source_limit * 2)
+            passages = batches[0].passages
+            weights: dict[str, float]
+            if passages is not None:
+                events, weights = batches[0].events, {}
+            else:
+                events, weights = _rank_raw_probes(batches, parsed, aggregate, limit=per_source_limit * 2)
             scoped_name = batches[0].scoped_name
             kept = 0
             pattern = None if refs else passage_pattern(weights)
@@ -366,8 +379,12 @@ def gather_candidates(
                     break
                 if event.id in raw_seen_ids:
                     continue  # already covered by an accepted atom
-                candidate = from_raw(event, rank_index=kept)
-                passage = excerpt(candidate.text, weights, refs, scoped_name or required_name, pattern)
+                candidate = from_raw(event, rank_index=kept, passage=passages.get(event.id) if passages else None)
+                passage = (
+                    candidate.text
+                    if passages is not None
+                    else excerpt(candidate.text, weights, refs, scoped_name or required_name, pattern)
+                )
                 if scoped_name and not scoped_name.search(normalize_alias(passage)):
                     continue
                 if relation and not relation.supported(passage):
@@ -381,7 +398,7 @@ def gather_candidates(
             # EntityPage headline gather — one headline per entity.
             # Only fires when the router includes this source (e.g. when
             # entity_anchor_ids are resolved and the entity has a page).
-            ph_budget = min(DEFAULT_ATOM_BUDGET_MS, max(1, stopwatch.remaining_ms))
+            ph_budget = min(DEFAULT_ATOM_BUDGET_MS * (2 if intent else 1), max(1, stopwatch.remaining_ms))
             try:
                 pages = with_deadline(
                     lambda: _gather_page_headlines(memory, entity_anchor_ids, limit=per_source_limit),
@@ -397,11 +414,11 @@ def gather_candidates(
             for idx, page in enumerate(pages):
                 if page.dirty and page.entity_id in manual_policy.get("demoted_entity_ids", []):
                     continue
-                if page.entity_id in {c.entity_id for c in out}:
+                if not intent and page.entity_id in {c.entity_id for c in out}:
                     continue  # entity already represented by an atom hit
                 # An unrelated overview would suppress relevant raw evidence.
                 topic = topic_terms(parsed) if parsed.topic is not None and not refs else ()
-                if topic and set(topic).isdisjoint(tokenize_text(page.headline)):
+                if topic and not (intent and intent.summary) and set(topic).isdisjoint(tokenize_text(page.headline)):
                     continue
                 admit(from_page_headline(page, rank_index=idx))
             stopwatch.split("page_headline")
@@ -505,8 +522,9 @@ def gather_candidates(
                     continue
                 # Mark covered raw events so the raw source doesn't
                 # double-up on the same quote.
-                raw_seen_ids.add(ep.quote_event_id)
-                raw_seen_ids.update(ep.raw_event_ids)
+                if not intent:
+                    raw_seen_ids.add(ep.quote_event_id)
+                    raw_seen_ids.update(ep.raw_event_ids)
             stopwatch.split("episode")
             continue
 
@@ -945,6 +963,7 @@ class _RawProbe:
     events: list[RawEvent]
     scoped_name: re.Pattern[str] | None
     order: int
+    passages: dict[str, str] | None = None
 
 
 def _raw_probes(
@@ -956,6 +975,7 @@ def _raw_probes(
     scope: frozenset[str],
     hidden: frozenset[str],
     deadline: float,
+    intent: Intent | None = None,
     owner: str | None = None,
     ambiguous_names: tuple[str, ...] = (),
 ) -> Iterator[_RawProbe]:
@@ -973,6 +993,19 @@ def _raw_probes(
     scoped_name = _name_pattern(ambiguous_names) if ambiguous_names else None
     if owner and (refs or named or parsed.has_coreference):
         scoped_name = _owner_pattern(memory, owner, deadline)
+    if intent and not refs and not aggregate:
+        hits = window_hits(memory, parsed, intent, limit=limit, deadline=deadline)
+        hits = [
+            (e, text)
+            for e, text in hits
+            if e.id not in hidden
+            and e.thread_id not in scope
+            and e.session_id not in scope
+            and (not scoped_name or scoped_name.search(normalize_alias(text)))
+        ]
+        if hits:
+            yield _RawProbe("", "", 1.0, [e for e, _ in hits], scoped_name, 0, {e.id: text for e, text in hits})
+            return
     if aggregate:
         split = split_subjects(topic)
         focused = topic_terms(replace(parsed, topic=split))
@@ -1377,7 +1410,7 @@ def _gather_episodes(
             return []
 
     seen: dict[str, tuple[int, int, Episode]] = {}
-    tokens = parsed.raw_tokens or (parsed.text,)
+    tokens = tokenize_text(parsed.text) or parsed.raw_tokens or (parsed.text,)
     for token_idx, token in enumerate(tokens):
         if not token.strip():
             continue

@@ -3,6 +3,8 @@
 Select focused validation by change scope; the commit gate is `make all`.
 Record actual code-task results in [HANDOFF](HANDOFF.md), not dated test-count baselines.
 
+For adaptive tool retrieval, run `pytest tests/test_backend_parity.py tests/test_migration_rename_preview.py -k 'adaptive or window or diary or rename'` on both databases. Exercise current-session exclusion, source withdrawal, overlapping text, index backfill, deletion, namespace copy, automatic prompt isolation and the independent recent-Episode reader.
+
 ## Basic checks
 
 Run from the repository root with Python 3.12+. Install the dev group through `make install` first.

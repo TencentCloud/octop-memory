@@ -314,6 +314,18 @@ class CodexReviewBackend(Protocol):
 
 
 @runtime_checkable
+class RawWindowIndex(Protocol):
+    """Optional passage ranking over the text projection of long raw events."""
+
+    def search_raw_windows(self, terms: Sequence[str], *, limit: int) -> list[tuple[str, int, int]]:
+        """Rank (event ID, projected offset, length) for long text.
+        On a hit, also include matching unwindowed events with length zero.
+        An empty result leaves the existing event search in charge.
+        """
+        ...
+
+
+@runtime_checkable
 class SearchIndexMaintenance(Protocol):
     """Optional maintenance capability of the built-in relational backends."""
 

@@ -10,7 +10,7 @@ import pytest
 
 from octop_memory.core import Memory
 from octop_memory.operations.migration.preview import render_rename_plan
-from octop_memory.operations.migration.rename import apply_rename, plan_rename
+from octop_memory.operations.migration.rename import RenameMode, apply_rename, plan_rename
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
 from octop_memory.types import AtomCard, Entity, RawEvent
 
@@ -165,6 +165,38 @@ class TestApplyRename:
             assert [event.id for event in dest.search_raw("Postgres")] == ["r1"]
         finally:
             source.close()
+            dest.close()
+
+    @pytest.mark.parametrize("mode", ["rename", "copy"])
+    def test_raw_windows_follow_namespace_and_cascade(self, db: Path, mode: RenameMode) -> None:
+        source = SqliteMemoryBackend("oc", db)
+        try:
+            page = RawEvent(
+                id="long",
+                host="t",
+                session_id="s",
+                thread_id=None,
+                user=None,
+                timestamp=_now(),
+                event_type="user_message",
+                content="section " * 300 + "lateanchor",
+                payload={},
+            )
+            source.save_raw(page)
+            locations = source.search_raw_windows(["lateanchor"], limit=4)
+            assert locations and locations[0][1] > 0
+        finally:
+            source.close()
+        apply_rename(plan_rename(db, src_namespace="oc", dst_namespace="newstore", mode=mode))
+        dest = SqliteMemoryBackend("newstore", db)
+        try:
+            if mode == "copy":
+                assert dest.upgrade_search_index()
+            assert dest.search_raw_windows(["lateanchor"], limit=4) == locations
+            with dest._conn:
+                dest._conn.execute("DELETE FROM newstore_raw_events WHERE id = 'long'")
+            assert not dest.search_raw_windows(["lateanchor"], limit=4)
+        finally:
             dest.close()
 
     def test_refuses_when_conflicts_without_overwrite(self, tmp_path: Path) -> None:

@@ -16,6 +16,7 @@ from typing import Any, Concatenate
 from octop_memory.domain.datetime import as_utc, parse_datetime_utc
 from octop_memory.domain.evidence import EVIDENCE_REVIEW_PREFIX
 from octop_memory.domain.identity import legacy_type
+from octop_memory.domain.raw_search import WINDOW_CHARS, index_windows
 from octop_memory.domain.retention import OriginInput, RecallOrigin, withdrawal_receipts
 from octop_memory.domain.topics import topic_id
 from octop_memory.storage.backends import (
@@ -69,7 +70,7 @@ _FTS_VERSIONS = {"fts_text_version": FTS_TEXT_VERSION, "raw_fts_text_version": R
 # Stamped into {ns}_meta on every open. External tools (portable doctor,
 # portable list-sources) read it to distinguish a healthy octop-memory
 # store from a foreign/corrupt SQLite file. Bump when the DDL changes shape.
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 """Wait this long on a locked connection before raising ``database is locked``.
 
@@ -507,6 +508,16 @@ class SqliteMemoryBackend:
                 tokenize='unicode61'
             );
 
+            CREATE TABLE IF NOT EXISTS {ns}_raw_windows (
+                event_id TEXT NOT NULL REFERENCES {ns}_raw_events(id) ON DELETE CASCADE,
+                start_offset INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY(event_id, start_offset)
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS {ns}_raw_windows_fts USING fts5(
+                content, content='{ns}_raw_windows', content_rowid='rowid', tokenize='unicode61'
+            );
+
             -- M2 FTS tables -------------------------------------------
             CREATE VIRTUAL TABLE IF NOT EXISTS {ns}_candidates_fts USING fts5(
                 title,
@@ -537,6 +548,11 @@ class SqliteMemoryBackend:
             );
         """)
 
+        # SQLite copy-mode migrations (including older ones) used CREATE TABLE AS,
+        # which loses the parent's primary key. Restore FK eligibility on open.
+        columns = self._conn.execute(f"PRAGMA table_info({ns}_raw_events)").fetchall()
+        if not any(col["name"] == "id" and col["pk"] for col in columns):
+            self._conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {ns}_raw_events_key ON {ns}_raw_events(id)")
         self._create_fts_triggers()
         self._commit()
         self._migrate_schema()
@@ -556,6 +572,7 @@ class SqliteMemoryBackend:
             (("content", "{row}.content"), ("topic", "COALESCE({row}.topic, '')")),
             True,
         ),
+        ("raw_windows", "raw_windows", "raw_windows_fts", "rowid", (("content", "{row}.content"),), False),
         ("raw_events", "raw_events", "raw_events_fts", "rowid", (("content", "{row}.content"),), False),
         (
             "candidates",
@@ -656,7 +673,7 @@ class SqliteMemoryBackend:
             self._conn.execute("BEGIN IMMEDIATE")
             stored = self._fts_versions()
             if stored == _FTS_VERSIONS:
-                return False
+                return self._backfill_raw_windows()
 
             specs = self._FTS_SYNC_SPECS
             if stored.get("fts_text_version") == FTS_TEXT_VERSION:
@@ -684,6 +701,7 @@ class SqliteMemoryBackend:
                 f"ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 _FTS_VERSIONS.items(),
             )
+            self._backfill_raw_windows()
         return True
 
     def _migrate_schema(self) -> None:
@@ -1013,26 +1031,7 @@ class SqliteMemoryBackend:
         RawEvent rows are immutable; corrections happen by inserting
         new events, never by mutating old ones.
         """
-        ns = self._ns
-        self._conn.execute(
-            f"""INSERT INTO {ns}_raw_events
-                (id, host, session_id, thread_id, user, timestamp,
-                 event_type, content, payload)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                event.id,
-                event.host,
-                event.session_id,
-                event.thread_id,
-                event.user,
-                event.timestamp.isoformat(),
-                event.event_type,
-                event.content,
-                json.dumps(event.payload, ensure_ascii=False),
-            ),
-        )
-        self._save_withdrawals([event])
-        self._commit()
+        self.save_raw_batch([event])
 
     @locked_sqlite_operation
     def save_raw_batch(self, events: list[RawEvent]) -> None:
@@ -1061,8 +1060,54 @@ class SqliteMemoryBackend:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             rows,
         )
+        self._insert_raw_windows((e.id, e.content) for e in events)
         self._save_withdrawals(events)
         self._commit()
+
+    def _insert_raw_windows(self, rows: Iterator[tuple[str, str]]) -> bool:
+        records = ((eid, start, part) for eid, text in rows for start, part in index_windows(text))
+        return (
+            self._conn.executemany(
+                f"INSERT INTO {self._ns}_raw_windows(event_id, start_offset, content) VALUES (?, ?, ?)", records
+            ).rowcount
+            > 0
+        )
+
+    def _backfill_raw_windows(self) -> bool:
+        ns = self._ns
+        rows = self._conn.execute(
+            f"""SELECT id, content FROM {ns}_raw_events e
+                WHERE length(content) > ? AND NOT EXISTS
+                (SELECT 1 FROM {ns}_raw_windows w WHERE w.event_id=e.id)""",
+            (WINDOW_CHARS,),
+        )
+        return self._insert_raw_windows((row["id"], row["content"]) for row in rows)
+
+    @locked_sqlite_operation
+    def search_raw_windows(self, terms: Sequence[str], *, limit: int) -> list[tuple[str, int, int]]:
+        """Return ranked locations, never copies of the entire matching page."""
+        if not terms or not self.raw_search_index_ready():
+            return []
+        ns = self._ns
+        match = " OR ".join(fts_match_phrase(t) for t in terms)
+        rows = self._conn.execute(
+            f"""SELECT w.event_id, w.start_offset, length(w.content)
+                FROM {ns}_raw_windows_fts f JOIN {ns}_raw_windows w ON w.rowid = f.rowid
+                WHERE f.{ns}_raw_windows_fts MATCH ? ORDER BY rank LIMIT ?""",
+            (match, limit),
+        )
+        ranked = [(row[0], row[1], row[2]) for row in rows]
+        if ranked:
+            # Include short/legacy events without materializing every page once per term.
+            extra = self._conn.execute(
+                f"""SELECT e.id FROM {ns}_raw_events_fts f JOIN {ns}_raw_events e ON e.rowid=f.rowid
+                    WHERE f.{ns}_raw_events_fts MATCH ? AND NOT EXISTS
+                      (SELECT 1 FROM {ns}_raw_windows w WHERE w.event_id=e.id)
+                    ORDER BY rank LIMIT ?""",
+                (match, limit),
+            )
+            ranked.extend((row[0], 0, 0) for row in extra)
+        return ranked
 
     def _save_withdrawals(self, events: Sequence[RawEvent]) -> None:
         if receipts := withdrawal_receipts(events):

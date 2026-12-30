@@ -8,6 +8,7 @@
 
 ### 新增
 
+- 显式搜索可启用 `recall.raw_policy="adaptive"`，在原有条数和 Token 上限内选择原文片段、事实和页面摘要。仅回忆个人经历或情绪时才会引入 Episode 摘要。SQLite 和 PostgreSQL 会为长原文建立重叠窗口索引，已有数据库可用 `upgrade_search_index()` 补齐索引。
 - [#148](https://github.com/TencentCloud/octop-memory/pull/148) 新增只读冲突检查命令 `entity dream --review-conflicts`。启用托管向量后，可打开 `embedding.prompt_fallback_only`，仅在自动召回完成关键词检索、没有可用结果且还有剩余时间时查询向量。主动搜索保持原有行为。
 - 仅检索 Atom 时可选用 `embedding.contextual_query` 和本地 ONNX `embedding.reranker`。两项均默认关闭，复用现有向量索引。本地 ONNX 另可选择 `pooling="cls"` 并重建独立索引，默认仍用掩码均值。
 - 人物统一为 Person，单独标记账号本人。主题可跨主体关联多条事实。升级保留旧 User 输入、原有 ID、原文和 v1 备份。已标记的其他参与者不进入本人日记，账户归属冲突进入待审。

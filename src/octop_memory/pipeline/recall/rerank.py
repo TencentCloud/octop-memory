@@ -258,11 +258,11 @@ def from_atom(atom: AtomCard, *, rank_index: int = 0) -> RerankCandidate:
     )
 
 
-def from_raw(event: RawEvent, *, rank_index: int = 0) -> RerankCandidate:
+def from_raw(event: RawEvent, *, rank_index: int = 0, passage: str | None = None) -> RerankCandidate:
     return RerankCandidate(
         source_id=event.id,
         layer="raw",
-        text=raw_search_text(event.content),
+        text=passage if passage is not None else raw_search_text(event.content),
         occurred_at=event.timestamp,
         importance="medium",
         confidence="medium",

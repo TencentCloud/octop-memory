@@ -6,6 +6,16 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Adaptive tool search (local, unreleased).** ⚠️ Recall/write path change. Long raw events acquire a
+derived index on both backends. Explicit `adaptive` queries use `pipeline/recall/adaptive.py` to select
+facts, pages, historical passages and, for personal experiences or emotions, Episode summaries.
+No extraction or proactive scheduling changes. Format, lint, strict typing and the SQLite/PostgreSQL
+adaptive matrix passed. The first full suite had six failures. After restoring the legacy snippet ellipsis
+and installing btree_gin in the test database, all six passed in isolation. Grouped default Atom tests
+can still hit their original 50 ms limit on both the base and this branch. Check long-tail latency, disk
+growth and host compatibility before deployment. Wiki Development-Status and Development-Status-zh
+are pending publication.
+
 **[Selective writing, retrieval and review #148](https://github.com/TencentCloud/octop-memory/pull/148) (unreleased).** ⚠️ Recall/write path change.
 Extractor v3.1 checks individual claims in one pass. Capture, promotion, page regeneration
 and retrieval share evidence restrictions. Automatic recall uses eligible Atoms, honors

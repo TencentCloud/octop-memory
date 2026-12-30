@@ -5,6 +5,8 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Writes, extraction, and review
 
+- Long events add derived storage on both backends. Upgrade all writers together, back up the store and budget maintenance time for `upgrade_search_index()`. The PostgreSQL backfill takes a shared lock on raw events across namespaces. A language cue can misclassify an experience question. Check adaptive results separately from explicit original-dialogue review.
+
 - **Unreleased.** A short answer may depend on a skipped question or an unverified
   speaker. Preserve the source turn and test across capture deliveries. The default
   exception disappears when the host explicitly passes a minimum. A conflict review

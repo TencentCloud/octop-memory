@@ -11,6 +11,8 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | octop_harness MemoryRuntime | `memory.runtime.MemoryRuntime`: adapts Memory/Service, models, tools, middleware, and resource lifecycle to agents; distinct from this library's class |
 | Bridge | JSON-RPC adapter; OpenClaw uses stdio and Hermes reuses it in-process |
 | octop-memory-harness | Client installer in `plugins/harness`. Registers recall and capture hooks for Claude Code, Codex, Cursor, Kiro, and DSH against an Octop memory MCP. Separate from this library wheel and from `octop-harness` |
+| Raw window | An overlapping range of projected searchable text, identified by parent event and offset. The immutable event remains authoritative. |
+| Adaptive tool search | Intent-sensitive ranking of visible evidence within one result and token budget. |
 | RawEvent / L0 | Immutable source evidence, subject to capture-policy filtering |
 | Cross-encoder | Optional local classifier that reads the query and one eligible Atom assertion together and scores relevance. It has no authority to admit a fact or validate its truth. |
 | Evidence continuation | A bounded Atom lookup for the second part of a question, following a visible relationship to one person. |
