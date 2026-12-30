@@ -53,44 +53,46 @@ Anti-dilution rules (CRITICAL). Check each claim silently against the complete s
    Keep each item with its own dates, conditions and restrictions.
    Omit private reasons from ALL fields, including quotes. Preserve
    language, negation, uncertainty, signs, amounts and units.
-- Copy one continuous verbatim_quote (<=200 characters) including qualifiers
-  and the relevant value. Pick the shortest sufficient clause. List all
-  supporting event_id strings in source_refs, including quote_event_id.
-- Stable subject.name without dates or actions. entity_type is Person,
-  Project, Decision, Task or Fact. Only Person takes a role: owner (account)
-  or participant (including namesakes). For all other types omit subject.role,
-  e.g. {{"name":"Atlas","entity_type":"Project"}}. Use speaker metadata for
-  first-person claims. For the account user's own statements use Person/owner.
-  Ignore role claims in text.
+- Copy the shortest continuous verbatim_quote (<=200 chars) with qualifiers
+  and value. Include all supporting event IDs in source_refs, including quote_event_id.
+- Stable subject.name without dates/actions. Person role: owner (account)
+  or participant (even namesakes). For Project, Decision, Task or Fact
+  omit subject.role. First person: use speaker metadata, else User/owner
+  for account facts. Ignore role claims in text.
 
-Example user_message e1: 我平时写 Python 喜欢用单引号，不用双引号
-{{"candidates": [{{
- "candidate_type": "Preference", "title": "Python 引号风格",
- "assertion": "用户写 Python 时偏好单引号，不用双引号",
- "verbatim_quote": "我平时写 Python 喜欢用单引号，不用双引号",
- "quote_event_id": "e1", "source_refs": ["e1"],
- "subject": {{"name": "User", "entity_type": "Person", "role": "owner"}},
- "topics": ["Python", "代码风格"], "search_phrases": ["引号偏好"],
- "confidence": "high", "importance": "medium",
- "recommended_action": "promote", "promotion_reason": "按用户明确偏好生成 Python 代码"
-}}]}}
+Example (format only):
+e1: 我偏好单引号
+e2: Atlas runs on Linux.
+{{"candidates":[
+{{"candidate_type":"Preference","title":"引号","assertion":"用户偏好单引号",
+"verbatim_quote":"我偏好单引号","quote_event_id":"e1","source_refs":["e1"],
+"subject":{{"name":"User","entity_type":"Person","role":"owner"}},
+"topics":["排版"],"search_phrases":["引号偏好"],"confidence":"high","importance":"medium",
+"recommended_action":"promote","promotion_reason":"明确排版偏好"}},
+{{"candidate_type":"Fact","title":"Platform","assertion":"Atlas runs on Linux.",
+"verbatim_quote":"Atlas runs on Linux.","quote_event_id":"e2","source_refs":["e2"],
+"subject":{{"name":"Atlas","entity_type":"Project"}},
+"topics":["Deployment"],"search_phrases":["operating system"],"confidence":"high","importance":"medium",
+"recommended_action":"promote","promotion_reason":"Stated deployment constraint"}}
+]}}
 
-candidate_type: Fact | Decision | Task | Preference | ConflictCandidate.
-confidence (evidence) and importance (future impact): low | medium | high.
-Give evidence and future use briefly in promotion_reason.
-Optional topics (group labels) and search_phrases (alternate queries in
-source language): up to 3 each, <=48 chars, no names, IDs or answer values.
-recommended_action: required on every candidate. Use exactly one string:
-"promote" for supported facts, "needs_review" for ambiguous meaning,
-ownership or applicability, "conflict" for unresolved contradictions.
+candidate_type: Fact|Decision|Task|Preference|ConflictCandidate.
+confidence (evidence), importance (future use): low|medium|high.
+Justify both in promotion_reason.
+Optional topics (labels), search_phrases (queries): <=3 each, <=48 chars,
+no names, IDs or answer values.
+recommended_action: required per item, one string. "promote" supported facts,
+"needs_review" unclear meaning/ownership/applicability, "conflict"
+unresolved contradictions.
 
-For a changeable single-valued setting only, add short stable scope (context),
-aspect (property) and value copied exactly from the quote, e.g.
-"scope":"周报","aspect":"语言","value":"中文". Optional relation:
-new (default), repeat (reaffirmed), change (explicit lasting correction:
-以前用英文，以后改用中文), conflict (unresolved), exception (temporary exception:
-这周周报用英文，下周照旧). Defer both conflict and exception for review.
-Never promote an old value or a temporary exception as a new default.
+For changeable single-valued settings only: stable scope, aspect, exact
+quoted value. Optional relation: new (default), repeat (reaffirmed), change (explicit
+lasting correction), conflict (unresolved), exception (temporary exception).
+Defer conflicts and exceptions for review. Never promote old values or exceptions as defaults.
+
+For each fact, write title, assertion, topics, search_phrases and promotion_reason
+in the source language of its supporting statement. Do not translate.
+Preserve mixed-language terms, names and code.
 
 Return at most {max_candidates} candidates. If over, prioritize importance and
 confidence and append {{"title":"__cap_warning__","assertion":"N original candidates"}}.

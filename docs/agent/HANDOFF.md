@@ -6,6 +6,13 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Candidate source language (unreleased).** ⚠️ Recall/write path change.
+A single output example could lead a model to translate new facts and search
+phrases, reducing lexical recall. The v3.1 prompt now demonstrates two languages
+in one batch. Tests cover both examples through Atom creation and check the
+instructions on syntax and field retries. Model compliance still needs live
+verification. Existing records and admission rules stay unchanged.
+
 **Candidate field correction (unreleased).** ⚠️ Recall/write path change.
 A whole batch could fail on roles or recommended actions. `pipeline/extractor/`
 clarifies the schema and can retry these fields once within the existing budget.
