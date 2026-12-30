@@ -194,17 +194,20 @@ class SqliteMemoryBackend:
         action()
 
     @contextmanager
-    def transaction(self) -> Generator[None, None, None]:
+    def transaction(self, *, write: bool = False) -> Generator[None, None, None]:
         """Wrap multiple writes in a single atomic SQLite transaction.
 
         Re-entrant safe on the *current thread*: nested calls are no-ops
         (the outer transaction owns the commit/rollback boundary).
+        ``write=True`` starts ``BEGIN IMMEDIATE`` (outermost call only) so a
+        check-then-insert cannot fail with "database is locked" when another
+        connection commits between the check and the insert.
         """
         with self._conn_lock:
             if self._in_transaction:
                 yield
                 return
-            self._conn.execute("BEGIN")
+            self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             self._in_transaction = True
             committed = False
             try:
@@ -1272,28 +1275,25 @@ class SqliteMemoryBackend:
     # ------------------------------------------------------------------
 
     @locked_sqlite_operation
-    def find_duplicate_candidate(
-        self, assertion: str, raw_event_ids: list[str], subject_name: str, *, subject_type: EntityType | None = None
-    ) -> bool:
-        """Whether an identical promoted candidate already exists.
+    def find_duplicate_candidate(self, assertion: str, raw_event_ids: list[str], subject_name: str) -> bool:
+        """Whether the same candidate was already stored for the same evidence.
 
         Check whether a candidate with the exact same assertion, raw_event_ids,
-        and subject_name already exists with status 'promoted'.
+        and subject_name already exists in any status except 'extractor_failed'
+        (a placeholder that must not block a real retry).
 
-        Used to prevent a duplicate candidate from being generated when an old
-        raw_event gets re-scanned after a process restart. Only the 'promoted'
-        status is checked, to avoid mistakenly skipping duplicate content that
-        is still 'pending' (test scenarios).
+        Used to prevent a duplicate candidate when an old raw_event is
+        re-scanned after a restart or retried by a concurrent worker, and to
+        keep the existing review decision (pending, rejected, ...).
         """
         if not raw_event_ids:
             return False
         ns = self._ns
         target_ids = frozenset(raw_event_ids)
-        # Only look up candidates matching assertion + subject_name + status='promoted'
         rows = self._conn.execute(
             (
-                f"SELECT raw_event_ids, subject_entity_type FROM {ns}_candidates "
-                "WHERE assertion = ? AND subject_name = ? AND status = 'promoted'"
+                f"SELECT raw_event_ids FROM {ns}_candidates "
+                "WHERE assertion = ? AND subject_name = ? AND status != 'extractor_failed'"
             ),
             (assertion, subject_name),
         ).fetchall()
@@ -1303,7 +1303,7 @@ class SqliteMemoryBackend:
             try:
                 existing_ids = frozenset(json.loads(row[0]))
             except (json.JSONDecodeError, TypeError, ValueError):
-                logger.warning("skipping promoted candidate with unreadable raw_event_ids", exc_info=True)
+                logger.warning("skipping candidate with unreadable raw_event_ids", exc_info=True)
                 continue
             if existing_ids == target_ids:
                 return True

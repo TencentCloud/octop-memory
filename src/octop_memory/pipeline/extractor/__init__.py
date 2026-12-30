@@ -26,7 +26,6 @@ import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Literal
 
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.identity import GENERIC_USER_NAMES, transcript_speaker
@@ -572,8 +571,9 @@ def extract_session(
 
     1. Pull raw events for that session from ``memory.list_raw``
     2. Run ``extractor.extract`` on them
-    3. Return no candidates if any batch failed. Otherwise save the
-       candidates via ``memory.add_candidates`` when ``persist`` is True.
+    3. If ``persist`` is True, save the resulting candidates via
+       ``memory.add_candidates``; the returned ``candidates`` are then only
+       those actually stored (replays of existing candidates are dropped)
 
     The function intentionally takes ``memory: object`` (not the concrete
     ``Memory`` class) to avoid a circular import; we duck-type the two
@@ -594,6 +594,9 @@ def extract_session(
         # A partial write would cause backfill to skip this session on retry.
         return replace(result, candidates=[])
     if persist and result.candidates:
-        memory.add_candidates(result.candidates)  # type: ignore[attr-defined]
+        # Report only what was stored: replays of existing candidates are skipped
+        # and must not be counted or promoted by callers such as backfill.
+        stored = memory.add_candidates(result.candidates)  # type: ignore[attr-defined]
+        return replace(result, candidates=stored)
 
     return result

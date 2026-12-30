@@ -90,8 +90,12 @@ class TestCandidatePublicAPI:
         assert loaded.id == "c1"
 
     def test_add_candidates_batch(self, memory: Memory) -> None:
-        memory.add_candidates([_make_candidate("c1"), _make_candidate("c2")])
+        memory.add_candidates([_make_candidate("c1"), _make_candidate("c2", assertion="b")])
         assert {c.id for c in memory.list_candidates()} == {"c1", "c2"}
+
+    def test_add_candidates_collapses_identical_evidence(self, memory: Memory) -> None:
+        stored = memory.add_candidates([_make_candidate("c1"), _make_candidate("c2")])
+        assert [c.id for c in stored] == ["c1"]
 
     def test_list_filters_status(self, memory: Memory) -> None:
         memory.add_candidate(_make_candidate("c1", status="pending"))

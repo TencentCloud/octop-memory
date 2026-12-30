@@ -593,23 +593,27 @@ class Memory(_CheckpointerBase):  # type: ignore[misc]
         self._backend.save_candidate(candidate)
 
     def add_candidates(self, candidates: list[Candidate]) -> list[Candidate]:
-        """Return newly persisted candidates eligible for downstream promotion.
+        """Persist many candidates (one transaction per row in current backends).
 
-        Replayed evidence that already produced the same assertion for this
-        subject and role must not undo a manual edit or a retirement.
+        Skips candidates whose ``assertion``, ``subject_name`` and
+        ``raw_event_ids`` match an existing one in any status, so a replay or a
+        concurrent retry neither duplicates candidates nor reopens a decided
+        review. The check and insert share one transaction so they are atomic.
+
+        Returns the candidates actually stored; callers must promote only these.
         """
-        saved = []
-        for c in candidates:
-            if self._backend.find_duplicate_candidate(
-                c.assertion,
-                c.raw_event_ids,
-                c.subject_name,
-                subject_type=legacy_type(c.subject_entity_type, c.subject_is_owner),
-            ):
-                continue
-            self._backend.save_candidate(c)
-            saved.append(c)
-        return saved
+        stored_ids: set[int] = set()
+        # PostgreSQL takes one advisory lock per (subject, assertion) and holds it
+        # to commit; a fixed order stops A/B and B/A batches from deadlocking.
+        ordered = sorted(candidates, key=lambda c: (c.subject_name, c.assertion))
+        with self._backend.transaction(write=True):
+            for c in ordered:
+                if self._backend.find_duplicate_candidate(c.assertion, c.raw_event_ids, c.subject_name):
+                    continue
+                self._backend.save_candidate(c)
+                stored_ids.add(id(c))
+        # Input order is kept for promotion, which may depend on it.
+        return [c for c in candidates if id(c) in stored_ids]
 
     def get_candidate(self, candidate_id: str) -> Candidate | None:
         return self._backend.get_candidate(candidate_id)
