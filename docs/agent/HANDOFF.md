@@ -6,7 +6,7 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
-**Selective writing, retrieval and review (local review, unreleased).** ⚠️ Recall/write path change.
+**[Selective writing, retrieval and review #148](https://github.com/TencentCloud/octop-memory/pull/148) (unreleased).** ⚠️ Recall/write path change.
 Extractor v3.1 checks individual claims in one pass. Capture, promotion, page regeneration
 and retrieval share evidence restrictions. Automatic recall uses eligible Atoms, honors
 speaker and date boundaries, and optionally queries vectors after a lexical miss.

@@ -13,6 +13,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Added
 
+- [#148](https://github.com/TencentCloud/octop-memory/pull/148) adds read-only conflict triage with `entity dream --review-conflicts`. With managed embeddings enabled, opt in to `embedding.prompt_fallback_only` to query vectors only after a complete lexical miss within the automatic recall deadline. Explicit searches keep their existing behavior.
 - Optional `embedding.contextual_query` and a local ONNX `embedding.reranker` for Atom-only search. Both reuse the existing projection and default to off. Local ONNX models may also use `pooling="cls"` in a separate projection. Masked mean remains the default.
 - Store independent topics across facts. People share one Person model with an account role. Upgrades retain legacy User inputs, IDs, evidence and v1 backups. Explicit participants stay out of owner diaries and ambiguous account writes enter review.
 - Explicit `corpus="evidence"` search on Python, bridge and standalone MCP returns dialogue quotations with speaker roles and source paths.
@@ -21,6 +22,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
+- Candidate v3.1 evaluates each claim in one extraction pass and links eligible short replies to their questions. Recall checks the speaker, object and effective date before selecting complementary evidence within the existing budget.
+- Exports with supported retention controls use JSONL v2 to preserve restrictions on import. Other exports keep v1. Protected portable packages require `host_rewrite=keep`.
 - Candidate v3.0 uses a shorter prompt for evidence, meaning and duration. Optional scope, aspect, value and relation fields preserve older records. Promotion checks quotations and comparable values, with at most one model comparison per candidate.
 - Codex `host-facts/v2` changes now require human approval before replacement. Similar wording alone cannot select an Atom to retire. MCP review and proposal retries exclude withdrawn sources, including citations added by a repeat.
 - Authorized callers can request a single untrusted historical quote with `MemoryService.recall(include_evidence=True)`. Default prefetch stays Atom-only. SQLite and PostgreSQL retain exclusion markers for surviving sources when rejected drafts and retired facts are purged.
@@ -40,6 +43,7 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Fixed
 
+- Preserve valid JSON containing nested code fences and keep failed extraction batches retryable. Recheck withdrawn or restricted evidence during approval, consolidation, page regeneration and cleanup.
 - Keep account writes and duplicate detection scoped to one owner. Conflicting transcript speakers, ambiguous accounts and unsafe preference changes stay in review. Personal follow-ups and contact lookups check the resolved person.
 - Explicit history lookup keeps evidence from completed terms when another term times out. Search warns about incomplete results, including when there are no hits.
 - Aggregate questions give distinct supporting records priority. A deployment port alone no longer answers a request for elapsed minutes. Explicit raw search identifies known speakers in `role_hint`. Try `/history` and `/open 1` in [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval). The general recall benchmarks and trial now live there.
