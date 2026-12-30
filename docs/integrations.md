@@ -14,15 +14,15 @@ Read by task: [Install a host adapter](#install-a-host-adapter) · [Python hosts
 
 **Using an agent built into Octop?** [Octop and octop-harness](agent/PROJECT_MAP.md#repository-integration-map) handle its memory lifecycle. Configure it in the product. Use the table below for external hosts or skip to [custom agents](#custom-agents).
 
-**Unreleased source build.** Use a Python 3.12+ virtual environment at the root of this checkout. Install `.[cli]` once if you have a memory server. For self-hosting use `.[server]` instead, which includes the CLI.
+Use a Python 3.12+ virtual environment. If you already have a memory server, install the CLI below. For self-hosting, install `octop-memory[server]>=1.0.10`, which includes the CLI.
 
 ```bash
-python -m pip install '.[cli]'
+python -m pip install 'octop-memory[cli]>=1.0.10'
 octop-memory adapters
 octop-memory install codex --help
 ```
 
-`adapters` lists supported hosts and capabilities. Use `adapters --json` for scripts. It does not detect active installations. If the command is missing, check your environment and package source. An older build may have the same version. A local assistant can use the [setup prompt](../plugins/harness/AI-SETUP.md). Supply credentials privately on the machine.
+`adapters` lists supported hosts and capabilities. Use `adapters --json` for scripts. It does not detect active installations. If the command is missing, check your environment and package source. A local assistant can use the [setup prompt](../plugins/harness/AI-SETUP.md). Supply credentials privately on the machine.
 
 ### Choose the host
 
@@ -91,7 +91,7 @@ Hosts provide identities, decide when to call, and manage background work; the l
 | Stage | Call and contract |
 |---|---|
 | Initialize | `Memory(namespace=..., backend_config={"db_path": ...})`, then `MemoryService(memory, llm=..., config=..., host=...)` |
-| Explicit save | `service.save(content, topic=...)` returns a canonical tree leaf without an LLM. Unreleased/develop adds `kind="Fact"/"Preference"/"Decision"/"Task"`; callers choose it, independent of topic/entity type. Omission retains Fact; v1.0.3 has no kind parameter. |
+| Explicit save | `service.save(content, topic=...)` returns a canonical tree leaf without an LLM. Since v1.0.4, explicit saves accept `kind="Fact"/"Preference"/"Decision"/"Task"`; callers choose it, independent of topic/entity type. Omission retains Fact; v1.0.3 has no kind parameter. |
 | Turn end | `capture_turn(user=..., assistant=..., session_id=..., thread_id=...)` writes L0 according to policy; background execution is the host's responsibility |
 | Extract | `extract(session_id, incremental=True, promote=True, regen_pages=True)` runs synchronously outside the reply path; inspect `failure_reason` and each stage result |
 | Prompt injection | `recall(query, session_id=..., thread_id=..., manual_context=...)`; consume `rendered` or `snippets` |
@@ -358,7 +358,7 @@ Hermes needs v0.10.0+ with `MemoryProvider`; installation instructions are not a
 
 ## Terminal clients
 
-Two integrations in this checkout follow the Codex server-side extraction flow (unreleased). Choose one per conversation to avoid duplicate recall and capture.
+Both integrations use the Codex server-side extraction flow. Choose one per conversation to avoid duplicate recall and capture.
 
 - [Standalone CodeBuddy CLI](../plugins/harness/README.md#codebuddy-cli) uses `UserPromptSubmit` and `Stop`. Set `OCTOP_MEMORY_TOKEN` to a dedicated space token and run `octop-memory install codebuddy --url http://127.0.0.1:8790/mcp/`. The standalone installer also supports `octop-memory-harness install --terminals codebuddy --url http://127.0.0.1:8790/mcp/`. Reinstall the hooks when upgrading from capture only.
 - Wally Harness and Wally-hosted CodeBuddy use the same [Wally extension](../plugins/wally/README.md).
@@ -411,9 +411,9 @@ Host directories, the `config.json` shape, and the page that can be handed to an
 
 ## OpenClaw
 
-### Shared space (unreleased source build)
+### Shared space
 
-Install the matching Python CLI and bridge first. Remote mode also requires the TypeScript plugin from this checkout. Run the following from the source root or [install](https://docs.openclaw.ai/cli/plugins) the local `.tgz` from the same build. Back up and inspect the previous plugin before upgrading. A published package with the same version number may lack remote support.
+Install the matching Python CLI and bridge first. Remote mode also requires the TypeScript plugin from the matching source tag (v1.0.10 or later). Run the following from the source root or [install](https://docs.openclaw.ai/cli/plugins) the local `.tgz` from the same build. Back up and inspect the previous plugin before upgrading. A published package with the same version number may lack remote support.
 
 ```bash
 cd plugins/openclaw/octopmemory
@@ -518,11 +518,11 @@ Legacy `recall.limit`/`total_chars` remain compatible; new configuration uses `d
 
 ## Hermes
 
-### Shared space (unreleased source build)
+### Shared space
 
 **Use a dedicated single-user profile.** The remote credential applies to the entire `HERMES_HOME`. The host may omit the author or chat type. Keep group chats, multi-user gateways and other users’ chats out of this profile.
 
-Use `hermes --print-runtime-command` to identify the gateway interpreter. Install `.[cli]` from this checkout into that Python environment and verify `import octop_memory.adapters.remote`. Set `OCTOP_MEMORY_TOKEN` privately on the host. The commands below are for a fresh install. If a provider already exists, back it up and add `--force` to the installation command. Use `--hermes-home` and `--hermes-source` for custom paths and repeat them for diagnostics.
+Use `hermes --print-runtime-command` to identify the gateway interpreter. Install `octop-memory[cli]>=1.0.10` into that Python environment and verify `import octop_memory.adapters.remote`. Set `OCTOP_MEMORY_TOKEN` privately on the host. The commands below are for a fresh install. If a provider already exists, back it up and add `--force` to the installation command. Use `--hermes-home` and `--hermes-source` for custom paths and repeat them for diagnostics.
 
 ```bash
 octop-memory install hermes --url http://127.0.0.1:8790/mcp/
@@ -563,7 +563,7 @@ Python. Install dependencies into that interpreter, not a guess based on the `he
 Install `octop-memory[cli]` there and restart the gateway.
 
 This repository does not publish a separate `octop-memory-hermes` package to PyPI; that installation route returns 404.
-The unreleased `octop-memory install hermes` command uses the same copy and activation utility as repository E2E, `plugins/hermes/octopmemory/installer.py`.
+The `octop-memory install hermes` command uses the same copy and activation utility as repository E2E, `plugins/hermes/octopmemory/installer.py`.
 Maintainers can distribute a standalone plugin directory through `scripts/build-hermes-plugin.sh`.
 The repository does not assume the provider is built into upstream Hermes.
 

@@ -63,7 +63,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 
 ## 🚀 Quick start
 
-Current release: **1.0.9**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current release: **1.0.10**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ### Option A: Embed in Python (zero dependencies)
 
@@ -105,12 +105,12 @@ with no LLM, network calls, or credentials. This is explicit user correction, no
 
 ### Option B – Share an HTTP MCP space across agents
 
-**Already have a server?** Go to the [ten-host setup table](docs/integrations.md#install-a-host-adapter). Install the Wally extension on the service and standalone terminal hooks on the client. For a fresh Hermes or OpenClaw installation from this checkout, include `--url` to use the shared space or omit it for a local store. Switching modes leaves historical data in place.
+**Already have a server?** Go to the [ten-host setup table](docs/integrations.md#install-a-host-adapter). Install the Wally extension on the service and standalone terminal hooks on the client. For a fresh Hermes or OpenClaw installation, include `--url` to use the shared space or omit it for a local store. Switching modes leaves historical data in place.
 
-**Self-hosting with Codex.** The unified installer is unreleased. Use a Python 3.12+ virtual environment at the root of the checkout that includes the adapters. In the first shell, create a space, issue a dedicated token and keep the server running. To extract candidates automatically, [configure the server model](SERVER.md#server-side-extraction) first.
+**Self-hosting with Codex.** Use a Python 3.12+ virtual environment. In the first shell, create a space, issue a dedicated token and keep the server running. To extract candidates automatically, [configure the server model](SERVER.md#server-side-extraction) first.
 
 ```bash
-python -m pip install '.[server]'
+python -m pip install 'octop-memory[server]>=1.0.10'
 octop-memory adapters
 octop-memory space create my-project --backend sqlite
 octop-memory token create --space my-project --name codex-laptop --scope read,write
@@ -126,7 +126,7 @@ octop-memory install codex --url http://127.0.0.1:8790/mcp/
 unset OCTOP_MEMORY_TOKEN
 ```
 
-Restart Codex, check `/hooks` and `/mcp` and [verify capture, extraction, review and recall](docs/integrations.md#activate-and-verify). [Antigravity](plugins/harness/README.md#antigravity-mcp) installs `PreInvocation` recall and `Stop` capture by default on fresh installs from this checkout. Existing MCP-only registrations retain that mode. Other Streamable HTTP MCP clients can register tools in private settings as below. Automatic memory requires turn callbacks.
+Restart Codex, check `/hooks` and `/mcp` and [verify capture, extraction, review and recall](docs/integrations.md#activate-and-verify). [Antigravity](plugins/harness/README.md#antigravity-mcp) installs `PreInvocation` recall and `Stop` capture by default on fresh installs. Existing MCP-only registrations retain that mode. Other Streamable HTTP MCP clients can register tools in private settings as below. Automatic memory requires turn callbacks.
 
 ```json
 {
@@ -212,14 +212,14 @@ Hosts can coordinate PostgreSQL maintenance with `Memory.checkpoint_activity(thr
 
 ## 🔌 External agent adapters
 
-Choose a [host, install command and memory behavior](docs/integrations.md#install-a-host-adapter) or give the [setup prompt](plugins/harness/AI-SETUP.md) to a local assistant. The unified CLI is unreleased. Keep using existing commands and settings and check the [upgrade notes](docs/integrations.md#existing-installations-and-upgrades) before updating.
+Choose a [host, install command and memory behavior](docs/integrations.md#install-a-host-adapter) or give the [setup prompt](plugins/harness/AI-SETUP.md) to a local assistant. The unified CLI is available in `octop-memory[cli]>=1.0.10`. Keep using existing commands and settings and check the [upgrade notes](docs/integrations.md#existing-installations-and-upgrades) before updating.
 
 | Integration | Use case | Entry point |
 |---|---|---|
 | Standalone HTTP MCP | Shared memory space across multiple clients/terminals | `octop-memory serve` ([SERVER.md](SERVER.md)) |
 | Terminal clients | Codex, Claude Code, Cursor, standalone CodeBuddy CLI, Kiro, DSH and Antigravity | `octop-memory install <host>` or `octop-memory-harness install --terminals <host>` |
-| CodeBuddy and Wally (unreleased) | Recall active Atoms before each turn and request server-side extraction after capture | [CodeBuddy CLI](plugins/harness/README.md#codebuddy-cli) · [Wally Harness and Wally-hosted CodeBuddy](plugins/wally/README.md) |
-| Native plugins | Local storage or a shared HTTP MCP space (remote mode unreleased) | [OpenClaw](docs/integrations.md#openclaw) and [Hermes](docs/integrations.md#hermes) |
+| CodeBuddy and Wally | Recall active Atoms before each turn and request server-side extraction after capture | [CodeBuddy CLI](plugins/harness/README.md#codebuddy-cli) · [Wally Harness and Wally-hosted CodeBuddy](plugins/wally/README.md) |
+| Native plugins | Local storage or a shared HTTP MCP space | [OpenClaw](docs/integrations.md#openclaw) and [Hermes](docs/integrations.md#hermes) |
 | In-process Python | Custom agents / Python applications | `MemoryService.capture_turn()` / `recall()` / `search()` / `get()` / `extract()` |
 | JSON-RPC bridge | Cross-language or separate processes | stdio `octopmemory-bridge` |
 

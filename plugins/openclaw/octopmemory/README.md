@@ -2,12 +2,12 @@
 
 OpenClaw memory plugin backed by the Python `octop-memory` runtime.
 
-## Shared HTTP MCP space (unreleased)
+## Shared HTTP MCP space
 
-Use the Python CLI, bridge and npm plugin built from the same checkout.
-A package with the same version number may lack remote support. After
-installing `.[cli]` from the repository root, build the plugin in this directory
-or use a matching local archive.
+Install the Python CLI and bridge with `python -m pip install 'octop-memory[cli]>=1.0.10'`.
+Remote mode also requires the npm plugin built from the matching Git tag.
+Build it in this directory or use a local archive from that build. A published
+npm package with the same plugin version may lack remote support.
 
 ```bash
 npm ci --legacy-peer-deps

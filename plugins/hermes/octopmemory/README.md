@@ -3,14 +3,14 @@
 Hermes `MemoryProvider` backed by the Python `octop-memory` runtime. Requires Hermes v0.10.0+
 and Python 3.12+ with SQLite FTS5.
 
-## Shared HTTP MCP space (unreleased)
+## Shared HTTP MCP space
 
 **Use a dedicated, single-user Hermes profile.** A remote credential applies to
 the entire `HERMES_HOME`. Keep group chats, shared profiles and multi-user
 gateways out of this profile. Hermes may omit the author or chat type.
 
-Install `.[cli]` from the root of this checkout into the Python environment
-reported by `hermes --print-runtime-command`. Verify that it can import
+In the Python environment reported by `hermes --print-runtime-command`, run
+`python -m pip install 'octop-memory[cli]>=1.0.10'`. Verify that it can import
 `octop_memory.adapters.remote`. Privately set `OCTOP_MEMORY_TOKEN` to a
 dedicated `read,write` token for this profile. To share with another client,
 issue separate tokens in one user's space. Reserve `review` for a separate reviewer.

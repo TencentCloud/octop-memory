@@ -36,8 +36,8 @@ Wally 进程无需安装 Octop Python 包。[独立 CLI 钩子](../harness/READM
 3. 在 **Wally 服务端**环境中设置 `OCTOP_WALLY_CONFIG`，值为上述 JSON 的绝对路径。
    Docker 部署时只读挂载该文件，并使用服务端容器可访问的 URL。跨机器时使用 HTTPS。
    保持 Wally 扩展功能开启。未指定配置路径时，扩展不工作。
-4. 选择一种安装方式。使用当前源码构建的[统一 CLI](../../docs/integrations_CN.md#安装宿主适配器)（尚未发布）时，
-   用 Wally 服务账号运行第一条命令即可直接安装。若通过 Wally 扩展管理器上传，改用第二条命令生成 ZIP。
+4. 选择一种安装方式。使用[统一 CLI](../../docs/integrations_CN.md#安装宿主适配器)时，先运行 `python -m pip install 'octop-memory[cli]>=1.0.10'`。
+   用 Wally 服务账号运行下方第一条命令即可直接安装。若通过 Wally 扩展管理器上传，改用第二条命令生成 ZIP。
    如果目标文件内容不同，先检查差异，再按需加 `--force` 覆盖。
 
    ```sh
