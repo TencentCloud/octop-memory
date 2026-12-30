@@ -1,22 +1,33 @@
 name: Community Triage & Welcome
 
+# PR welcome/branch-tip runs via `workflow_run` on `CI` (from the default
+# branch) and merged-PR thanks runs on `push` to `develop`/`main`, avoiding
+# `pull_request_target` (which GitHub blocks by default in public repos with
+# `startup_failure`). No untrusted PR code is ever checked out or executed.
 on:
   issues:
     types: [opened]
-  pull_request_target:
-    types: [opened]
   issue_comment:
     types: [created]
+  workflow_run:
+    workflows: ["CI"]
+    types: [in_progress]
+  push:
+    branches: [develop, main]
 
-permissions:
-  issues: write
-  pull-requests: write
+permissions: {}
+
+concurrency:
+  group: community-triage-${{ github.event_name }}-${{ github.event.issue.number || github.event.workflow_run.head_repository.full_name || github.ref }}-${{ github.event.workflow_run.head_branch || '' }}
+  cancel-in-progress: false
 
 jobs:
   triage-issue:
     name: Auto-label & welcome new issue
     if: github.event_name == 'issues'
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
     steps:
       - uses: actions/github-script@v9
         with:
@@ -116,18 +127,49 @@ jobs:
 
   welcome-pr:
     name: Welcome new PR & check target branch
-    if: github.event_name == 'pull_request_target'
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      !startsWith(github.event.workflow_run.head_branch, 'chore/sync-develop-after-')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
     steps:
       - uses: actions/github-script@v9
         with:
           script: |
-            const pr = context.payload.pull_request;
+            const wr = context.payload.workflow_run;
+            let prNumber = wr?.pull_requests?.[0]?.number;
+            if (!prNumber && wr?.head_repository?.owner?.login && wr?.head_branch) {
+              const { data: prs } = await github.rest.pulls.list({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                head: `${wr.head_repository.owner.login}:${wr.head_branch}`,
+                per_page: 5,
+              });
+              const match = prs.find((p) => p.head?.sha === wr.head_sha) || (prs.length === 1 ? prs[0] : undefined);
+              prNumber = match?.number;
+            }
+            if (!prNumber) return;
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            if (pr.state !== 'open') return;
+
             const author = pr.user?.login || '';
-            if (pr.user?.type === 'Bot' || author.endsWith('[bot]')) return;
+            if (!author || pr.user?.type === 'Bot' || author.endsWith('[bot]')) return;
 
             const assoc = pr.author_association || 'NONE';
             const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc);
+            // The bilingual template always contains Chinese, even for an English PR.
+            const hasChinese = /[\u4e00-\u9fff]/.test(pr.title?.trim() || pr.body || '');
+
             const baseBranch = pr.base?.ref || '';
             const headBranch = pr.head?.ref || '';
             const isReleaseOrHotfix = /^(release\/|hotfix\/)/.test(headBranch);
@@ -145,35 +187,141 @@ jobs:
 
             if (!isFirstPr && !wrongBase) return;
 
-            const lines = [];
-            if (isFirstPr) {
-              lines.push(
-                `Hi @${author} 👋 Thanks for opening your first pull request to **Octop Memory**!`,
-                '',
-                '- Maintainers will review your PR and approve CI runs for first-time contributors.',
-                '- You do **not** need to update internal `docs/agent/*` files or the GitHub Wiki yourself — maintainers will help sync those during review.',
-                '- Quick checklist: run `make all` locally and include synthetic behavior tests where applicable ([CONTRIBUTING.md](https://github.com/TencentCloud/octop-memory/blob/develop/CONTRIBUTING.md#quick-path-for-external-contributors)).',
-                ''
+            const existingComments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            const hasWelcome = existingComments.some((c) => {
+              const b = c.body || '';
+              return b.includes('<!-- octop-memory:pr-welcome -->') ||
+                b.includes('Thanks for opening your first pull request to **Octop Memory**');
+            });
+            const hasWrongBase = existingComments.some((c) => {
+              const b = c.body || '';
+              return b.includes('<!-- octop-memory:pr-wrong-base -->') ||
+                b.includes('**Branch tip / 分支提示:**');
+            });
+
+            const blocks = [];
+            if (isFirstPr && !hasWelcome) {
+              const enWelcome =
+                `Hi @${author} 👋 Thanks for opening your first pull request to **Octop Memory**!\n\n` +
+                `- Maintainers will review your PR and approve CI runs for first-time contributors.\n` +
+                `- You do **not** need to update internal \`docs/agent/*\` files or the GitHub Wiki yourself — maintainers will help sync those during review.\n` +
+                `- Quick checklist: run \`make all\` locally and include synthetic behavior tests where applicable ([CONTRIBUTING.md](https://github.com/TencentCloud/octop-memory/blob/develop/CONTRIBUTING.md#quick-path-for-external-contributors)).`;
+              const zhWelcome =
+                `你好 @${author} 👋 欢迎提交你在 **Octop Memory** 的第一个 PR！\n\n` +
+                `- 维护者会尽快评审并为你批准首次外部 PR 的 CI 运行。\n` +
+                `- 首次外部 PR **无需**手动维护内部 \`docs/agent/*\` 或双语 Wiki，维护者会在评审时协助同步。\n` +
+                `- 快速检查：本地运行 \`make all\`，涉及行为改动时附带合成数据单测（详见 [CONTRIBUTING.md](https://github.com/TencentCloud/octop-memory/blob/develop/CONTRIBUTING.md#quick-path-for-external-contributors)）。`;
+              const welcomeText = hasChinese ? `${zhWelcome}\n\n---\n\n${enWelcome}` : `${enWelcome}\n\n---\n\n${zhWelcome}`;
+              blocks.push(`<!-- octop-memory:pr-welcome -->\n${welcomeText}`);
+            }
+            if (wrongBase && !hasWrongBase) {
+              blocks.push(
+                '<!-- octop-memory:pr-wrong-base -->\n> **Branch tip / 分支提示:** Feature, fix, and docs PRs target the **`develop`** branch (`main` is reserved for `release/*` and `hotfix/*` merges). You can switch the base branch using the **Edit** button at the top right of this PR. / 日常功能、修复与文档 PR 请指向 **`develop`** 分支（`main` 仅用于发版与热修），点击右上角 **Edit** 即可修改目标分支。'
               );
             }
-            if (wrongBase) {
-              lines.push(
-                '> **Branch tip / 分支提示:** Feature and fix PRs target the **`develop`** branch (`main` is reserved for `release/*` and `hotfix/*` merges). You can switch the base branch using the **Edit** button at the top right of this PR.',
-                ''
-              );
-            }
+
+            if (blocks.length === 0) return;
 
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: pr.number,
-              body: lines.join('\n').trim(),
+              body: blocks.join('\n\n').trim(),
             });
+
+  thank-merged-pr:
+    name: Thank external contributor on merged PR
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const pushedBranch = (context.ref || '').replace(/^refs\/heads\//, '');
+            if (!['develop', 'main'].includes(pushedBranch)) return;
+
+            const commitShas = [
+              context.sha,
+              ...((context.payload.commits || []).map((c) => c.id).reverse()),
+            ].filter(Boolean);
+            const uniqueShas = [...new Set(commitShas)].slice(0, 20);
+            if (uniqueShas.length === 0) return;
+
+            const mergedPrs = new Map();
+            for (const sha of uniqueShas) {
+              const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                commit_sha: sha,
+              });
+              for (const pr of prs) {
+                if (!pr.merged_at) continue;
+                if ((pr.base?.ref || '') !== pushedBranch) continue;
+                mergedPrs.set(pr.number, pr);
+              }
+            }
+
+            const now = Date.now();
+            const maxAgeMs = 15 * 60 * 1000;
+
+            for (const pr of mergedPrs.values()) {
+              const mergedAtMs = Date.parse(pr.merged_at);
+              if (!Number.isFinite(mergedAtMs) || now - mergedAtMs > maxAgeMs) continue;
+
+              const author = pr.user?.login || '';
+              if (!author || pr.user?.type === 'Bot' || author.endsWith('[bot]')) continue;
+
+              const assoc = pr.author_association || 'NONE';
+              const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc);
+              if (isMaintainer) continue;
+
+              const existingComments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                per_page: 100,
+              });
+              const alreadyThanked = existingComments.some((c) => {
+                const b = c.body || '';
+                return b.includes('<!-- octop-memory:pr-merged-thanks -->') ||
+                  b.includes('this PR is now merged!');
+              });
+              if (alreadyThanked) continue;
+
+              // The bilingual template always contains Chinese, even for an English PR.
+              const hasChinese = /[\u4e00-\u9fff]/.test(pr.title?.trim() || pr.body || '');
+              const enThanks =
+                `🎉 Thank you @${author} for your contribution — this PR is now merged!\n\n` +
+                `We credit community contributors in \`CHANGELOG.md\`, GitHub Release notes, and [ACKNOWLEDGMENTS.md](https://github.com/TencentCloud/octop-memory/blob/main/ACKNOWLEDGMENTS.md). Hope to see you around in [Discussions](https://github.com/TencentCloud/octop-memory/discussions)!`;
+              const zhThanks =
+                `🎉 感谢 @${author} 的贡献，本 PR 已合入！\n\n` +
+                `社区贡献者将收录至 \`CHANGELOG.md\`、GitHub Release 说明与 [ACKNOWLEDGMENTS.md](https://github.com/TencentCloud/octop-memory/blob/main/ACKNOWLEDGMENTS.md) 致谢名单，欢迎继续在 [Discussions](https://github.com/TencentCloud/octop-memory/discussions) 交流！`;
+              const body = `<!-- octop-memory:pr-merged-thanks -->\n` +
+                (hasChinese ? `${zhThanks}\n\n---\n\n${enThanks}` : `${enThanks}\n\n---\n\n${zhThanks}`);
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body,
+              });
+            }
 
   clear-needs-triage:
     name: Clear needs-triage on maintainer response
     if: github.event_name == 'issue_comment' && !github.event.issue.pull_request
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
     steps:
       - uses: actions/github-script@v9
         with:
