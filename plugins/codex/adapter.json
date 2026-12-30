@@ -1,0 +1,17 @@
+{
+  "id": "codex",
+  "label": "Codex",
+  "installer": "terminal",
+  "transport": "http-mcp",
+  "before_turn": "UserPromptSubmit",
+  "after_turn": "Stop",
+  "extraction": "configurable",
+  "menu": 4,
+  "hooks_dir": "~/.codex/hooks",
+  "scripts": [
+    "codex/stop-capture.mjs",
+    "codex/user-prompt-recall.mjs",
+    "codex/mcp-headers.mjs",
+    "lib/prompt-recall.mjs"
+  ]
+}

@@ -9,8 +9,11 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | Memory / MemoryBackend | Public storage API / shared SQLite and PostgreSQL contract |
 | octop_memory MemoryRuntime | `application.runtime.MemoryRuntime`: host-neutral orchestration shared by MemoryService and Bridge |
 | octop_harness MemoryRuntime | `memory.runtime.MemoryRuntime`: adapts Memory/Service, models, tools, middleware, and resource lifecycle to agents; distinct from this library's class |
-| Bridge | JSON-RPC adapter; OpenClaw uses stdio and Hermes reuses it in-process |
-| octop-memory-harness | Client installer in `plugins/harness`. Registers recall and capture hooks for Claude Code, Codex, Cursor, Kiro, and DSH against an Octop memory MCP. Separate from this library wheel and from `octop-harness` |
+| Host adapter | Host-specific registration, message mapping and lifecycle callbacks declared by `plugins/<host>/adapter.json` |
+| Terminal installer | The compatibility package `octop-memory-harness` renders and deploys terminal integration scripts. The separate Octop Harness project owns agent execution. |
+| Bridge | JSON-RPC adapter. OpenClaw uses stdio and local Hermes reuses the runtime in process. |
+| RemoteMemory | Shared HTTP MCP client for native hosts. Each private connection selects one service space. The storage backend belongs to the service. |
+| octop-memory-harness | Client installer in `plugins/harness`. Installs client hooks or native integrations for the terminal hosts in the adapter catalog. Separate from this library wheel and from `octop-harness` |
 | RawEvent / L0 | Immutable source evidence, subject to capture-policy filtering |
 | Cross-encoder | Optional local classifier that reads the query and one eligible Atom assertion together and scores relevance. It has no authority to admit a fact or validate its truth. |
 | Evidence continuation | A bounded Atom lookup for the second part of a question, following a visible relationship to one person. |

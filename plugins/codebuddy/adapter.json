@@ -1,0 +1,16 @@
+{
+  "id": "codebuddy",
+  "label": "CodeBuddy CLI",
+  "installer": "terminal",
+  "transport": "http-mcp",
+  "before_turn": "UserPromptSubmit",
+  "after_turn": "Stop",
+  "extraction": "server",
+  "menu": 7,
+  "hooks_dir": "~/.codebuddy/octop-memory",
+  "scripts": [
+    "codebuddy/stop-capture.mjs",
+    "codebuddy/user-prompt-recall.mjs",
+    "lib/prompt-recall.mjs"
+  ]
+}

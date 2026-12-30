@@ -95,13 +95,15 @@ def read_memory_provider(config_text: str) -> str | None:
 
 def python_site_packages(python: Path) -> Path | None:
     """Return an existing site-packages dir for ``python``, or ``None``."""
-    python = python.resolve()
+    # Resolving a venv symlink would select the system interpreter.
+    python = python.absolute()
     if not python.is_file():
         return None
     code = "import json, site; print(json.dumps(site.getsitepackages()))"
     try:
         proc = subprocess.run(
-            [str(python), "-c", code],
+            [str(python), "-I", "-c", code],
+            env={key: value for key, value in os.environ.items() if key != "OCTOP_MEMORY_TOKEN"},
             check=True,
             capture_output=True,
             text=True,
@@ -123,14 +125,17 @@ def python_site_packages(python: Path) -> Path | None:
     return None
 
 
-def python_can_import_octop_memory(python: Path) -> bool:
+def python_can_import_octop_memory(python: Path, *, remote: bool = False) -> bool:
     """True if ``python`` can ``import octop_memory``."""
-    python = python.resolve()
+    # Resolving a venv symlink would select the system interpreter.
+    python = python.absolute()
     if not python.is_file():
         return False
+    code = "from octop_memory.adapters.remote import RemoteMemory" if remote else "import octop_memory"
     try:
         proc = subprocess.run(
-            [str(python), "-c", "import octop_memory"],
+            [str(python), "-I", "-c", code],
+            env={key: value for key, value in os.environ.items() if key != "OCTOP_MEMORY_TOKEN"},
             check=False,
             capture_output=True,
             text=True,

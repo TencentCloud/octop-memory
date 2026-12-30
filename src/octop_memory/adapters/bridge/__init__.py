@@ -22,7 +22,8 @@ Design:
 
 The bridge is intentionally minimal: no auth, no encryption — it runs
 as a child process of OpenClaw on the same machine as the user.
-It does not expose a TCP/HTTP or remote multi-tenant transport.
+It does not listen on TCP. A remote backend can make outbound HTTP MCP calls
+using a private space credential. Only local backends index host files.
 """
 
 from __future__ import annotations

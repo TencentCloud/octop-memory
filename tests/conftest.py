@@ -15,6 +15,19 @@ if TYPE_CHECKING:
     from octop_memory import Memory
 
 
+@pytest.fixture
+def deterministic_recall(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep real database reads in content tests, independent of worker scheduling."""
+    from octop_memory.pipeline.recall import multi_source, timeout
+
+    # Probes use a short stopwatch and a separate SQL worker deadline. Run both
+    # the initial search and the live-origin recheck inline. Tests that need a
+    # timeout inject it at the relevant probe.
+    monkeypatch.setattr(timeout.Stopwatch, "elapsed_ms", property(lambda _: 0))
+    for module in (multi_source, timeout):
+        monkeypatch.setattr(module, "with_deadline", lambda search, **_: search())
+
+
 @pytest.fixture(scope="session")
 def postgres_dsn() -> str:
     psycopg = pytest.importorskip("psycopg")

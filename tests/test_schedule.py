@@ -19,6 +19,8 @@ from octop_memory.pipeline.recall.schedule import (
 )
 from octop_memory.types import AtomCard, Entity
 
+pytestmark = pytest.mark.usefixtures("deterministic_recall")
+
 LOCAL = timezone(timedelta(hours=8))
 SUNDAY = datetime(2026, 3, 8, 23, 59, tzinfo=LOCAL)
 MONDAY = SUNDAY + timedelta(minutes=1)

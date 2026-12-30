@@ -8,6 +8,8 @@
 
 ### 新增
 
+- 可用 `octop-memory adapters` 查看全部十个宿主适配器。CodeBuddy CLI 和 Wally 新增自动召回、回合采集与服务端提取。新装 Antigravity 默认启用原生钩子，之前仅配置 MCP 的用户保留原设置。
+- Hermes 和 OpenClaw 可通过 `--url` 共用 HTTP MCP 记忆空间，通过 `--local` 切回本地。新装默认使用本地库，切换模式不会迁移历史数据。
 - [#148](https://github.com/TencentCloud/octop-memory/pull/148) 新增只读冲突检查命令 `entity dream --review-conflicts`。启用托管向量后，可打开 `embedding.prompt_fallback_only`，仅在自动召回完成关键词检索、没有可用结果且还有剩余时间时查询向量。主动搜索保持原有行为。
 - 仅检索 Atom 时可选用 `embedding.contextual_query` 和本地 ONNX `embedding.reranker`。两项均默认关闭，复用现有向量索引。本地 ONNX 另可选择 `pooling="cls"` 并重建独立索引，默认仍用掩码均值。
 - 人物统一为 Person，单独标记账号本人。主题可跨主体关联多条事实。升级保留旧 User 输入、原有 ID、原文和 v1 备份。已标记的其他参与者不进入本人日记，账户归属冲突进入待审。

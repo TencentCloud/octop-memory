@@ -6,6 +6,30 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Shared native-host memory (unreleased).** ⚠️ Recall/write path change.
+Antigravity previously registered only MCP tools. Hermes and OpenClaw used independent
+stores. Antigravity now includes turn hooks on first install. Both native plugins
+support an explicit HTTP MCP backend via `adapters/remote.py`. Old modes and data
+remain in place. Tested mode changes, isolation, duplicate receipts, failures and
+cross-host recall after independent review with SQLite and PostgreSQL. The local
+fixtures used a simulated model, Hermes' real provider base, an OpenClaw registration
+harness with the compiled plugin, and installed Antigravity hooks with synthetic events.
+Antigravity CLI loaded global registrations. Check real app conversations, project
+trust, production latency and Windows separately. See TEST_MATRIX and KNOWN_RISKS.
+
+**Unified host adapters (unreleased).** Expose discovery, installation and native
+diagnostics through the main CLI while preserving the independent packages, script
+renderers, menu numbers, project scope, credentials, session identity and review policy.
+Host manifests live under `plugins/<host>/`. Check direct wheels and sdist rebuilds
+against legacy installs. See PROJECT_MAP and TEST_MATRIX for the compatibility contract.
+
+**CodeBuddy CLI and Wally Harness (unreleased).** ⚠️ Recall/write path change.
+[CodeBuddy](../../plugins/harness/README.md#codebuddy-cli) and [Wally Open](../../plugins/wally/README.md)
+now follow Codex server mode. Local tests with a simulated model covered extraction,
+separate review and cross-client recall on SQLite and PostgreSQL MCP. Wally Open
+`8567ac1` used SQLite. Recheck Wally internals, CLI versions and real model behavior
+before rollout. No change to Wally sources, normal API chat or approval permissions.
+
 **[Selective writing, retrieval and review #148](https://github.com/TencentCloud/octop-memory/pull/148) (unreleased).** ⚠️ Recall/write path change.
 Extractor v3.1 checks individual claims in one pass. Capture, promotion, page regeneration
 and retrieval share evidence restrictions. Automatic recall uses eligible Atoms, honors
