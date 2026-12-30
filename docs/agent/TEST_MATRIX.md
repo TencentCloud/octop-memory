@@ -100,6 +100,43 @@ Codex delegated review is covered by `test_delegated_codex_review_only_reads_the
 The manual-document session-context duplicate test, `TestLexicalFieldRecall`, and `TestRecallAdmission` run real backend reads with
 a fixed elapsed clock and synchronous source calls to verify lexical semantics independently of machine load. The timeout cases in `tests/test_recall_router_cache_timeout.py` exercise real deadlines.
 
+## Selective writing and scoped recall (unreleased)
+
+Use a dedicated `TEST_POSTGRES_DSN` and confirm that the PostgreSQL parameters ran.
+These focused checks exercise the library. Test host forwarding and replay separately.
+
+```bash
+uv run pytest -q -rs tests/test_capture_short_replies.py tests/test_capture_restrictions.py \
+  tests/test_selective_extractor.py tests/test_extractor_prompts.py tests/test_extraction_rules.py \
+  tests/test_fact_receipts.py tests/test_fact_coexistence.py \
+  tests/test_conflict_review.py tests/test_conflict_review_cli.py
+uv run pytest -q -rs tests/test_withdrawal_selectors.py tests/test_scoped_withdrawals.py \
+  tests/test_withdrawn_gc.py tests/test_withdrawn_maintenance.py tests/test_withdrawn_migration.py
+uv run pytest -q -rs tests/test_employment.py tests/test_role_versions.py tests/test_schedule.py \
+  tests/test_permission_focus.py tests/test_prompt_boundaries.py tests/test_unassigned_recall.py \
+  tests/test_exact_object_scope.py tests/test_relation_evidence.py tests/test_evidence_coverage.py
+```
+
+- Compare a grounded reply with chatter, interrupted turns and a stricter capture minimum.
+  Check mixed batches, cursor retry, receipt extension and stale approvals. Inspect conflict
+  results for IDs and codes only. Confirm no decision, journal or model call during inspection.
+- Compare a literal first-person typo correction with an ordinary change, a different
+  session, multiple sources, manual approval and Codex. Verify the original event exclusion,
+  separate corrected preference and unchanged administrative history.
+- Withdraw a secondary citation during inference. Repeat after raw purge, Atom cleanup,
+  restart and protected import. Check old paths, page regeneration, roll-ups and replayable
+  IDs. Corrupt a policy record and verify rollback. Keep a second owner as a negative control.
+- Test both sides of an effective date and a one-week exception. Pair public and private
+  requests, opposing permissions and near-identical project identifiers. Verify both
+  retained and added evidence after a timeout or retirement. Count complete answers
+  separately from source hits.
+- Run `uv run --extra chroma pytest tests/test_managed_embeddings.py -q -rs`.
+  Reopen the same collection with `embedding.prompt_fallback_only` omitted, false and
+  true. Reject non-booleans. Count query calls on an eligible lexical hit, a complete
+  miss, an excluded hit and a timeout. Confirm the shared deadline, unchanged explicit
+  MCP and multi-source behavior and unchanged index identity. Measure startup and write
+  costs separately from prompt latency.
+
 ## PostgreSQL and real host environments
 
 SQLite/PostgreSQL are production backends. Public I/O, persistence orchestration, contracts, schema, transactions,

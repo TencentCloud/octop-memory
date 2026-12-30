@@ -6,6 +6,15 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Selective writing, retrieval and review (local review, unreleased).** ⚠️ Recall/write path change.
+Extractor v3.1 checks individual claims in one pass. Capture, promotion, page regeneration
+and retrieval share evidence restrictions. Automatic recall uses eligible Atoms, honors
+speaker and date boundaries, and optionally queries vectors after a lexical miss.
+Conflict inspection is advisory. See PROJECT_MAP and TEST_MATRIX for the entry points.
+Validated on both backends, with local vector retrieval and paired historical snapshots.
+Replayed evidence coverage is distinct from answer quality. Recheck host identity,
+approvals and live extraction before rollout. No historical decisions were backfilled.
+
 **[Model-guided single-user memory, PR #140](https://github.com/TencentCloud/octop-memory/pull/140) (unreleased).** ⚠️ Recall/write path change.
 Candidate v3.0 and host-facts/v2 share property labels and repeat checks in `domain/proposals.py`.
 The extractor and one optional relation verdict handle semantics. An unconfirmed match cannot

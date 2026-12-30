@@ -1,4 +1,4 @@
-"""Fill unused slots for a two-part question about a named subject's contact."""
+"""Fill unused slots for a question about a named subject's contact."""
 
 from __future__ import annotations
 
@@ -64,6 +64,168 @@ _ASSIGNMENT = re.compile(
     r"(?:\s+(?:prepares?|arranges?|handles?|organizes?|organises?|coordinates?|leads?|manages?|"
     r"oversees?|runs?|is (?:responsible for|in charge of))\b|负责|办理|管理|组织|安排|协调|统筹|主持)"
 )
+_OTHER_HOLDER = re.compile(
+    r"\b(?:friend|colleague|coworker|assistant|boss|brother|sister|partner|someone|other|former|previous)\b"
+    r"|[他她]的|同事|朋友|家人|老板|助理|前任|原先|原来|曾经|以前|此前|之前|上次|其他|另一个",
+    re.I,
+)
+_PREFERENCE = r"(?:want|prefer|accept|require|need|request|use)"
+_ITEM_ACTION = r"(?:领[取用走]|借[走用]|收[到取]|使用|采购|提交|保管|管理|登记|维护|申请)"
+_ROUTINE = re.compile(
+    r"(?:通常|一般|只|仅)?(?:在|于)?(?:每?(?:(?:周|星期)[一二三四五六日天末]|工作日)|每天)"
+    r"(?:早上|上午|中午|下午|傍晚|晚上)?(?:\d{1,2}(?:点|:\d{2}))?([㐀-鿿]{3,24})"
+)
+
+
+def _role_question(original: str, topic: str, assertion: str) -> tuple[str, str, str] | None:
+    """Read the role, follow-up and holder from an explicit project assignment.
+
+    A literal match to a displayed role or action can stand in for
+    "who ..., and what do they ...". Keep the complete object and project.
+    """
+    if (
+        len(original) != len(topic)
+        or not _FOLLOW.search(topic)
+        or not _safe_clause(assertion)
+        or _OTHER.search(topic)
+        or _OTHER_HOLDER.search(topic)
+        or _INDIRECT.search(topic)
+        or _UNCERTAIN.search(topic.rstrip("?？ "))
+    ):
+        return None
+    masked = [i for i, char in enumerate(original) if char != topic[i]]
+    if not masked or topic[masked[0] : masked[-1] + 1].strip():
+        return None
+    project = re.escape(original[masked[0] : masked[-1] + 1])
+    body = normalize_alias(assertion).rstrip(".。!\uff01 ")
+    relation = rf"(?:at|of|on|for) {project}"
+    title = r"([a-z-]+(?: [a-z-]+){0,2})"
+    subject = ""
+    if "的人" in original or "the person who " in original:
+        action = _ASSIGNMENT.search(body)
+        if not action or not action.start():
+            return None
+        person = body[: action.start()].strip()
+        predicate = body[action.start() :].strip()
+        if "的人" in original:
+            request = re.fullmatch(rf"(?:请问)?{re.escape(predicate)}的人(.+)", original)
+            item = re.fullmatch(rf"[㐀-鿿]{{2}}{project}的([㐀-鿿]{{2,16}})", predicate)
+            return (item[1], request[1].rstrip("?？ "), person) if request and item else None
+        task = re.fullmatch(rf"([a-z-]+(?: [a-z-]+){{1,5}}) {relation}", predicate)
+        if not task:
+            return None
+        subject, role = f"the person who {re.escape(predicate)}", task[1]
+    elif label := re.fullmatch(rf"{project}\s*的([㐀-鿿]{{2,10}}?)\s*(?:是|为)\s*(.+)", body):
+        request = re.fullmatch(rf"(?:请问)?{project}\s*(?:的|那位|这位)\s*{label[1]}(.+)", original)
+        if request and _FOLLOW.search(request[1]):
+            detail = request[1].rstrip("?？ ")
+            if repeat := re.search(r"这位([㐀-鿿]{2,10})$", detail):
+                if not label[1].endswith(repeat[1]):
+                    return None
+                detail = detail[: repeat.start()]
+            return label[1], detail, label[2]
+        return None
+    elif " is " not in body:
+        return None
+    elif label := re.fullmatch(rf"(?:the )?{title} {relation} is (.+)", body):
+        role, person = label.groups()
+    elif label := re.fullmatch(rf"(.+) is the {title} {relation}", body):
+        person, role = label.groups()
+    elif label := re.fullmatch(rf"{project}['\u2019]s {title} is (.+)", body):
+        role, person = label.groups()
+    else:
+        return None
+    if not subject:
+        subject = rf"(?:the {role} {relation}|{project}['\u2019]s {role})"
+    request = re.fullmatch(
+        rf"((?:what|which) (?:file |document )?(?:format|file type) does) {subject} "
+        rf"({_PREFERENCE}(?: for)? (?:the |an? )?[a-z-]+(?: [a-z-]+){{0,4}})\??",
+        original,
+    )
+    if request:
+        return role, f"{request[1]} {request[2]}", person
+    request = re.fullmatch(rf"(?:what|which) is the ([a-z-]+(?: [a-z-]+){{1,4}}) (?:of|for) {subject}\??", original)
+    if request:
+        return role, request[1], person
+    return None
+
+
+def _role_field(request: str, text: str, name: str) -> bool:
+    """Require a direct match between the field asked for and the named person's assertion."""
+    body = normalize_alias(text).rstrip(".。!\uff01 ")
+    if (
+        not body.startswith(name)
+        or _OTHER_HOLDER.search(body)
+        or re.search(r"[,，]|密码|口令|密钥|\b(?:password|passcode|token|secret)\b", body)
+    ):
+        return False
+    detail = body[len(name) :].strip()
+    if detail.startswith(("'s ", "\u2019s ")):
+        field = re.fullmatch(rf"['\u2019]s {re.escape(request)} is ([\w-]+(?: [\w-]+){{0,2}})", detail)
+        return bool(field and not re.search(r"\b(?:for|at|on|to|in|from)\b", field[1]))
+    # A shared file type or a substring of another project's deliverable
+    # does not bind a preference to the requested object.
+    if ask := re.search(rf" does {_PREFERENCE}(?: for)? (?:the |an? )?(.+)$", request):
+        answer = re.fullmatch(
+            rf"(?:now |usually |only )?{_PREFERENCE}s (?:the |an? )?{re.escape(ask[1])} "
+            r"(?:as|in) (?:an? )?([a-z]+)(?: only| format)?",
+            detail,
+        )
+        return bool(answer and supports_requested_format(request, answer[1]))
+    if "格式" in request:
+        ask = re.fullmatch(r"(?:要求|希望|需要|偏好)([㐀-鿿]{2,16}?)(?:用|是)什么格式", request)
+        answer = re.fullmatch(
+            r"(?:要求|希望|需要|偏好)(?:把)?([㐀-鿿]{2,16}?)(?:使用|用|保存为|保存成|采用)\s*([a-z㐀-鿿]{2,8})", detail
+        )
+        return bool(ask and answer and ask[1] == answer[1] and supports_requested_format(request, answer[2]))
+    # A possessive is safe only when the immediately attached field is
+    # requested. In particular, reject a second owner before that field.
+    field = re.fullmatch(rf"({_ITEM_ACTION})?的([㐀-鿿]{{3,16}}?)(?:是|为)\s*([^的]{{1,24}})", detail)
+    if field:
+        action, label = field[1], field[2]
+        if "的" in label:
+            return False
+        if action:
+            item = re.fullmatch(rf"({_ITEM_ACTION})的(.+)", request)
+            if not item or not item[1].startswith(action[0]):
+                return False
+            request = item[2]
+        if re.fullmatch(rf"的?{label}是?(?:什么|多少|哪一?个|几号)", request):
+            return True
+        subject, prop = label[:-2], label[-2:]
+        if len(subject) < 3:
+            return False
+        if prop == "编号" and re.fullmatch(rf"的?{subject}是?(?:哪一?号|几号)", request):
+            return True
+        location = rf"在{subject}[里上中]?又?(?:该|要|应该)?"
+        if re.fullmatch(rf"{location}(?:使用|用)(?:哪一?个|什么){prop}", request):
+            return True
+        if prop in {"昵称", "称呼", "名字", "呼号", "代号"} and re.fullmatch(rf"{location}怎么(?:叫|喊|称呼)", request):
+            return True
+    routine = _ROUTINE.fullmatch(detail)
+    when = re.fullmatch(r"(?:通常|一般)?(?:什么时候|何时|几点|哪天|什么时间)(?:会|才)?(.+)", request)
+    if routine and when:
+        action = routine[1]
+        # A short spoken verb may retain just the first character of a
+        # compound verb. Keep the remainder of the object literal.
+        return action == when[1] or (
+            action.startswith(("接听", "接收", "收取", "发送", "寄送", "领取", "查看"))
+            and action[0] + action[2:] == when[1]
+        )
+    return False
+
+
+def _unambiguous_details(hits: list[RerankCandidate], owner: str, holder: str, request: str) -> list[RerankCandidate]:
+    """Two active answers to one field cannot be resolved by taking the first hit."""
+    eligible = [hit for hit in hits if hit.entity_id == owner and _safe_clause(hit.text)]
+    accepted: set[str] = set()
+    for clause in re.split("[,，、]", request, maxsplit=2):
+        matches = [hit for hit in eligible if _role_field(clause.strip(), hit.text, holder)]
+        if len(matches) != 1:
+            # Do not carry an implied subject beyond an unresolved clause.
+            break
+        accepted.add(matches[0].source_id)
+    return [hit for hit in eligible if hit.source_id in accepted]
 
 
 def _direct_assignment(text: str, name: str, anchor: str) -> bool:
@@ -120,18 +282,50 @@ _WEAK = frozenset(
 )
 
 
-def _supports(terms: set[str], text: str) -> bool:
-    """Require a phrase or two words, never a lone generic field label."""
-    if (
+def _safe_clause(text: str) -> bool:
+    return not (
         len(text) > 1024
         or _CONTACT.search(text)
         or _UNCERTAIN.search(text)
         or _INDIRECT.search(text)
         or _SENTENCE_BREAK.search(text.rstrip(".。!\uff01 "))
-    ):
+    )
+
+
+def _supports(terms: set[str], text: str) -> bool:
+    """Require a phrase or two words, never a lone generic field label."""
+    if not _safe_clause(text):
         return False
     matched = terms.intersection(tokenize_text(text)) - _WEAK
     return len(matched) >= 2 or any(re.fullmatch("[㐀-鿿]{2,}", term) for term in matched)
+
+
+def _question(parsed: ParsedQuery, selected: list[RankedSnippet]) -> tuple[str, str, str | None] | None:
+    """Split an explicit two-part question or bind a role to a single visible assignment."""
+    topic = parsed.topic or ""
+    who = _WHO.search(topic)
+    split = _SPLIT.search(topic, who.end()) if who else None
+    original = normalize_alias(parsed.text)
+    if not split or not _FOLLOW.search(topic, split.end()):
+        return _role_question(original, topic, selected[0].candidate.text) if len(selected) == 1 else None
+    first, rest = topic[: split.start()], topic[split.end() :]
+    # The router masks names with spaces. The first clause must actually
+    # name the anchor. The second must not switch the subject back to it.
+    if (
+        len(original) != len(topic)
+        or original[: split.start()] == first
+        or original[split.end() :] != rest
+        or _INDIRECT.search(first)
+        or re.search(r"还有|同事|另外|由[^谁\s]|别人", first)
+        or (
+            re.search("[他她]|这位|这人|这个人|对方|此人", rest)
+            and not re.match(r"\s*(?:[他她](?:要求|需要|希望|想|要|用|偏好|喜欢)|这位|这人|这个人|对方|此人)", rest)
+        )
+        or _OTHER.search(rest)
+        or not _PERSON.search(rest)
+    ):
+        return None
+    return first, rest, None
 
 
 def complete_relation(
@@ -151,7 +345,6 @@ def complete_relation(
     manual_context: dict[str, str] | None,
 ) -> None:
     """Use visible assertions to follow one unambiguous link, never a whole profile."""
-    topic = parsed.topic or ""
     if (
         cap < 2
         or len(selected) >= limit
@@ -165,27 +358,12 @@ def complete_relation(
         or sw.expired
     ):
         return
-    who = _WHO.search(topic)
-    split = _SPLIT.search(topic, who.end()) if who else None
-    if not split or not _FOLLOW.search(topic, split.end()):
+    question = _question(parsed, selected)
+    if not question:
         return
-    first, rest = topic[: split.start()], topic[split.end() :]
-    # The router masks names with spaces. The first clause must actually
-    # name the anchor. The second must not switch the subject back to it.
-    original = normalize_alias(parsed.text)
-    if (
-        len(original) != len(topic)
-        or original[: split.start()] == first
-        or original[split.end() :] != rest
-        or _INDIRECT.search(first)
-        or re.search(r"还有|同事|另外|由[^谁\s]|别人", first)
-        or (
-            re.search("[他她]|这位|这人|这个人|对方|此人", rest)
-            and not re.match(r"\s*(?:[他她](?:要求|需要|希望|想|要|用|偏好|喜欢)|这位|这人|这个人|对方|此人)", rest)
-        )
-        or _OTHER.search(rest)
-        or not _PERSON.search(rest)
-    ):
+    first, rest, holder = question
+    if holder and scope.routed_handles:
+        # A project identifier cannot become a scope grant for its contact.
         return
     first_terms = set(topic_terms(replace(parsed, topic=first)))
     detail_terms = set(topic_terms(replace(parsed, topic=rest)))
@@ -238,7 +416,7 @@ def complete_relation(
         if (
             seed.entity_id not in (anchor, owner)
             or as_utc(seed.occurred_at) > now
-            or not _supports(first_terms, seed.text)
+            or (not holder and not _supports(first_terms, seed.text))
             or _WHO.search(seed.text)
         ):
             continue
@@ -246,11 +424,11 @@ def complete_relation(
         if (
             ambiguous
             or names.keys() != {anchor, owner}
-            or not _direct_assignment(seed.text, names[owner], names[anchor])
+            or (names[owner] != holder if holder else not _direct_assignment(seed.text, names[owner], names[anchor]))
             or not _requested_object(first, seed.text)
         ):
             continue
-        if seed.entity_id == anchor:
+        if holder or seed.entity_id == anchor:
             project = memory.get_entity(anchor)
             if len(seeds) != 1 or not project or project.entity_type != "Project":
                 continue
@@ -269,7 +447,10 @@ def complete_relation(
         detail_terms.difference_update(tokenize_text(hit.text))
     if not detail_terms:
         return
-    hits = probe(rest, owner)
+    # Ranking and the initial cap can hide another assignment. Require
+    # the role probe to agree, then recheck the seed even on disagreement.
+    unique = not holder or [c.source_id for c in probe(first, anchor)] == [bridge.source_id]
+    hits = probe(rest, owner) if unique else []
     if sw.incomplete:
         # The FTS reader may still hold the connection. Let the caller
         # revalidate the original selection under the remaining deadline.
@@ -277,6 +458,8 @@ def complete_relation(
     names, _, ambiguous, _ = resolve_mentions(memory, bridge.text)
     if ambiguous or names.keys() != {anchor, owner} or sw.expired:
         hits = []
+    elif holder:
+        hits = _unambiguous_details(hits, owner, holder, rest)
     pending: list[RerankCandidate] = []
     for hit in hits:
         if (
@@ -297,7 +480,9 @@ def complete_relation(
         # possessive may introduce someone else's request.
         name = targets[owner]
         prefix = re.escape(name) + (r"(?![a-z0-9_]|['\u2019.-]\w)" if name.isascii() else "(?!的)")
-        if not re.match(prefix, normalize_alias(hit.text)):
+        if holder and name != holder:
+            continue
+        if not holder and not re.match(prefix, normalize_alias(hit.text)):
             continue
         additions = [hit] if selected or pending else [bridge, hit]
         if not budget.try_charge("atom", sum(estimate_tokens(c.text.strip()) for c in additions)):

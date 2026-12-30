@@ -15,6 +15,8 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | Cross-encoder | Optional local classifier that reads the query and one eligible Atom assertion together and scores relevance. It has no authority to admit a fact or validate its truth. |
 | Evidence continuation | A bounded Atom lookup for the second part of a question, following a visible relationship to one person. |
 | Candidate / L1 | Extraction result awaiting review/promotion, with evidence references |
+| `basis` / `retention` | Unreleased Candidate labels for how a claim is supported and how long it applies. A dated event alone cannot set a lasting preference. |
+| Proposal receipt | Ordered references to facts already processed for a caller and turn. An eligible supplement adds a distinct property without reconsidering earlier decisions. |
 | Proposal relation | The model's suggested relationship to prior evidence. `new`, `repeat`, `change`, `conflict` and `exception` distinguish independent, repeated, corrected, unresolved and temporary claims. Only a reviewer can approve a replacement. |
 | Property key | Normalized `scope` and `aspect` within a resolved entity. Optional for older Candidates. A topic groups related facts independently. |
 | Evidence review | A `needs_review` Candidate with an `evidence review:` reason. A source check failed or the model deferred. Age alone cannot promote it. |
@@ -23,6 +25,7 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | Episode / L2.5 | Event memory; absolute times use aware UTC |
 | Entity / EntityPage / L3 | Entity anchor / versioned, regenerable consolidated page |
 | Person | A human subject, identified by entity ID. `is_owner` marks the account in this namespace. Legacy User decodes to an owner Person. A speaker is the author of a raw event. |
+| Role end date | First day on which an earlier employment term no longer applies. Independent of speaker roles and host permissions. |
 | Topic | A normalized label linked to Atoms across subjects. Page keywords and diary labels do not create these links. |
 | journal / L4 | Business decisions and selected lifecycle records; not a log of every SQL operation |
 | root / branch / leaf | Organization-tree levels; leaves reference facts through atom_id |
@@ -39,7 +42,8 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | retention / vacuum | Deleting history according to retention rules / maintaining physical storage space; not interchangeable |
 | Entity dreaming | Bounded background review of active atoms, ownership evidence and possible aliases. Findings live in the decision journal under `entity_review`. |
 | Evidence corpus | Explicit search of eligible dialogue quotations, carrying speaker and path. A hit signals retrieval, not endorsement. |
-| Withdrawal receipt | Scoped statement hash and user control time for excluding exact earlier evidence. Raw events are retained. |
+| Withdrawal receipt | Opaque, scoped record of a statement or field restriction. A cutoff excludes earlier evidence. A persistent stop also covers new statements until resumed. |
+| Protected migration | Unreleased JSONL v2 stream carrying validated retention records with the selected source tables. The portable package can contain this stream. |
 | Thread focus | Recently resolved entities for one conversation. A recognized switch clears old focus and a tie cannot resolve a bare pronoun. |
 | Verified participant | Host-provided entity ID that can narrow an explicit name collision in the current namespace. It grants no access rights. |
 | VectorIndex | Optional retrieval augmentation; does not replace the relational backend |

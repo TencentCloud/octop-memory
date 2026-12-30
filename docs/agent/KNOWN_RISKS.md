@@ -5,6 +5,15 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Writes, extraction, and review
 
+- **Unreleased.** A short answer may depend on a skipped question or an unverified
+  speaker. Preserve the source turn and test across capture deliveries. The default
+  exception disappears when the host explicitly passes a minimum. A conflict review
+  can abstain on incomplete evidence or a wide entity. It never repairs old decisions.
+  Opening the CLI can still initialize or migrate the configured database.
+- An approved employment transition needs a unique, verified earlier term and an
+  explicit effective day. A correction, a participant's statement or an unsupported
+  date may need ordinary review. Test withdrawals separately from end dates. A
+  missing successor can leave the current title unknown.
 - A valid citation does not prove entailment. If the extractor confidently reverses a preference,
   drops a condition or swaps two values, ordinary promotion can still succeed. Single typed values
   can describe different attributes. Inspect the source before approval. No retroactive audit runs.
@@ -57,6 +66,12 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Storage and maintenance
 
+- **Unreleased.** A legacy page can lose its supporting rows during cleanup. Regenerate
+  dirty summaries and pages with more than 500 possible contributors before relying on
+  them. A source list above 16 KiB at generation falls back to the legacy check.
+  A source list with a mismatched generation is withheld. Regenerate such pages
+  with the current writer before purging old Atoms. Archived pages,
+  previously written digest files and manual notes can still contain old material.
 - Shared PG pool budgets apply only within one process and connection configuration. Reserve additional server capacity for
   other processes, configurations, and host control-plane connections. Long transactions occupy the business pool;
   saturation waits for a bounded time, then errors rather than growing indefinitely. CI/release uses dedicated PG;
@@ -120,6 +135,14 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Retrieval quality and validation
 
+- **Unreleased.** The permission and public-output filters recognize specific patterns.
+  They cannot authorize publication or enforce destination access. A replayable Atom ID
+  certifies neither the saved text nor the current audience. Recheck the original
+  message and omit a combined snapshot if any supporting ID is unavailable.
+- With `embedding.prompt_fallback_only`, even a weak eligible lexical hit suppresses
+  the semantic pass. A miss leaves less time for vectors. Measure missed supporting
+  evidence and unsupported answers alongside query counts and latency. A successful
+  lookup can still omit a second fact beyond the ranked window.
 - A vector window can still fill with withdrawn or out-of-scope neighbors. A shared session
   can contain unrelated topics. Neither lexical agreement nor a high local pair score proves
   answerability. Test unrelated follow-ups and distinct owners sharing a session. Review lost
@@ -235,6 +258,12 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
   Vector-client exceptions absent from `vector_errors()` are not swallowed. See ADR-038.
 
 ## Existing installation migration
+
+- **Unreleased.** Protected JSONL v2 requires compatible readers, including for
+  `.hmpkg` adoption. Preserve the host and source tables. A checksum detects damage
+  but cannot authenticate a sender. Discard an export if policy changed while writing.
+  A legacy stream cannot recover controls or links already lost before export. Test
+  the destination's stricter restrictions and replay of old paths before cutover.
 
 Source uses current distribution/plugin names, environment variables, default directories, and PG schema.
 Existing installations do not migrate automatically. Follow the

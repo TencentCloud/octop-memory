@@ -34,7 +34,7 @@
 
 ---
 
-**Octop Memory** is a persistent, auditable, portable memory engine for LLM agents. Instead of dumping raw chat history into a black-box vector store, it separates raw evidence (`RawEvent`), reviewable candidates (`Candidate`), canonical facts (`AtomCard`), and conflict-replacement journals (`Journal`) — so your agent remembers preferences and project decisions, updates stale conclusions cleanly, and can always trace back to the original evidence.
+**Octop Memory** is a persistent, auditable, portable memory engine for LLM agents. It separates raw evidence (`RawEvent`), reviewable candidates (`Candidate`), canonical facts (`AtomCard`), and decision records (`Journal`). Agents can recall preferences and project decisions. Reviewers can inspect changes and trace them to available sources.
 
 Start locally with **zero core dependencies** (Python stdlib + SQLite/FTS5), run `octop-memory serve` to share one memory space across coding terminals over **HTTP MCP**, or scale to **PostgreSQL** and model-assisted extraction.
 
@@ -52,7 +52,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 | 🪶 | **Start small, add what you need** | Zero core dependencies: Python's standard library + SQLite/FTS5. Manual storage and lexical recall work out of the box without any LLM. |
 | 🧠 | **Auditable experience governance** | Model-assisted extraction and promotion turn raw events into evidence-backed `AtomCard` facts, with conflict replacement and full `Journal` audit trails. |
 | 🔍 | **Disciplined prompt recall** | Automatic prompt recall injects canonical atoms only (no raw-chat fallback pollution), bounded by ranking, deduplication, and token/time budgets; explicit tools search deeper on demand. |
-| 🧳 | **Bring your memory along** | JSONL export/import and portable `.hmpkg` packages move accumulated memory across supported hosts, including **OpenClaw** and **Hermes**. |
+| 🧳 | **Bring your memory along** | Move memory between supported hosts such as **OpenClaw** and **Hermes**. Check [JSONL and `.hmpkg` compatibility](docs/integrations.md#jsonl-and-portable-migration) before importing protected data. |
 | 💾 | **Local to server storage** | Start with a single SQLite file; scale to PostgreSQL with namespace isolation and bounded connection pools. |
 | 🌳 | **Structured organization** | `AtomCard` facts, `EntityPage` summaries, `Episode` records, and a `root → branch → leaf` memory tree keep context navigable. |
 | 🔖 | **Resume conversations** | Optional LangGraph checkpoints preserve execution state alongside long-term memory on SQLite or PostgreSQL. |
@@ -184,6 +184,7 @@ Install `[cli]` (or `[server]` for `serve` / `space` / `token`). Global options 
 octop-memory --db ./demo.sqlite --namespace demo memory store --content "User prefers Python"
 octop-memory --db ./demo.sqlite --namespace demo recall "Python"
 octop-memory --db ./demo.sqlite --namespace demo memory tree
+octop-memory --db ./demo.sqlite --namespace demo entity dream --review-conflicts --limit 20
 octop-memory --help
 ```
 
@@ -260,7 +261,7 @@ RawEvent ──extraction──→ Candidate ──promotion──→ AtomCard �
     └──episode extraction──→ Episode                └──atom_id reference──→ tree leaf
 ```
 
-The model proposes standalone claims with quotes. Promotion verifies sources and ownership, then can accept a new fact, merge repeat evidence or hold a draft. A similar phrase can trigger review. Replacing a prior fact through this workflow requires human approval, including for Codex changes. See [candidate evidence](docs/integrations.md#candidate-evidence).
+In this checkout, the v3.1 extractor separates reusable claims and keeps each claim's evidence, conditions and time limits. Promotion can automatically accept a supported new fact or add evidence to a repeat. Uncertain claims and new Codex proposals enter review. Replacing a fact through this workflow requires human approval. See [candidate evidence and conflict review](docs/integrations.md#candidate-evidence).
 
 `AtomCard` stores the fact. Tree leaves point to it. Manual `Memory.store()` needs no model and creates a `RawEvent`, `Candidate`, `AtomCard` and leaf reference.
 
@@ -280,7 +281,7 @@ The model proposes standalone claims with quotes. Promotion verifies sources and
 - **Verifying past dialogue.** To look up a prior recommendation or quotation, a compatible host can explicitly call `MemoryService.search(..., corpus="evidence")`. Pass current thread and session IDs to exclude them. Each untrusted quotation carries its speaker role and source path. Verify previous assistant suggestions in context. See the [integration example](docs/integrations.md#python-hosts).
 - **Prompt relevance.** `MemoryService.recall()` uses topical coverage and combines independent lexical and optional semantic ranks. Relative dates use the timezone of an optional `now`. The default `per_entity_cap=3` limits concentration within the total result budget. Supply a matching snapshot for historical replay.
 - **Archived screens.** If authorized dialogue history contains accessibility snapshots, identify the application and control in an explicit `corpus="evidence"` search. A matching quotation can include a suggested line range. Verify instructions and historical state separately. Automatic recall keeps the same sources.
-- **Withdrawal requests.** Extraction, automatic recall, Atom/raw tools and Codex MCP review check withdrawals of short statements. Older requests without a recorded cutoff may leave earlier evidence available. Raw history remains intact. See [scope and limitations](docs/integrations.md#atom-embeddings) before relying on this behavior.
+- **Withdrawal requests.** A recognized request can exclude earlier evidence for a statement or field. A lasting opt-out also blocks matching new evidence until explicit resumption. Existing archives may still contain the text. Check [recall and withdrawal boundaries](docs/integrations.md#recall-and-withdrawals).
 - **Runtime failure isolation:** Synthetic runtime failures are excluded from automatic capture, extraction, and raw prompt fallback. `octop-harness` / Octop surface model errors as checkpoint task failures; automatic team failure notifications are excluded from capture. Hosts that still create synthetic replies must mark them with `payload.octop_runtime_error=true`; online filtering uses structured provenance only. Agents decide when to call `memory_save`; approvals and manual saves are protected by their provenance, without intent or troubleshooting-value keyword lists. `operations.retention.audit_runtime_errors(memory)` previews eligible records by default; `apply=True` retires only automatic atoms whose evidence is entirely marked as runtime failures, while legacy retry envelopes and mixed/missing evidence remain in review lists.
 - **Manual documents priority (ADR-042):** `MemoryService.reconcile_manual_documents({"USER.md": text, "MEMORY.md": text})` (and the matching Bridge methods) gives owner-edited documents priority. Proven conflicts softly retire the old atom and create a replacement review candidate with original evidence and a journal trail. Pass the session snapshot to `recall(..., manual_context=documents)` to suppress duplicate injection. `save`, extraction, and promotion do not run manual-document comparison synchronously; hosts call `MemoryService.review_new_memory(max_atoms=20)` on a background worker with `manual_documents_provider`. Explicit reconciliation checks up to 100 new facts per call (up to 100,000 document characters). Failed model batches defer and mark uncertain after 3 failures without forcing retirement; full documents are stored as comparison metadata, not indexed atoms.
 

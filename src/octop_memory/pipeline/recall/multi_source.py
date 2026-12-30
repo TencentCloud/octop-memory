@@ -20,14 +20,16 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.datetime import as_utc
-from octop_memory.domain.identity import HUMAN_TYPES
+from octop_memory.domain.identity import HUMAN_TYPES, UNASSIGNED_ENTITY_ID
 from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import eligible_origins, is_runtime_error
 from octop_memory.domain.topics import topic_id
+from octop_memory.pipeline.page.regenerator import eligible_entity_page
 from octop_memory.pipeline.recall.aggregate import (
     AggregateQuery,
     aggregate_query,
@@ -36,9 +38,19 @@ from octop_memory.pipeline.recall.aggregate import (
     term_weight,
 )
 from octop_memory.pipeline.recall.fields import FieldLookup, field_lookup
+from octop_memory.pipeline.recall.focus import (
+    as_of_ids,
+    asks_for_improvement,
+    day_focus,
+    direct_preference,
+    personal_item,
+    requested_list,
+    supporting_feedback,
+)
 from octop_memory.pipeline.recall.names import project_hint
 from octop_memory.pipeline.recall.parser import ParsedQuery, reference_terms, references, tokenize_text, topic_terms
 from octop_memory.pipeline.recall.passage import excerpt, passage_pattern, personal_question
+from octop_memory.pipeline.recall.permissions import permission_ids
 from octop_memory.pipeline.recall.relevance import expanded_terms, matches_topic
 from octop_memory.pipeline.recall.rerank import (
     RerankCandidate,
@@ -66,6 +78,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from octop_memory.core import Memory
+    from octop_memory.pipeline.recall.schedule import ScheduleQuery
     from octop_memory.types import EntityPage
 
 _log = logging.getLogger(__name__)
@@ -88,6 +101,9 @@ def gather_candidates(
     raw_scope: frozenset[str] = frozenset(),
     ambiguous_names: tuple[str, ...] = (),
     report_clock: datetime | None = None,
+    role_lookup: tuple[str, datetime] | None = None,
+    schedule_lookup: tuple[ScheduleQuery, datetime] | None = None,
+    direct_save_at: datetime | None = None,
 ) -> list[RerankCandidate]:
     """Run each enabled source, collect ``RerankCandidate``s.
 
@@ -113,6 +129,13 @@ def gather_candidates(
     manual_policy = manual_recall_policy(memory)
     raw_seen_ids: set[str] = set(manual_policy.get("demoted_raw_ids", []))
     atom_candidates: dict[str, RerankCandidate] = {}
+    list_items = requested_list(parsed.text) if prompt_scope else None
+    item = personal_item(parsed.text) if prompt_scope and resolved_labels is not None else None
+    if item and item.topic != parsed.topic:
+        item = None  # A resolved project or explicit Topic retained its own route.
+    # The role and calendar readers already decide effective dates in
+    # local time. A second UTC text comparison can drop a valid first day.
+    update_day = day_focus(parsed, report_clock) if prompt_scope and not (role_lookup or schedule_lookup) else None
     refs = set(references(parsed.topic if parsed.topic is not None else parsed.text)) if prompt_scope is None else set()
     aggregate = None if refs else aggregate_query(parsed.text)
     query_terms = frozenset(tokenize_text(parsed.text)) if min_token_coverage > 0 else frozenset()
@@ -133,6 +156,8 @@ def gather_candidates(
     )
 
     def admit(candidate: RerankCandidate, *, semantic: bool = False) -> bool:
+        if list_items and not list_items.search(candidate.text):
+            return False
         # Search terms and the original quote can outlive a user correction.
         # Require the reference in the text the host will actually display.
         if aggregate and aggregate.unrelated_setting(candidate.text):
@@ -155,6 +180,10 @@ def gather_candidates(
         # entity IDs, so verify their topic membership against the live links.
         scoped = memory.atom_topic_names([a.id for a in atoms]) if topic_ids and (vector or len(topic_ids) > 1) else {}
         for idx, atom in enumerate(atoms):
+            if item:
+                label = (resolved_labels or {}).get(atom.entity_id, "我")
+                if not item.matches(atom.assertion, label):
+                    continue
             group = None
             if topic_ids:
                 if vector or len(topic_ids) > 1:
@@ -196,16 +225,95 @@ def gather_candidates(
         if source == "atom":
             atom_budget = min(DEFAULT_ATOM_BUDGET_MS, max(1, stopwatch.remaining_ms))
             try:
-                atoms = with_deadline(
-                    lambda: _gather_atoms(
+
+                def read_atoms() -> list[AtomCard]:
+                    if schedule_lookup is not None:
+                        from octop_memory.pipeline.recall.schedule import current_schedule
+
+                        if len(entity_anchor_ids) != 1:
+                            return []
+                        return current_schedule(
+                            memory,
+                            query=schedule_lookup[0],
+                            entity_id=entity_anchor_ids[0],
+                            at=schedule_lookup[1],
+                            limit=per_source_limit,
+                        )
+                    if role_lookup is not None:
+                        from octop_memory.pipeline.recall.employment import current_role
+
+                        if len(entity_anchor_ids) > 1:
+                            return []
+                        return current_role(
+                            memory,
+                            subject=role_lookup[0],
+                            entity_id=entity_anchor_ids[0] if entity_anchor_ids else None,
+                            at=role_lookup[1],
+                            limit=per_source_limit,
+                            direct_save=direct_save_at is not None,
+                        )
+                    if direct_save_at and not entity_anchor_ids:
+                        return direct_preference(memory, parsed, direct_save_at)
+                    gather = partial(
+                        _gather_atoms,
                         memory,
-                        parsed,
                         limit=per_source_limit,
                         anchor_ids=entity_anchor_ids,
                         topic_ids=topic_ids,
                         resolved_labels=resolved_labels,
                         prompt_scope=prompt_scope,
-                    ),
+                        local_only=direct_save_at is not None or item is not None,
+                    )
+                    window = parsed.time_window
+                    if update_day and window and prompt_scope:
+                        # Give same-day updates a chance before older, more
+                        # frequent expressions of a state fill the SQL pool.
+                        # An absent or withdrawn update must still permit
+                        # retrieval of an earlier, applicable fact.
+                        day = gather(replace(parsed, time_window=replace(window, start=update_day)))
+                    else:
+                        day = []
+                    hits = gather(parsed)
+                    if direct_save_at:
+                        return direct_preference(memory, parsed, direct_save_at, hits) or hits
+                    if day:
+                        hits = list({a.id: a for a in (*day, *hits)}.values())
+                        allowed_ids = as_of_ids(parsed, hits, update_day) if update_day else set()
+                        # Keep older entries available if a live-origin check
+                        # subsequently invalidates a prospective replacement.
+                        hits.sort(key=lambda a: a.id not in allowed_ids)
+                    if (
+                        prompt_scope
+                        and len(entity_anchor_ids) == 1
+                        and not topic_ids
+                        and not (prompt_scope.handles or prompt_scope.routed_handles)
+                        and (list_items or (hits and asks_for_improvement(parsed.text)))
+                    ):
+                        # Strong topic-specific words may be absent when a
+                        # user asks for a category or the benefit of a choice.
+                        # Probe only the resolved object, within the same
+                        # date, limit and deadline as ordinary lexical hits.
+                        local = memory.search_atom_terms(
+                            (),
+                            entity_ids=entity_anchor_ids,
+                            start=window.start if window else None,
+                            end=window.end if window else None,
+                            limit=per_source_limit,
+                        )
+                        if list_items:
+                            hits = list(
+                                {
+                                    a.id: a
+                                    for a in (*hits, *local)
+                                    if a.entity_id in entity_anchor_ids and list_items.search(a.assertion)
+                                }.values()
+                            )
+                        else:
+                            hits.extend(supporting_feedback(hits, local))
+                    return hits[:per_source_limit]
+
+                atoms = with_deadline(
+                    read_atoms,
                     stage="atom",
                     budget_ms=atom_budget,
                 )
@@ -300,6 +408,8 @@ def gather_candidates(
             continue
 
         if source == "vector":
+            if direct_save_at and any(c.entity_id == UNASSIGNED_ENTITY_ID for c in out):
+                continue
             # Vector semantic search (optional enhancement layer).
             # Requires Memory to be configured with vector_index and
             # embedding_provider.
@@ -307,13 +417,19 @@ def gather_candidates(
             vector_query = parsed
             context = None
             if managed and parsed.topic is not None:
-                required = identifiers(parsed.topic)
+                required = (
+                    prompt_scope.handles | prompt_scope.routed_handles
+                    if prompt_scope is not None
+                    else identifiers(parsed.topic)
+                )
                 if required and atom_candidates:
                     missing = required.copy()
                     allowed = checked_origins(memory, list(atom_candidates.values()))
                     for key, candidate in atom_candidates.items():
-                        if key in allowed and (prompt_scope is None or prompt_scope.permits(candidate.text)):
-                            missing.difference_update(identifiers(candidate.text))
+                        if key in allowed and (
+                            prompt_scope is None or prompt_scope.permits(candidate.text, scope_key=candidate.scope_key)
+                        ):
+                            missing.difference_update(identifiers(candidate.text, related=required))
                     if not missing:
                         # Exact handles are verified against the visible assertion.
                         # Never send a satisfied ID lookup to an embedding service.
@@ -405,7 +521,14 @@ def gather_candidates(
         anchor_ids=entity_anchor_ids,
         resolved_labels=resolved_labels,
     )
-    return _admit_atoms(out, prompt_scope, allowed, per_source_limit)
+    admitted = _admit_atoms(out, prompt_scope, allowed, per_source_limit)
+    if update_day:
+        ids = as_of_ids(parsed, [c.raw_payload for c in admitted if isinstance(c.raw_payload, AtomCard)], update_day)
+        admitted = [c for c in admitted if c.layer != "atom" or c.source_id in ids]
+    if prompt_scope is not None and admitted:
+        ids = permission_ids(parsed.text, [c.raw_payload for c in admitted if isinstance(c.raw_payload, AtomCard)])
+        admitted = [c for c in admitted if c.layer != "atom" or c.source_id in ids]
+    return admitted
 
 
 def checked_origins(
@@ -430,7 +553,19 @@ def checked_origins(
             and (a.id not in topics or any(topic_id(name) == topics[a.id] for name in links.get(a.id, ())))
         ]
         return scoped_origins(memory, atoms, parsed, anchor_ids, resolved_labels)
-    return eligible_origins(memory.backend, atoms)
+    return _query_origins(memory, atoms, parsed)
+
+
+def _query_origins(memory: Memory, atoms: list[AtomCard], parsed: ParsedQuery | None) -> dict[str, str | None]:
+    """A retired sibling's search phrases cannot retrieve a surviving statement."""
+
+    def relevant(atom: AtomCard) -> bool:
+        if parsed is None or not atom.search_terms:
+            return True
+        terms = topic_terms(parsed)
+        return not terms or matches_topic(atom, terms, visible_only=True)
+
+    return eligible_origins(memory.backend, atoms, permit_partial=relevant)
 
 
 def scoped_origins(
@@ -450,7 +585,7 @@ def scoped_origins(
         if lookup := field_lookup(topic, scoped=True):
             scoped = _scoped_atom_ids(memory, atoms, anchor_ids, lookup, resolved_labels)
             atoms = [a for a in atoms if a.id in scoped]
-    return eligible_origins(memory.backend, atoms)
+    return _query_origins(memory, atoms, parsed)
 
 
 def _admit_atoms(
@@ -467,7 +602,8 @@ def _admit_atoms(
     kept = [
         c
         for c in candidates
-        if c.layer != "atom" or (c.source_id in allowed and (scope is None or scope.permits(c.text)))
+        if c.layer != "atom"
+        or (c.source_id in allowed and (scope is None or scope.permits(c.text, scope_key=c.scope_key)))
     ]
     votes: list[tuple[int, RerankCandidate]] = []
     for c in kept:
@@ -510,6 +646,7 @@ def _gather_atoms(
     topic_ids: Sequence[str] = (),
     resolved_labels: Mapping[str, str] | None = None,
     prompt_scope: PromptScope | None = None,
+    local_only: bool = False,
 ) -> list[AtomCard]:
     """Score topical matches before truncating the entity and global pools."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
@@ -518,7 +655,7 @@ def _gather_atoms(
     subject = topic_terms(parsed)
     # A second owner can itself be the object of a relationship. Retain
     # names as lexical keys but require support beyond the Atom's own name.
-    relation = len(anchor_ids) > 1 and not lookup and bool(subject)
+    relation = not local_only and len(anchor_ids) > 1 and not lookup and bool(subject)
     terms = expanded_terms(topic_terms(replace(parsed, topic=None)) if relation else subject)
     if refs:
         terms = reference_terms(refs)
@@ -526,6 +663,28 @@ def _gather_atoms(
         terms = lookup.expand(topic, terms)
     start = parsed.time_window.start if parsed.time_window else None
     end = parsed.time_window.end if parsed.time_window else None
+    if (
+        prompt_scope
+        and (transfer := prompt_scope.current_transfer)
+        and len(anchor_ids) == 2
+        and anchor_ids[0] != anchor_ids[1]
+        and transfer.owner in anchor_ids
+        and not lookup
+        and not topic_ids
+    ):
+        # A current location and a previous ID can have no field words
+        # in common. Query only the two resolved records, in question
+        # order, and require independent field evidence on each side.
+        other = next(key for key in anchor_ids if key != transfer.owner)
+        sides = [
+            [
+                atom
+                for atom in memory.search_atom_terms((), entity_ids=(key,), start=start, end=end, limit=limit)
+                if prompt_scope.permits(atom.assertion, atom.entity_id)
+            ]
+            for key in (transfer.owner, other)
+        ]
+        return [atom for pair in zip_longest(*sides) for atom in pair if atom is not None][:limit]
     if not terms:
         if not anchor_ids and not topic_ids and not parsed.time_window:
             return []
@@ -546,7 +705,7 @@ def _gather_atoms(
             # A PostgreSQL lexeme can include adjacent Han and digits. When
             # the literal misses, allow the original CJK substring lookup.
             hits = fetch(identifier_terms(prompt_scope.handles))
-            if not re.search("[㐀-鿿]", topic) or any(prompt_scope.permits(a.assertion) for a in hits):
+            if not re.search("[㐀-鿿]", topic) or any(prompt_scope.permits(a.assertion, a.entity_id) for a in hits):
                 return hits
         hits = fetch(compact)
         # If a common field monopolizes the entire window and the requested
@@ -555,7 +714,7 @@ def _gather_atoms(
             prompt_scope
             and prompt_scope.products
             and len(hits) == limit
-            and not any(prompt_scope.permits(a.assertion) for a in hits)
+            and not any(prompt_scope.permits(a.assertion, a.entity_id) for a in hits)
         ):
             residual = tuple(t for t in subject if not any(t in name for name in prompt_scope.products))
             return [a for a in fetch(prompt_scope.products) if not residual or matches_topic(a, residual)]
@@ -566,6 +725,8 @@ def _gather_atoms(
     if not anchor_ids:
         return [atom for atom in search(()) if not lookup or lookup.evidence(atom.assertion)]
     local_hits = search(anchor_ids)
+    if local_only:
+        return [a for a in local_hits if not lookup or lookup.evidence(a.assertion)]
     # A common Han bigram can fill the local window before a more
     # specific reference on a different entity (e.g. its maintainer)
     # is seen. Probe the missing terms, not another full common window.
@@ -575,7 +736,7 @@ def _gather_atoms(
         and len(anchor_ids) == 1
         and not lookup
         and prompt_scope
-        and all(prompt_scope.permits(a.assertion) for a in local_hits)
+        and all(prompt_scope.permits(a.assertion, a.entity_id) for a in local_hits)
     ):
         covered = "\n".join(
             value for a in local_hits for value in (a.assertion, a.verbatim_quote, *a.search_terms)
@@ -971,7 +1132,7 @@ def _gather_page_headlines(
             continue
         seen.add(entity_id)
         try:
-            page = memory.get_entity_page(entity_id)
+            page = eligible_entity_page(memory, entity_id)
         except DRIVER_ERRORS as exc:
             _log.warning(
                 "recall page_headline fetch failed for entity %r: %s",

@@ -531,3 +531,63 @@ def test_prior_withdrawn_fact_is_hidden_during_query_and_backfill(setup_projecti
         assert seen == ["blue shuttle"]
     finally:
         mem.close()
+
+
+@pytest.mark.parametrize("setup_projection", ["sqlite", "postgres"], indirect=True)
+def test_optional_lexical_first_shares_deadline_and_preserves_explicit_search(setup_projection, monkeypatch):
+    from octop_memory.application.runtime import MemoryRuntime
+    from octop_memory.pipeline.recall import multi_source
+    from octop_memory.pipeline.recall.timeout import TimeoutExceededError
+
+    ns, backend, settings, config = setup_projection
+    config.update(provider="onnx")
+    provider = Mock(identity="pinned-local-model", vector_size=2)
+    provider.embed.side_effect = lambda body: [0.0, 1.0] if "cafeteria" in body else [1.0, 0.0]
+    provider.embed_query.return_value = [0.0, 1.0]
+    monkeypatch.setattr(onnx, "OnnxEmbeddingProvider", Mock(return_value=provider))
+    for invalid in (None, 1, "false"):
+        with pytest.raises(ValueError, match="prompt_fallback_only"):
+            Memory(ns, backend, settings, embedding_config={**config, "prompt_fallback_only": invalid})
+    with closing(Memory(ns, backend, settings, embedding_config=config)) as db:
+        assert not db.managed_embedding.prompt_fallback_only
+        collection = db.managed_embedding.index.collection_name
+        exact = db.store("Orchid greenhouse, Tuesday schedule.").atom_id
+        other = db.store("Lunch in the cafeteria.").atom_id
+        MemoryService(db).recall("orchid")
+        provider.embed_query.assert_called_once()
+    config.update(prompt_fallback_only=True)
+    with closing(Memory(ns, backend, settings, embedding_config=config)) as db:
+        assert db.managed_embedding.index.collection_name == collection
+        service = MemoryService(db)
+        runtime = MemoryRuntime(db)
+        provider.embed_query.reset_mock()
+        stages = {}
+        assert [h.source_id for h in service.recall("orchid", stage_timings_ms=stages).snippets] == [exact]
+        assert "vector_lexical" in stages
+        params = dict(query="orchid", corpus="memory", atomOnly=True)
+        assert [h["source_id"] for h in runtime.memory_search(params)["hits"]] == [exact]
+        provider.embed_query.assert_not_called()
+        runtime.memory_search(params, active_search=True)
+        provider.embed_query.assert_called_once()
+        runtime.memory_search({**params, "atomOnly": False})
+        assert provider.embed_query.call_count == 2
+        provider.embed_query.reset_mock()
+        with monkeypatch.context() as m:
+            collect = Mock(wraps=multi_source.gather_candidates)
+            m.setattr(multi_source, "gather_candidates", collect)
+            assert [h.source_id for h in service.recall("midday meal").snippets] == [other]
+            provider.embed_query.assert_called_once()
+            first, second = collect.call_args_list
+            assert first.kwargs["sw"] is second.kwargs["sw"]
+            assert first.kwargs["sources"] == ("atom",)
+            assert second.kwargs["sources"] == ("atom", "vector")
+        provider.embed_query.reset_mock()
+        with monkeypatch.context() as m:
+            m.setattr(multi_source, "with_deadline", Mock(side_effect=TimeoutExceededError("atom", 1)))
+            assert not service.recall("midday meal", stage_timings_ms=stages).snippets
+            assert "atom_timeout" in stages
+            provider.embed_query.assert_not_called()
+        assert db.deprecate_atom(other)
+        db.managed_embedding.index.upsert(other, [0.0, 1.0], {"revision": "stale"})
+        assert not service.recall("midday meal").snippets
+        provider.embed_query.assert_called_once()

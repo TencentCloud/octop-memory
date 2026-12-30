@@ -44,6 +44,7 @@ class ManagedEmbedding:
     query_budget_ms: int
     contextual_query: bool = False
     reranker: OnnxReranker | None = None
+    prompt_fallback_only: bool = False
 
     @classmethod
     def open(cls, source: object, config: dict[str, Any]) -> ManagedEmbedding:
@@ -67,6 +68,9 @@ class ManagedEmbedding:
         kind = config.get("provider", "openai")
         if "pooling" in config and kind != "onnx":
             raise ValueError("embedding.pooling requires local ONNX")
+        fallback = config.get("prompt_fallback_only", False)
+        if type(fallback) is not bool:
+            raise ValueError("embedding.prompt_fallback_only must be boolean")
         contextual = config.get("contextual_query", False)
         if type(contextual) is not bool or (contextual and kind != "onnx"):
             raise ValueError("embedding.contextual_query must be boolean and requires local ONNX when enabled")
@@ -119,7 +123,7 @@ class ManagedEmbedding:
         except BaseException:
             index.close()
             raise
-        return cls(source, index, provider, minimum, budget, contextual, reranker)
+        return cls(source, index, provider, minimum, budget, contextual, reranker, fallback)
 
     def publish(self, atom: AtomCard, vector: list[float]) -> bool:
         """Recheck the immutable Atom after inference and after publishing a derived record."""

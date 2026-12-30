@@ -9,7 +9,7 @@ from octop_memory.pipeline.extractor.prompts import EXTRACTOR_VERSION, render_pr
 def test_render_prompt_embeds_events_and_max_cap() -> None:
     events_json = '[{"event_id": "raw-1", "content": "hello"}]'
     prompt = render_prompt(events_json, max_candidates=15)
-    assert EXTRACTOR_VERSION == "v3.0"
+    assert EXTRACTOR_VERSION == "v3.1"
     assert "at most 15 candidates" in prompt and "__cap_warning__" in prompt
     assert "Candidate Memory Extractor" in prompt
     assert prompt.endswith(f"INPUT (raw events to extract from):\n{events_json}\n\nOUTPUT:\n")
