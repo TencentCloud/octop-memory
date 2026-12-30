@@ -102,28 +102,30 @@ print(result.rendered)
 
 <a id="多终端共享记忆-mcp"></a>
 
-### 方式二：让 Claude Code / Cursor / Codex 共享本地记忆（HTTP MCP）
+### 方式二　让多个 Agent 共享一个 HTTP MCP 空间
 
-启动独立记忆服务，并为每个接入端签发独立 token：
+**已有服务**请直接看[十种宿主的接入表](docs/integrations_CN.md#安装宿主适配器)。Wally 在服务端安装扩展，独立终端在本机安装。当前源码中的 Hermes 和 OpenClaw 首装加 `--url` 即使用共享空间，省略则各用本地库。切换不会同步历史数据。
+
+**自建服务**可用下例接入 Codex。统一安装命令尚未发布，请在包含适配器的源码根目录使用 Python 3.12+ 虚拟环境。终端一创建空间、签发专用 token 并保持服务运行。要自动提取候选，先[配置服务端模型](SERVER.md#server-side-extraction)。
 
 ```bash
-pip install "octop-memory[server]"
-
+python -m pip install '.[server]'
+octop-memory adapters
 octop-memory space create my-project --backend sqlite
-octop-memory token create --space my-project --name claude-code --scope read,write
+octop-memory token create --space my-project --name codex-laptop --scope read,write
 octop-memory serve --host 127.0.0.1 --port 8790
 ```
 
-Antigravity 的主动搜索和回读配置见[终端安装器](plugins/harness/README_CN.md#antigravity-mcp)。
-
-一行命令安装 **Claude Code / Codex / Cursor / Kiro / DSH** 的自动召回与会话上报 hooks：
+在终端二激活同一虚拟环境。运行 `read` 后粘贴终端一仅显示一次的 token，按回车。每个新增客户端在同一空间单独签发 token。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plugins/harness/install.sh \
-  | sh -s -- --url http://127.0.0.1:8790/mcp/ --token omcp_…
+read -rs OCTOP_MEMORY_TOKEN
+export OCTOP_MEMORY_TOKEN
+octop-memory install codex --url http://127.0.0.1:8790/mcp/
+unset OCTOP_MEMORY_TOKEN
 ```
 
-或直接在任意支持 Streamable HTTP MCP 的客户端中配置：
+重启并检查 Codex 的 `/hooks` 和 `/mcp`，再[验证采集、提取、审核和召回](docs/integrations_CN.md#启用与验证)。[Antigravity](plugins/harness/README_CN.md#antigravity-mcp) 在当前源码中首次安装默认启用 `PreInvocation` 召回和 `Stop` 采集。旧的纯 MCP 安装保留原模式。其他支持 Streamable HTTP MCP 的客户端也可在私有配置中直接注册工具，自动记忆需要另接回合事件。
 
 ```json
 {
@@ -207,13 +209,14 @@ PostgreSQL 上执行 `thread prune` 前先核实 `--thread-id` 的归属。全�
 
 ## 🔌 外部 Agent 适配
 
-`plugins/<host>/` 将外部 Agent 的 hook、工具调用和配置映射到共享 Python runtime 或 MCP 服务。
+按实际运行位置选择[宿主、命令和自动记忆能力](docs/integrations_CN.md#安装宿主适配器)，或把[接入提示词](plugins/harness/AI-SETUP.md)交给本机助手。统一 CLI 尚未发布。已有安装可沿用原命令和配置，升级前请看[现有安装注意事项](docs/integrations_CN.md#已有安装与升级)。
 
 | 接入方式 | 适用场景 | 入口 |
 |---|---|---|
 | 独立 HTTP MCP 服务 | 多个客户端/终端共享同一记忆空间 | `octop-memory serve`（[SERVER.md](SERVER.md)） |
-| 终端客户端 hooks | Claude Code、Codex、Cursor、Kiro、DSH 接入记忆 MCP | `plugins/harness`（包名 `octop-memory-harness`） |
-| 宿主插件 | 对接指定 Agent 的生命周期与工具接口 | `plugins/<host>/`；已有 OpenClaw、Hermes |
+| 终端客户端 | Codex、Claude Code、Cursor、独立 CodeBuddy CLI、Kiro、DSH 和 Antigravity | `octop-memory install <host>` 或 `octop-memory-harness install --terminals <host>` |
+| CodeBuddy 和 Wally（尚未发布） | 回合前召回已生效的 Atom，回合后采集原文并请求服务端提取 | [CodeBuddy CLI](plugins/harness/README_CN.md#codebuddy-cli) · [Wally Harness 和 Wally 托管的 CodeBuddy](plugins/wally/README_CN.md) |
+| 原生插件 | 本地库或共享 HTTP MCP 空间（远程模式尚未发布） | [OpenClaw](docs/integrations_CN.md#openclaw) 和 [Hermes](docs/integrations_CN.md#hermes) |
 | Python 进程内 | 自有 Agent / Python 应用 | `MemoryService.capture_turn()` / `recall()` / `search()` / `get()` / `extract()` |
 | JSON-RPC bridge | 跨语言或独立进程 | stdio `octopmemory-bridge` |
 
@@ -235,7 +238,8 @@ src/octop_memory/
 ├── domain/               # alias、时间等跨层规则
 ├── adapters/             # JSON-RPC bridge、CLI、源码 dashboard
 └── operations/           # 导入导出、迁移、portable package
-plugins/                  # 外部 Agent 适配（harness、openclaw、hermes）
+plugins/<host>/           # 宿主清单、安装和生命周期适配
+plugins/harness/          # 共享终端脚本和兼容的独立安装器
 examples/                 # 公共 API 示例
 tests/ / evals/           # 行为测试 / 本地回归用例
 docs/agent/               # 项目地图、架构决策、测试矩阵与交接文档
@@ -245,9 +249,9 @@ docs/agent/               # 项目地图、架构决策、测试矩阵与交接�
 
 ```text
 Python host → MemoryService ─────────┐
-Hermes → in-process Bridge ──────────┤
-OpenClaw → JSON-RPC bridge ───────────┼→ MemoryRuntime → pipelines → Memory
-MCP 客户端 → octop-memory serve ──────┤                  ├→ SQLite / PostgreSQL
+Hermes (local) → Bridge ─────────────┤
+OpenClaw (local) → stdio bridge ─────┼→ MemoryRuntime → pipelines → Memory
+远程客户端 → octop-memory serve ─────┤                  ├→ SQLite / PostgreSQL
 CLI → application / operations ──────┘                  └→ optional vector index
 ```
 
@@ -265,7 +269,7 @@ RawEvent ──抽取──→ Candidate ──promotion──→ AtomCard ─�
 <details>
 <summary>治理边界、召回策略、运行报错过滤与手动文档对齐契约（展开查看）</summary>
 
-- **模块依赖边界：** 依赖由 `adapters` 向 `application` 和 `pipeline`/`core`/`storage` 流动。`MemoryService` 与 `Bridge` 复用 `MemoryRuntime`；pipeline/storage 不反向依赖 adapter，backend-specific SQL 留在 `storage`（源码 dashboard 的直接 SQLite 访问为现有例外）。Hermes 当前在进程内调用 `Bridge`，OpenClaw 使用 bridge 子进程；`MemoryService.recall()` 也会直接调用 recall pipeline。
+- **模块依赖边界：** 依赖由 `adapters` 向 `application` 和 `pipeline`/`core`/`storage` 流动。`MemoryService` 与 `Bridge` 复用 `MemoryRuntime`；pipeline/storage 不反向依赖 adapter，backend-specific SQL 留在 `storage`（源码 dashboard 的直接 SQLite 访问为现有例外）。本地模式下 Hermes 在进程内调用 `Bridge`，OpenClaw 使用 bridge 子进程。远程模式下两者通过 Python 客户端访问 HTTP MCP。`MemoryService.recall()` 也会直接调用 recall pipeline。
 - **自动召回仅取 Atom：** 自动 prompt 召回只使用 `atom` 事实，可选向量检索也只返回 Atom；无匹配时返回空，不再回退注入原始对话或页面摘要。主动 `MemoryService.search()` / `memory_search` 保留多源检索及可配置 raw 策略；底层调用方可用 `recall_for_prompt(..., atom_only=False)` 显式启用，仍排除当前会话 raw。
 - **查证超时时怎么办。** 主动搜索会保留已查到的证据，并在 `warning` 中说明结果可能不全。你仍可打开原文。比如只找到编译用时，就单独查「部署耗时」，核实两项后再合计。
 - **先试一轮。** 在已装依赖的 [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) 仓库根目录运行 `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --interactive`。输入 `/demo` 看两个项目之间的切换，也可以直接提问。依次试试 `/save Cedar | 部署端口是 4711。`、`/edit 1 部署端口改为 4712。`、`/why 1`。`/search Cedar` 主动查证，`/new` 开新会话，`/exit` 退出并清理临时库。试用只显示实际命中的证据，不调用模型。已安装 Octop Harness 时可加 `--harness`。

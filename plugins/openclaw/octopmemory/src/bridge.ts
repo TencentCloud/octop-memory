@@ -11,7 +11,9 @@
 // one bridge is the right shape.
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
+import type { MemoryBackend } from "./config.js";
 
 export interface BridgeOptions {
   /**
@@ -34,7 +36,8 @@ export interface BridgeOptions {
    * DSN itself must never be threaded through `BridgeOptions`/argv: it
    * embeds a password and argv is visible in process listings.
    */
-  backend?: "sqlite" | "postgres";
+  backend?: MemoryBackend;
+  remoteConfig?: string;
   /** Optional explicit SQLite path. */
   dbPath?: string;
   /** Optional OpenClaw workspace root for host_files indexing. */
@@ -94,6 +97,23 @@ export function buildBridgeOnlyArgs(opts: BridgeOptions): string[] {
   const args = ["--namespace", opts.namespace, "--log-level", opts.logLevel ?? "info"];
   if (opts.backend && opts.backend !== "sqlite") {
     args.push("--backend", opts.backend);
+  }
+  if (opts.backend === "remote") {
+    if (!opts.remoteConfig || !isAbsolute(opts.remoteConfig)) {
+      throw new Error("Remote memory requires an absolute remote_config file path");
+    }
+    args.push("--remote-config", opts.remoteConfig);
+    if (opts.config) {
+      // Do not forward the local model, credentials or host files.
+      const { capture, privacy } = opts.config;
+      const rawPolicy = (opts.config.recall as { raw_policy?: string } | undefined)?.raw_policy;
+      const recall = rawPolicy ? { raw_policy: rawPolicy } : undefined;
+      args.push("--config-json", JSON.stringify({ capture, privacy, recall }));
+    }
+    return args;
+  }
+  if (opts.remoteConfig !== undefined) {
+    throw new Error("remote_config requires backend=remote");
   }
   if (opts.dbPath) {
     args.push("--db-path", opts.dbPath);
@@ -170,7 +190,10 @@ export class BridgeClient {
           reject(new Error(`octopmemory-bridge handshake timed out after ${this.opts.spawnTimeoutMs ?? 5000}ms`));
         }, this.opts.spawnTimeoutMs ?? 5000);
       });
-      await Promise.race([handshake, timeout]);
+      const result = await Promise.race([handshake, timeout]);
+      if (this.opts.backend === "remote" && (result as AnyRecord | null)?.backend !== "remote") {
+        throw new Error("Remote memory requires a remote-capable octopmemory-bridge");
+      }
     })();
 
     this.startPromise.catch(() => {

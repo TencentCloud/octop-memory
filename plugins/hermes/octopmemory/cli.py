@@ -29,7 +29,7 @@ def _octopmemory_command(args) -> None:  # pragma: no cover - exercised in Herme
         try:
             print(f"OctopMemory provider: {provider.name}")
             print(f"Available: {provider.is_available()}")
-            print("Tools: memory_search, memory_get")
+            print("Tools: " + ", ".join(tool["name"] for tool in provider.get_tool_schemas()))
         finally:
             provider.shutdown()
     elif sub == "search":
@@ -45,6 +45,9 @@ def _octopmemory_command(args) -> None:  # pragma: no cover - exercised in Herme
                     },
                 )
             )
+            if "code" in result and "message" in result:
+                print(f"Error: {result['message']}")
+                return
             hits = result.get("hits", [])
             if not hits:
                 print("No matches.")

@@ -13,6 +13,8 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Added
 
+- Discover all ten host adapters with `octop-memory adapters`. CodeBuddy CLI and Wally now support automatic recall, turn capture and server-side extraction. Fresh Antigravity installs enable native hooks, while existing MCP-only registrations keep their settings.
+- Hermes and OpenClaw can share an HTTP MCP space with `--url` and switch back with `--local`. Fresh installs default to local storage. Switching modes leaves existing history in place.
 - [#148](https://github.com/TencentCloud/octop-memory/pull/148) adds read-only conflict triage with `entity dream --review-conflicts`. With managed embeddings enabled, opt in to `embedding.prompt_fallback_only` to query vectors only after a complete lexical miss within the automatic recall deadline. Explicit searches keep their existing behavior.
 - Optional `embedding.contextual_query` and a local ONNX `embedding.reranker` for Atom-only search. Both reuse the existing projection and default to off. Local ONNX models may also use `pooling="cls"` in a separate projection. Masked mean remains the default.
 - Store independent topics across facts. People share one Person model with an account role. Upgrades retain legacy User inputs, IDs, evidence and v1 backups. Explicit participants stay out of owner diaries and ambiguous account writes enter review.

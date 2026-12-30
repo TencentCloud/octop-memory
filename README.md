@@ -103,28 +103,30 @@ with no LLM, network calls, or credentials. This is explicit user correction, no
 
 <a id="connect-coding-tools-mcp"></a>
 
-### Option B: Share memory across Claude Code / Cursor / Codex (HTTP MCP)
+### Option B – Share an HTTP MCP space across agents
 
-Run a local standalone memory server and issue a scoped token per client:
+**Already have a server?** Go to the [ten-host setup table](docs/integrations.md#install-a-host-adapter). Install the Wally extension on the service and standalone terminal hooks on the client. For a fresh Hermes or OpenClaw installation from this checkout, include `--url` to use the shared space or omit it for a local store. Switching modes leaves historical data in place.
+
+**Self-hosting with Codex.** The unified installer is unreleased. Use a Python 3.12+ virtual environment at the root of the checkout that includes the adapters. In the first shell, create a space, issue a dedicated token and keep the server running. To extract candidates automatically, [configure the server model](SERVER.md#server-side-extraction) first.
 
 ```bash
-pip install "octop-memory[server]"
-
+python -m pip install '.[server]'
+octop-memory adapters
 octop-memory space create my-project --backend sqlite
-octop-memory token create --space my-project --name claude-code --scope read,write
+octop-memory token create --space my-project --name codex-laptop --scope read,write
 octop-memory serve --host 127.0.0.1 --port 8790
 ```
 
-For Antigravity search and readback, see the [terminal installer](plugins/harness/README.md#antigravity-mcp).
-
-Then either install automatic recall + turn-capture hooks for **Claude Code, Codex, Cursor, Kiro, or DSH** in one command:
+In a second shell activate the same environment. When `read` waits for input, paste the token shown once in the first shell and press Enter. Issue another token in this space for each additional client.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plugins/harness/install.sh \
-  | sh -s -- --url http://127.0.0.1:8790/mcp/ --token omcp_…
+read -rs OCTOP_MEMORY_TOKEN
+export OCTOP_MEMORY_TOKEN
+octop-memory install codex --url http://127.0.0.1:8790/mcp/
+unset OCTOP_MEMORY_TOKEN
 ```
 
-Or add the Streamable HTTP MCP endpoint directly to any MCP client:
+Restart Codex, check `/hooks` and `/mcp` and [verify capture, extraction, review and recall](docs/integrations.md#activate-and-verify). [Antigravity](plugins/harness/README.md#antigravity-mcp) installs `PreInvocation` recall and `Stop` capture by default on fresh installs from this checkout. Existing MCP-only registrations retain that mode. Other Streamable HTTP MCP clients can register tools in private settings as below. Automatic memory requires turn callbacks.
 
 ```json
 {
@@ -210,13 +212,14 @@ Hosts can coordinate PostgreSQL maintenance with `Memory.checkpoint_activity(thr
 
 ## 🔌 External agent adapters
 
-`plugins/<host>/` maps external agent hooks, tools, and configuration to the shared Python runtime or MCP service.
+Choose a [host, install command and memory behavior](docs/integrations.md#install-a-host-adapter) or give the [setup prompt](plugins/harness/AI-SETUP.md) to a local assistant. The unified CLI is unreleased. Keep using existing commands and settings and check the [upgrade notes](docs/integrations.md#existing-installations-and-upgrades) before updating.
 
 | Integration | Use case | Entry point |
 |---|---|---|
 | Standalone HTTP MCP | Shared memory space across multiple clients/terminals | `octop-memory serve` ([SERVER.md](SERVER.md)) |
-| Terminal client hooks | Claude Code, Codex, Cursor, Kiro, DSH calling an Octop memory MCP | `plugins/harness` (`octop-memory-harness`) |
-| Host plugin | Agent-specific lifecycle and tool interfaces | `plugins/<host>/`; OpenClaw and Hermes implemented |
+| Terminal clients | Codex, Claude Code, Cursor, standalone CodeBuddy CLI, Kiro, DSH and Antigravity | `octop-memory install <host>` or `octop-memory-harness install --terminals <host>` |
+| CodeBuddy and Wally (unreleased) | Recall active Atoms before each turn and request server-side extraction after capture | [CodeBuddy CLI](plugins/harness/README.md#codebuddy-cli) · [Wally Harness and Wally-hosted CodeBuddy](plugins/wally/README.md) |
+| Native plugins | Local storage or a shared HTTP MCP space (remote mode unreleased) | [OpenClaw](docs/integrations.md#openclaw) and [Hermes](docs/integrations.md#hermes) |
 | In-process Python | Custom agents / Python applications | `MemoryService.capture_turn()` / `recall()` / `search()` / `get()` / `extract()` |
 | JSON-RPC bridge | Cross-language or separate processes | stdio `octopmemory-bridge` |
 
@@ -238,7 +241,8 @@ src/octop_memory/
 ├── domain/               # Shared alias and time rules
 ├── adapters/             # JSON-RPC bridge, CLI, source-only dashboard
 └── operations/           # Import/export, migration, portable packages
-plugins/                  # External agent adapters (harness, openclaw, hermes)
+plugins/<host>/           # Host manifest, installation and lifecycle adapters
+plugins/harness/          # Shared terminal scripts and compatible standalone installer
 examples/                 # Public API examples
 tests/ / evals/           # Behavior tests / local regression fixtures
 docs/agent/               # Project map, ADRs, test matrix, and handoff
@@ -248,9 +252,9 @@ docs/agent/               # Project map, ADRs, test matrix, and handoff
 
 ```text
 Python host → MemoryService ─────────┐
-Hermes → in-process Bridge ──────────┤
-OpenClaw → JSON-RPC bridge ───────────┼→ MemoryRuntime → pipelines → Memory
-MCP clients → octop-memory serve ────┤                  ├→ SQLite / PostgreSQL
+Hermes (local) → Bridge ─────────────┤
+OpenClaw (local) → stdio bridge ─────┼→ MemoryRuntime → pipelines → Memory
+Remote clients → octop-memory serve ─┤                  ├→ SQLite / PostgreSQL
 CLI → application / operations ──────┘                  └→ optional vector index
 ```
 
@@ -268,7 +272,7 @@ In this checkout, the v3.1 extractor separates reusable claims and keeps each cl
 <details>
 <summary>Governance, recall policy, runtime error filtering, and manual document contracts</summary>
 
-- **Layer boundaries:** Adapters call inward through `application` and `pipeline`/`core`/`storage`. `MemoryService` and `Bridge` share `MemoryRuntime`; pipeline/storage do not depend on adapters, and backend-specific SQL stays in `storage` (the source-only dashboard's direct SQLite access is an existing exception). Hermes currently calls `Bridge` in-process; OpenClaw uses a bridge subprocess. `MemoryService.recall()` also calls the recall pipeline directly.
+- **Layer boundaries:** Adapters call inward through `application` and `pipeline`/`core`/`storage`. `MemoryService` and `Bridge` share `MemoryRuntime`; pipeline/storage do not depend on adapters, and backend-specific SQL stays in `storage` (the source-only dashboard's direct SQLite access is an existing exception). In local mode, Hermes calls `Bridge` in-process and OpenClaw uses a bridge subprocess. In remote mode both use a Python HTTP MCP client. `MemoryService.recall()` also calls the recall pipeline directly.
 - **Atom-only automatic recall:** Automatic prompt recall uses canonical `atom` facts only, including optional vector atom hits. No matching atom means an empty result; raw conversations and page summaries are not injected as fallback. Explicit `MemoryService.search()` / `memory_search` keeps multi-source retrieval and its configurable raw policy. Low-level callers can opt into that behavior with `recall_for_prompt(..., atom_only=False)`; current-session raw remains excluded.
 - **When a search times out.** Check `warning` even if `MemoryService.search()` returned hits. You can still open their source paths. Search for missing items individually before reporting a total or assuming a record is missing.
 - **Try it locally.** In a checkout of [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) with dependencies installed, point to this Memory checkout and run `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --interactive`. Enter `/demo` to see two projects, then ask your own questions. Try `/save Cedar | The deployment port is 4711.`, `/edit 1 The deployment port is 4712.` and `/why 1`. Use `/search Cedar` for explicit lookup, `/new` for a separate conversation and `/exit` to discard the temporary database. The Chinese-language trial shows actual evidence without model calls. Add `--harness` if Octop Harness is installed.

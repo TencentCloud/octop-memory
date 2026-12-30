@@ -624,3 +624,43 @@ limits in ADR-066 and ADR-067. Preserve the existing host ownership of manual do
   replacing a lower-ranked item. Keep lexical-first vector fallback opt-in because a
   plausible keyword match can still miss a better semantic answer. Compare false
   injections, complete evidence coverage and latency together before enabling it.
+
+## CodeBuddy and Wally server extraction (unreleased)
+
+⚠️ Recall/write path change. Match the Codex server path. Clients request approved
+Atoms before the turn and send original message pairs for server extraction afterward.
+Keep promotion behind separate review credentials. Separate sessions and checkpoints
+prevent an upgrade from implicitly sending old capture-only evidence for extraction.
+
+Standalone CodeBuddy provides prompt and transcript hooks. Wally isolates CLI homes.
+Its ordinary model middleware misses both executors and a stream can close before
+approval. Use an extension to wrap the two preparation calls for recall and observe
+committed replies for capture. This trades polling latency and sensitivity to Wally
+internals for a single installation outside the host repository. Replace the wrappers
+and polling when supported turn lifecycle hooks cover both paths.
+
+## Host adapters and backward-compatible installation (unreleased)
+
+Use a per-host declaration to drive discovery and installation. Only the host knows
+where to read original messages, how to inject recall, when a turn is committed and
+how to cancel outstanding work. Keep runtime bindings in the native process or
+protocol. Preserve the local Hermes and OpenClaw defaults for existing installations.
+
+Ship installation assets with the CLI so upgrades can reuse the exact old commands
+and configuration layout without resolving a second Python package at runtime.
+The independently built terminal installer needs the same fragments even when
+unpacked outside a Git checkout. Test both build paths on every packaging change.
+
+## Shared memory as an explicit host backend (unreleased)
+
+Route remote Hermes and OpenClaw through a single Python HTTP MCP client. Keep
+the TypeScript plugin on stdio so the host config, process arguments and logs need
+no bearer token. Remote requests use the same service and review rules as Codex.
+Keep the client's credential and transport fixed for the lifetime of each binding.
+Mixing local and remote writes on a failed request would make recall inconsistent
+and could expose another profile's history. Fail the memory operation instead.
+The tradeoff is that an unavailable service can leave a gap in capture.
+
+Antigravity runs a callback before each model invocation. Identify a top-level user
+step and pair it with a completed answer. A previous explicit-tool registration
+does not authorize uploading every turn on upgrade. Keep that mode until opt-in.

@@ -98,19 +98,48 @@ Discussions = "https://github.com/TencentCloud/octop-memory/discussions"
 Issues = "https://github.com/TencentCloud/octop-memory/issues"
 Changelog = "https://github.com/TencentCloud/octop-memory/blob/main/CHANGELOG.md"
 
+[tool.hatch.build]
+# Editable installs read manifests from the checkout via plugin_root().
+dev-mode-dirs = ["src"]
+
 [tool.hatch.build.targets.wheel]
-packages = ["src/octop_memory"]
+# Ship the CLI's installation assets privately. Do not expose another
+# octopmemory_harness or octopmemory top-level package on sys.path.
+include = [
+    "/src/octop_memory",
+    "/plugins/*/adapter.json",
+    "/plugins/*/*.py.inc",
+    "/plugins/harness/octopmemory_harness/*.py",
+    "/plugins/harness/octopmemory_harness/hook_scripts/*/*.mjs",
+    "/plugins/harness/octopmemory_harness/hook_scripts/lib/*.py",
+    "/plugins/hermes/octopmemory/*.py",
+    "/plugins/hermes/octopmemory/*.md",
+    "/plugins/hermes/octopmemory/plugin.yaml",
+    "/plugins/wally/backend.py",
+    "/plugins/wally/wally-extension.yaml",
+]
+sources = {"src" = "", "plugins" = "octop_memory/adapters/_hosts"}
 exclude = [
     "src/octop_memory/adapters/dashboard",
     "src/octop_memory/adapters/cli/dashboard.py",
 ]
 
-# The PyPI source distribution rebuilds the Python wheel. The full contributor
-# checkout (tests, plugins, CI, maintainer notes) remains in the source repository.
+# The sdist must rebuild the same CLI, including the allowlisted assets.
+# Host test suites, npm dependencies and development tools stay in the checkout.
 # An allowlist prevents local tools and database assessments from leaking into it.
 [tool.hatch.build.targets.sdist]
 include = [
     "/src/octop_memory",
+    "/plugins/*/adapter.json",
+    "/plugins/*/*.py.inc",
+    "/plugins/harness/octopmemory_harness/*.py",
+    "/plugins/harness/octopmemory_harness/hook_scripts/*/*.mjs",
+    "/plugins/harness/octopmemory_harness/hook_scripts/lib/*.py",
+    "/plugins/hermes/octopmemory/*.py",
+    "/plugins/hermes/octopmemory/*.md",
+    "/plugins/hermes/octopmemory/plugin.yaml",
+    "/plugins/wally/backend.py",
+    "/plugins/wally/wally-extension.yaml",
     "/pyproject.toml",
     "/README.md",
     "/README_CN.md",
@@ -120,6 +149,12 @@ include = [
     "/AGENTS.md",
     "/CONTRIBUTING.md",
     "/SECURITY.md",
+    "/SERVER.md",
+    "/plugins/harness/AI-SETUP.md",
+    "/plugins/harness/README.md",
+    "/plugins/harness/README_CN.md",
+    "/plugins/wally/README.md",
+    "/plugins/wally/README_CN.md",
     "/docs/README.md",
     "/docs/integrations.md",
     "/docs/integrations_CN.md",
