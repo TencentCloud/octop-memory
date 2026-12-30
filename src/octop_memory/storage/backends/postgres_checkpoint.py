@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any
 
 from langgraph.checkpoint.postgres import PostgresSaver
 
+from octop_memory.storage.backends.checkpoint_retention import CheckpointMessageError, unwrap_messages_snapshot
+
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import ChannelVersions, Checkpoint, CheckpointMetadata, CheckpointTuple
@@ -32,6 +34,10 @@ class CompatiblePostgresSaver(PostgresSaver):
         # The native saver resolves the original blob keys before normalization.
         result = super()._load_checkpoint_tuple(value)
         checkpoint = result.checkpoint
+        # LangGraph stores True inline until the versioned snapshot blob replaces it.
+        # A failed resume may also have checkpointed that marker inside a snapshot.
+        if unwrap_messages_snapshot(checkpoint["channel_values"].get("messages")) is True:
+            raise CheckpointMessageError("PostgreSQL message snapshot could not be restored")
         checkpoint["channel_versions"] = {
             key: _version_for_graph(version) for key, version in checkpoint["channel_versions"].items()
         }

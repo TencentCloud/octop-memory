@@ -628,3 +628,78 @@ def test_postgres_missing_parent_is_not_an_empty_transcript(store, postgres_dsn)
         )
     with pytest.raises(CheckpointMessageError, match="parent is missing"):
         read_checkpoint_messages(memory._checkpointer, thread, messages_channel=channel)
+
+
+@pytest.mark.parametrize("frequency", [2, 3], ids=["head", "ancestor"])
+async def test_missing_message_snapshot_stops_retries_until_restored(store, postgres_dsn, frequency):
+    import psycopg
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.serde.types import _DeltaSnapshot
+    from langgraph.graph import END, START, StateGraph
+
+    from octop_memory.storage.backends.checkpoint_retention import CheckpointMessageError
+
+    memory, thread = store
+    delta = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+    reducer = pytest.importorskip("langgraph.graph.message")._messages_delta_reducer
+    channel = delta(reducer, list, snapshot_frequency=frequency)
+    schema = TypedDict("State", {"messages": Annotated[list, channel]})  # noqa: UP013
+    app = (
+        StateGraph(schema)
+        .add_node("reply", lambda _state: {"messages": [AIMessage(content="done")]})
+        .add_edge(START, "reply")
+        .add_edge("reply", END)
+        .compile(checkpointer=memory)
+    )
+    config = _config(thread)
+    for text in ("one", "two"):
+        await app.ainvoke({"messages": [HumanMessage(content=text)]}, config, durability="sync")
+
+    # The latest checkpoint either owns the snapshot or needs a parent to replay.
+    head = await memory.aget_tuple(config)
+    assert ("messages" in head.checkpoint["channel_values"]) == (frequency == 2)
+    snapshot = next(
+        row
+        for row in memory.list(config)
+        if isinstance(row.checkpoint["channel_values"].get("messages"), _DeltaSnapshot)
+    )
+    version = snapshot.checkpoint["channel_versions"]["messages"]
+    move = (
+        "UPDATE checkpoint_blobs SET version = %s WHERE thread_id = %s AND checkpoint_ns = '' "
+        "AND channel = 'messages' AND version = %s"
+    )
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        assert conn.execute(move, ("hidden", thread, version)).rowcount == 1
+        try:
+            for _ in range(2):
+                with pytest.raises(CheckpointMessageError, match="message snapshot"):
+                    await app.ainvoke({"messages": [HumanMessage(content="retry")]}, config, durability="sync")
+        finally:
+            assert conn.execute(move, (version, thread, "hidden")).rowcount == 1
+
+    assert await memory.aget_tuple(config) == head
+    result = await app.ainvoke({"messages": [HumanMessage(content="next")]}, config, durability="sync")
+    assert [msg.content for msg in result["messages"]] == ["one", "done", "two", "done", "next", "done"]
+
+
+def test_rejects_message_marker_saved_inside_a_snapshot(store):
+    from langgraph.checkpoint.base import empty_checkpoint
+    from langgraph.checkpoint.serde.types import _DeltaSnapshot
+
+    from octop_memory.storage.backends.checkpoint_retention import CheckpointMessageError
+
+    memory, thread = store
+
+    def put(parent, version, messages):
+        checkpoint = empty_checkpoint()
+        checkpoint["channel_values"] = {"messages": _DeltaSnapshot(messages), "ready": True}
+        checkpoint["channel_versions"] = {"messages": version, "ready": version}
+        return memory.put(parent, checkpoint, {}, checkpoint["channel_versions"])
+
+    valid = put(_config(thread), 1, [])
+    saved = put(valid, 2, True)
+    with pytest.raises(CheckpointMessageError, match="message snapshot"):
+        memory.get_tuple(saved)
+    stats = prune_checkpoints(memory, thread_id=thread, keep_last=1, skip_pending=True, offline=True)
+    assert stats.checkpoints_deleted == 0
+    assert memory.get_tuple(valid).checkpoint["channel_values"] == {"messages": _DeltaSnapshot([]), "ready": True}
