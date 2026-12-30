@@ -6,8 +6,8 @@ Connect a terminal to the standalone HTTP MCP service. Codex, Claude Code, Curso
 
 ## Unified CLI
 
-**Unreleased.** The [host adapter installer](../../docs/integrations.md#install-a-host-adapter) in this checkout
-includes the same terminal scripts. From the repository root, run `pip install '.[cli]'` and
+The [host adapter installer](../../docs/integrations.md#install-a-host-adapter) ships with the terminal scripts
+in `octop-memory` 1.0.10 and later. Run `python -m pip install 'octop-memory[cli]>=1.0.10'`, then
 `octop-memory adapters`. With `OCTOP_MEMORY_TOKEN` set, use one command per installation.
 
 ```bash
@@ -21,7 +21,7 @@ Use the standalone installer below if you prefer the separate terminal package.
 
 ## One-line quick install
 
-The legacy scripts fetch remote `main` by default. For changes available only in this checkout, use the unified CLI above or the local installation below. Set `OCTOP_MEMORY_TOKEN` privately on this machine first and replace the example endpoint.
+The legacy scripts fetch remote `main` by default. For local changes, use the local installation below. Set `OCTOP_MEMORY_TOKEN` privately on this machine first and replace the example endpoint.
 
 macOS / Linux:
 
@@ -64,8 +64,8 @@ The installer stores credentials in your home directory. Terminals with hooks us
 | DSH | — | `~/.dsh/bundles/dsh-octop-memory/` + profile | Native plugin `dsh-octop-memory` (npm-installed, in-process recall and capture without a hook bridge) |
 | Codex | `~/.codex/hooks/` | `~/.codex/config.toml` (hooks can reuse existing `hooks.json`) | `UserPromptSubmit` recall + `Stop` capture. MCP exposes `memory_get` and `memory_save` |
 | Cursor | `~/.cursor/hooks/` | `~/.cursor/hooks.json` | `beforeSubmitPrompt` recall and `stop` capture. No MCP tool registration |
-| CodeBuddy CLI | `~/.codebuddy/octop-memory/` | `~/.codebuddy/settings.json` | `UserPromptSubmit` recall + `Stop` capture and server-side extraction (unreleased) |
-| Antigravity | `~/.octop-memory/antigravity/<scope>/hooks/` | Global or project `hooks.json` and `mcp_config.json` | Fresh installs use `PreInvocation` recall and `Stop` capture by default. Read-only and MCP-only modes available (unreleased) |
+| CodeBuddy CLI | `~/.codebuddy/octop-memory/` | `~/.codebuddy/settings.json` | `UserPromptSubmit` recall + `Stop` capture and server-side extraction |
+| Antigravity | `~/.octop-memory/antigravity/<scope>/hooks/` | Global or project `hooks.json` and `mcp_config.json` | Fresh installs use `PreInvocation` recall and `Stop` capture by default. Read-only and MCP-only modes available |
 
 The DSH native plugin is published in its own repository at <https://github.com/ArvinQi/dsh-octop-memory>.
 
@@ -122,7 +122,7 @@ Run `octop-memory-harness uninstall --terminals codebuddy` with the same scope t
 
 ## Antigravity MCP
 
-**Unreleased source build.** Use an Antigravity version with [native hooks](https://antigravity.google/docs/hooks/), Node.js 18+ and Python 3.12+. Set `OCTOP_MEMORY_TOKEN` privately for this installation. Issue a dedicated `read,write` space token for full mode. Reserve review privileges for a separate reviewer.
+Use an Antigravity version with [native hooks](https://antigravity.google/docs/hooks/), Node.js 18+ and Python 3.12+. Set `OCTOP_MEMORY_TOKEN` privately for this installation. Issue a dedicated `read,write` space token for full mode. Reserve review privileges for a separate reviewer.
 
 ```bash
 octop-memory install antigravity --url http://127.0.0.1:8790/mcp/

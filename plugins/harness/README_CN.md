@@ -6,8 +6,8 @@
 
 ## 统一 CLI
 
-**尚未发布。** 当前源码的[宿主适配器安装入口](../../docs/integrations_CN.md#安装宿主适配器)已包含相同的终端脚本。
-在仓库根目录运行 `pip install '.[cli]'` 和 `octop-memory adapters`。设置好 `OCTOP_MEMORY_TOKEN` 后，
+从 `octop-memory` 1.0.10 起，[宿主适配器安装入口](../../docs/integrations_CN.md#安装宿主适配器)包含相同的终端脚本。
+运行 `python -m pip install 'octop-memory[cli]>=1.0.10'`，再运行 `octop-memory adapters`。设置好 `OCTOP_MEMORY_TOKEN` 后，
 每次安装只需选择一条命令。
 
 ```bash
@@ -20,7 +20,7 @@ octop-memory install codex --url http://127.0.0.1:8790/mcp/
 
 ## 快速安装（一行）
 
-旧脚本默认从远端 `main` 安装。仅当前源码具备的功能请使用上面的统一 CLI 或下方本地安装。下例假定已在本机私下设置 `OCTOP_MEMORY_TOKEN`，请替换服务地址。
+旧脚本默认从远端 `main` 安装。如需使用本地改动，请按下方说明从本地安装。下例假定已在本机私下设置 `OCTOP_MEMORY_TOKEN`，请替换服务地址。
 
 macOS / Linux：
 
@@ -64,8 +64,8 @@ octop-memory-harness install --terminals codex --url https://memory.example.com/
 | DSH | — | `~/.dsh/bundles/dsh-octop-memory/` + profile | 原生插件 `dsh-octop-memory`（npm 安装，进程内召回/上报），不装 hook 桥接 |
 | Codex | `~/.codex/hooks/` | `~/.codex/config.toml`，hooks 可沿用现有 `hooks.json` | UserPromptSubmit 召回 + Stop 上报，MCP 开放 `memory_get` 和 `memory_save` |
 | Cursor | `~/.cursor/hooks/` | `~/.cursor/hooks.json` | `beforeSubmitPrompt` 召回和 `stop` 采集，不注册 MCP 工具 |
-| CodeBuddy CLI | `~/.codebuddy/octop-memory/` | `~/.codebuddy/settings.json` | `UserPromptSubmit` 召回 + `Stop` 采集并请求服务端提取（尚未发布） |
-| Antigravity | `~/.octop-memory/antigravity/<scope>/hooks/` | 全局或项目 `hooks.json`、`mcp_config.json` | 新装默认 `PreInvocation` 召回和 `Stop` 上报，可选只读或仅 MCP（尚未发布） |
+| CodeBuddy CLI | `~/.codebuddy/octop-memory/` | `~/.codebuddy/settings.json` | `UserPromptSubmit` 召回 + `Stop` 采集并请求服务端提取 |
+| Antigravity | `~/.octop-memory/antigravity/<scope>/hooks/` | 全局或项目 `hooks.json`、`mcp_config.json` | 新装默认 `PreInvocation` 召回和 `Stop` 上报，可选只读或仅 MCP |
 
 DSH 原生插件在独立仓库发布：<https://github.com/ArvinQi/dsh-octop-memory>。
 
@@ -114,7 +114,7 @@ octop-memory-harness install --terminals codebuddy --url http://127.0.0.1:8790/m
 
 ## Antigravity MCP
 
-**当前源码，尚未发布。** 需要支持[原生钩子](https://antigravity.google/docs/hooks/)的 Antigravity、Node.js 18+ 和 Python 3.12+。先用本机环境变量 `OCTOP_MEMORY_TOKEN` 提供这个安装独用的空间凭据。全量模式用 `read,write`，审核权限留给独立审核端。
+需要支持[原生钩子](https://antigravity.google/docs/hooks/)的 Antigravity、Node.js 18+ 和 Python 3.12+。先用本机环境变量 `OCTOP_MEMORY_TOKEN` 提供这个安装独用的空间凭据。全量模式用 `read,write`，审核权限留给独立审核端。
 
 ```bash
 octop-memory install antigravity --url http://127.0.0.1:8790/mcp/

@@ -11,12 +11,14 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+## [1.0.10] - 2026-12-30
+
 ### Added
 
-- Discover all ten host adapters with `octop-memory adapters`. CodeBuddy CLI and Wally now support automatic recall, turn capture and server-side extraction. Fresh Antigravity installs enable native hooks, while existing MCP-only registrations keep their settings.
-- Hermes and OpenClaw can share an HTTP MCP space with `--url` and switch back with `--local`. Fresh installs default to local storage. Switching modes leaves existing history in place.
+- Discover all ten host adapters with `octop-memory adapters` and start setup with `octop-memory install <host>` (#152). CodeBuddy CLI and Wally now support automatic recall, turn capture and server-side extraction. Fresh Antigravity installs enable native hooks, while existing MCP-only registrations keep their settings.
+- Hermes and OpenClaw can share an HTTP MCP space with `--url` and switch back with `--local`. Fresh installs default to local storage. Switching modes leaves existing history in place. OpenClaw still requires the matching npm plugin and bridge.
 - [#148](https://github.com/TencentCloud/octop-memory/pull/148) adds read-only conflict triage with `entity dream --review-conflicts`. With managed embeddings enabled, opt in to `embedding.prompt_fallback_only` to query vectors only after a complete lexical miss within the automatic recall deadline. Explicit searches keep their existing behavior.
-- Optional `embedding.contextual_query` and a local ONNX `embedding.reranker` for Atom-only search. Both reuse the existing projection and default to off. Local ONNX models may also use `pooling="cls"` in a separate projection. Masked mean remains the default.
+- Optional `embedding.contextual_query` and a local ONNX `embedding.reranker` for Atom-only search. Both reuse the existing projection and default to off (#141). Local ONNX models may also use `pooling="cls"` in a separate projection. Masked mean remains the default.
 - Store independent topics across facts. People share one Person model with an account role. Upgrades retain legacy User inputs, IDs, evidence and v1 backups. Explicit participants stay out of owner diaries and ambiguous account writes enter review.
 - Explicit `corpus="evidence"` search on Python, bridge and standalone MCP returns dialogue quotations with speaker roles and source paths.
 - Optional local ONNX mean-pooled embeddings for the managed Chroma projection. Existing embedding providers and the disabled default are preserved.
@@ -24,9 +26,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ### Changed
 
+- Back up the database before upgrading and upgrade all writers sharing it together. Schema v4 backfills topic links once. For participant-only lists, exclude people with `is_owner` set (#139). For capture-only Wally setups, set both `recall` and `extract` to `false` before upgrading (#152).
 - Candidate v3.1 evaluates each claim in one extraction pass and links eligible short replies to their questions. Recall checks the speaker, object and effective date before selecting complementary evidence within the existing budget.
-- Exports with supported retention controls use JSONL v2 to preserve restrictions on import. Other exports keep v1. Protected portable packages require `host_rewrite=keep`.
-- Candidate v3.0 uses a shorter prompt for evidence, meaning and duration. Optional scope, aspect, value and relation fields preserve older records. Promotion checks quotations and comparable values, with at most one model comparison per candidate.
+- Exports with supported retention controls use JSONL v2 to preserve restrictions on import. Other exports keep v1. Check that the importer supports v2. Protected portable packages require `host_rewrite=keep`.
+- Candidate v3.0 uses a shorter prompt for evidence, meaning and duration. Optional scope, aspect, value and relation fields preserve older records. Promotion checks quotations and comparable values, with at most one model comparison per candidate. This partially addresses false conflict reports in Chinese (#109, #140, reported by @vincentyang2026).
 - Codex `host-facts/v2` changes now require human approval before replacement. Similar wording alone cannot select an Atom to retire. MCP review and proposal retries exclude withdrawn sources, including citations added by a repeat.
 - Authorized callers can request a single untrusted historical quote with `MemoryService.recall(include_evidence=True)`. Default prefetch stays Atom-only. SQLite and PostgreSQL retain exclusion markers for surviving sources when rejected drafts and retired facts are purged.
 - Hybrid retrieval checks live scope and provenance before spending the semantic quota and favors independent evidence. Mixed tool results share a single Atom/raw allowance. A late semantic hit no longer repeats an already selected raw citation.
@@ -39,22 +42,20 @@ Community PRs and adopted issue reports are credited inline per release and coll
 - Recheck withdrawn Atom and raw sources in tool searches and older links, including assistant-only citations. Improve handling of project switches and missing fields.
 - Report optional per-call stage timings and skip caching timed-out results. Allow shorter ONNX queries and break equal-distance ties within returned Chroma hits by ID.
 - Filter managed vector neighbors by resolved owner before truncation. Share the local CPU graph across live providers with the same model file, revision and thread count.
-- Distinguish calendar and rolling dates. Check project scope, environments and requested fields for prompt hits, look up exact identifiers early, and reduce lexical ranking work for common English and Chinese terms on both SQL backends.
+- Distinguish calendar and rolling dates. Check project scope, environments and requested fields for prompt hits, look up exact identifiers early, and reduce lexical ranking work for common English and Chinese terms on both SQL backends (#85, #139).
 - Combine lexical, temporal and optional semantic evidence for automatic Atom recall. Apply entity limits after duplicate suppression and budget checks. Keep exact identifiers distinct and limit background reads after timeouts.
 - Filter explicit user withdrawals during extraction, prompt recall and indexing. New exact-statement cutoffs use namespace metadata without deleting raw history. Structured speaker metadata can disambiguate a quoted speaker during extraction.
+- Update bilingual contribution and terminal setup guides (#96). Add an explicit release merge confirmation and split the agent guide by task (#137, #147, by @liukewia).
 
 ### Fixed
 
-- Ask the candidate extractor to keep each fact and its search phrases in the language of the supporting statement, including batches with multiple languages. Existing memories stay unchanged.
-- Candidate extraction can retry a batch once when every item has an incompatible subject role or a missing or invalid recommended action. Recovered candidates require review. An unsuccessful retry leaves the extraction cursor unchanged.
-
+- Ask the candidate extractor to keep each fact and its search phrases in the language of the supporting statement, including batches with multiple languages. Existing memories stay unchanged (#154).
+- Candidate extraction can retry a batch once when every item has an incompatible subject role or a missing or invalid recommended action. Recovered candidates require review. An unsuccessful retry leaves the extraction cursor unchanged (#153).
 - Preserve valid JSON containing nested code fences and keep failed extraction batches retryable. Recheck withdrawn or restricted evidence during approval, consolidation, page regeneration and cleanup.
 - Keep account writes and duplicate detection scoped to one owner. Conflicting transcript speakers, ambiguous accounts and unsafe preference changes stay in review. Personal follow-ups and contact lookups check the resolved person.
 - Explicit history lookup keeps evidence from completed terms when another term times out. Search warns about incomplete results, including when there are no hits.
 - Aggregate questions give distinct supporting records priority. A deployment port alone no longer answers a request for elapsed minutes. Explicit raw search identifies known speakers in `role_hint`. Try `/history` and `/open 1` in [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval). The general recall benchmarks and trial now live there.
-
 - Explicit search can return a passage from a long raw turn that would exceed the result budget. It prioritizes the requested speaker and checks nearby evidence for supported personal questions. Read the source by its original path. The interactive trial keeps project focus for `/search`.
-
 - Recall checks ticket numbers and release identifiers in the displayed fact, and topical requests about the last conversation can reach older decisions. PostgreSQL can find Chinese phrases inside longer archived sentences. Tool search combines terms across archived turns, refreshes after edits, and returns readable `page/<entity_id>.md` paths for matching headlines.
 - Preserve externally assigned dialogue IDs when a search hit is opened with `memory_get`.
 - Roll back entity merges on journal failure, update both owner counts and refresh derived owner metadata after commit. Recheck cached ownership before returning a hit.

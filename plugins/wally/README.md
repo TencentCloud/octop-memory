@@ -41,9 +41,9 @@ turns. Restart Wally after changing code or settings. Hot reload is unsupported.
    the JSON file. With Docker, mount it read-only and use a URL reachable from that
    container. Use HTTPS across hosts. Leave Wally extensions enabled. Without the
    variable the extension is idle.
-4. Choose one installation method. With the [unified CLI](../../docs/integrations.md#install-a-host-adapter)
-   built from this checkout (unreleased), run the first command as the Wally service account
-   to install directly. The second command creates a ZIP to upload in the Wally extension manager.
+4. Choose one installation method. To use the [unified CLI](../../docs/integrations.md#install-a-host-adapter),
+   run `python -m pip install 'octop-memory[cli]>=1.0.10'`. Run the first command below as the Wally service
+   account to install directly. The second command creates a ZIP to upload in the Wally extension manager.
    Review any differing files before adding `--force` to replace them.
 
    ```sh

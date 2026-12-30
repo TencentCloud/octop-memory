@@ -21,9 +21,9 @@
 - `OCTOP_CODEX_EXTRACTION=codex` 会在 Stop 上报后按需续跑当前模型，消耗 Codex 额度。先用 `memory_codex_related` 核对已有记录。可跳过，或通过一次 `memory_propose(facts=[...])` 提交 1–3 条长期事实、偏好或决定。每条附用户消息 ID 和原文短引，跳过临时指令和纯提问。仅在用户明确要求保存时用 `memory_save`。
 - `OCTOP_CODEX_EXTRACTION=octop` 使用 Octop 模型。按「共享记忆」的接入指令配置 `OCTOP_CODEX_REVIEW_URL=<Octop 地址>/api/memory-mcp/codex-review`，使用 HTTPS 或本机回环地址。启用面板同步时安装前另设 `OCTOP_CODEX_PANEL_SYNC=1`，在面板为本终端读写凭据选择模型并点击「应用到终端」。支持同步的钩子会在回合结束时拉取模式，断线时沿用上次成功应用的模式。
 
-## CodeBuddy CLI 自动召回和服务端提取（源码版）
+## CodeBuddy CLI 自动召回和服务端提取
 
-> 请只为独立运行的 `@tencent-ai/codebuddy-code` 接入 Octop Memory。先核对 Node.js、Python 3.12+（Windows 还需 Git Bash）和服务端提取模型。用本机 `OCTOP_MEMORY_TOKEN` 提供专用读写凭据，不要输出密钥。从支持 CodeBuddy 的源码构建 CLI 后运行 `octop-memory install codebuddy --url <MCP 地址>`。若继续使用独立安装器，在仓库根目录运行 `python -m pip install --upgrade ./plugins/harness`，再执行 `octop-memory-harness install --terminals codebuddy --url <MCP 地址>`。两种方式选一种。升级仅采集版时也要重装钩子。核对 `UserPromptSubmit` 召回和 `Stop` 采集，提醒我重启 CLI。无需注册 MCP 工具或启用 Codex 自提取。只用获准的新测试会话验证，不上传历史对话。
+> 请只为独立运行的 `@tencent-ai/codebuddy-code` 接入 Octop Memory。先核对 Node.js、Python 3.12+（Windows 还需 Git Bash）和服务端提取模型。用本机 `OCTOP_MEMORY_TOKEN` 提供专用读写凭据，不要输出密钥。使用 `octop-memory` 1.0.10 或更高版本的统一 CLI 运行 `octop-memory install codebuddy --url <MCP 地址>`。若继续使用独立安装器，在仓库根目录运行 `python -m pip install --upgrade ./plugins/harness`，再执行 `octop-memory-harness install --terminals codebuddy --url <MCP 地址>`。两种方式选一种。升级仅采集版时也要重装钩子。核对 `UserPromptSubmit` 召回和 `Stop` 采集，提醒我重启 CLI。无需注册 MCP 工具或启用 Codex 自提取。只用获准的新测试会话验证，不上传历史对话。
 
 项目级安装追加 `--project <dir>`，避免全局和项目重复注册。详见 [CodeBuddy CLI](README_CN.md#codebuddy-cli)。Wally 托管的 CodeBuddy 与 Wally Harness 共用下文的 Wally 扩展。
 
@@ -45,7 +45,7 @@
 
 ## 规则（必须遵守）
 
-1. 先运行 `octop-memory adapters --json` 和 `octop-memory install <host> --help`。清单表示 CLI 支持哪些适配器。若旧包缺少入口，沿用旧命令，或在 Python 3.12+ 独立虚拟环境中从包含目标宿主的源码根目录运行 `python -m pip install '.[cli]'` 后复查。不要假设已发布的包或远端 `main` 包含本地改动。
+1. 先运行 `octop-memory adapters --json` 和 `octop-memory install <host> --help`。清单表示 CLI 支持哪些适配器。若旧包缺少入口，沿用旧命令，或在 Python 3.12+ 独立虚拟环境中运行 `python -m pip install 'octop-memory[cli]>=1.0.10'` 后复查。不要假设已发布的包或远端 `main` 包含本地改动。
 2. 终端使用 `OCTOP_MEMORY_URL`（例如 `http://127.0.0.1:8790/mcp/`，远程用 HTTPS）和本机私密提供的 `OCTOP_MEMORY_TOKEN`。同一 URL 可对应多个空间，每个接入端单独签发最小权限凭据。需要采集时用 `read,write`，审核权限留给独立审核端。不要把密钥写入命令参数、对话、日志或仓库，不要复制安装器的私有配置到项目。
 3. 只执行适用的一条安装命令。升级沿用原安装范围，支持项目模式的终端附加 `--project <dir>`（PowerShell 脚本用 `-Project <dir>`）。保留已有的其他钩子和插件。使用统一 CLI 时无需另装 `octop-memory-harness`。
 
@@ -76,8 +76,8 @@ octop-memory install codex --url $env:OCTOP_MEMORY_URL
 这些宿主有自己的配置方式，请跳过上面的终端安装命令。
 
 - [Wally](../wally/README_CN.md)　在服务端执行 `octop-memory install wally --data-dir /path/to/wally-data`，或用 `--zip wally.zip` 打包后上传。仍支持手动复制扩展。将 `OCTOP_WALLY_CONFIG` 指向服务账号私有的 JSON 文件，配置稳定的实例名、每个账号独立的空间和读写凭据，重启 Wally。旧版若需保持仅采集，**升级前**将 `recall` 和 `extract` 都设为 `false`，省略时都默认开启。
-- [Hermes](../../docs/integrations_CN.md#hermes)　远程仅用于单用户专属 `HERMES_HOME`。先确认该 profile 不处理群聊或其他用户的请求。在网关实际使用的 Python 环境安装当前源码包并验证 `import octop_memory.adapters.remote`。首装远程模式运行 `octop-memory install hermes --url <MCP 地址>`。已有 provider 时先核对自定义改动，备份后用 `--force` 替换。用 `--local --force` 切回本地。重启网关，检查 `hermes memory status` 和 `octop-memory doctor hermes`。`prefetch` 召回已有 Atom，`sync_turn` 在后台采集原文。只有远程模式默认请求服务端提取。
-- [OpenClaw](../../docs/integrations_CN.md#openclaw)　远程模式需要从本次源码构建的 npm 插件和 Python bridge。先运行 `octop-memory install openclaw --url <MCP 地址> --dry-run`，备份并核对插件配置，再去掉 `--dry-run` 执行。远程默认 `hybrid` 预取、`agent_end` 采集并请求提取。在所有者私聊中测试。远程需要宿主提供 `memoryAudience.kind=owner-private`、匹配的 Agent ID 和 `assertMemoryAudienceCurrent` 校验。自动流程还要求 `before_prompt_build` 提供 `currentUserMessage`、会话和运行标识。群聊与缺少这些能力的旧宿主请勿宣称自动记忆已生效。可用 `--no-extract` 仅关闭提取。用 `--local` 恢复本地库。重启网关后用 `octop-memory doctor openclaw` 检查配置，核对实际提示词是否出现命中。
+- [Hermes](../../docs/integrations_CN.md#hermes)　远程仅用于单用户专属 `HERMES_HOME`。先确认该 profile 不处理群聊或其他用户的请求。在网关实际使用的 Python 环境安装 `octop-memory[cli]>=1.0.10` 并验证 `import octop_memory.adapters.remote`。首装远程模式运行 `octop-memory install hermes --url <MCP 地址>`。已有 provider 时先核对自定义改动，备份后用 `--force` 替换。用 `--local --force` 切回本地。重启网关，检查 `hermes memory status` 和 `octop-memory doctor hermes`。`prefetch` 召回已有 Atom，`sync_turn` 在后台采集原文。只有远程模式默认请求服务端提取。
+- [OpenClaw](../../docs/integrations_CN.md#openclaw)　远程模式需要 `octop-memory[cli]>=1.0.10` 提供的 Python bridge，并另行安装从对应 Git 标签构建的 npm 插件。先运行 `octop-memory install openclaw --url <MCP 地址> --dry-run`，备份并核对插件配置，再去掉 `--dry-run` 执行。远程默认 `hybrid` 预取、`agent_end` 采集并请求提取。在所有者私聊中测试。远程需要宿主提供 `memoryAudience.kind=owner-private`、匹配的 Agent ID 和 `assertMemoryAudienceCurrent` 校验。自动流程还要求 `before_prompt_build` 提供 `currentUserMessage`、会话和运行标识。群聊与缺少这些能力的旧宿主请勿宣称自动记忆已生效。可用 `--no-extract` 仅关闭提取。用 `--local` 恢复本地库。重启网关后用 `octop-memory doctor openclaw` 检查配置，核对实际提示词是否出现命中。
 
 **Hermes 和 OpenClaw 的后端选择**　首装省略 `--url` 默认用本地库，原有远程安装重装时保留远程模式。切换后端不迁移历史。远程安装在本机单独提供 `OCTOP_MEMORY_TOKEN`，每个宿主绑定一个可信用户的空间。共用同一空间时仍为每个接入端分别签发 `read,write` 凭据。切换后重启宿主。远程连接失败时检查配置和服务，不得自行切回本地。`doctor` 不验证联网或候选生成，按下方步骤另验。远程提取在记忆服务端配置模型，`capture.extract_on_agent_end=false` 只关闭提取，`privacy.store_raw_content=false` 阻止自动上报原文。
 

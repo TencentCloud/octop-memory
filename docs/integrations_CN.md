@@ -12,15 +12,15 @@
 
 **用的是 Octop 内置 Agent？** 它由 [Octop 与 octop-harness](agent/PROJECT_MAP.md#repository-integration-map) 负责接线，在产品内管理记忆。下表用于外部宿主。自研 Agent 可直接看[接口选择](#自研-agent)。
 
-**当前源码，尚未发布。** 在包含这些适配器的仓库根目录，用 Python 3.12+ 虚拟环境安装一次。已有记忆服务时用 `.[cli]`，自建服务时改用 `.[server]`，后者已包含 CLI。
+请使用 Python 3.12+ 虚拟环境。已有记忆服务时按下方命令安装 CLI。自建服务时改用 `octop-memory[server]>=1.0.10`，其中已包含 CLI。
 
 ```bash
-python -m pip install '.[cli]'
+python -m pip install 'octop-memory[cli]>=1.0.10'
 octop-memory adapters
 octop-memory install codex --help
 ```
 
-`adapters` 列出支持的宿主和能力，`adapters --json` 便于脚本读取。它不检查本机启用状态。旧包可能同版本但没有此命令，请检查当前环境和安装来源。可把[接入提示词](../plugins/harness/AI-SETUP.md)交给本机助手，凭据只在本机提供。
+`adapters` 列出支持的宿主和能力，`adapters --json` 便于脚本读取。它不检查本机启用状态。若找不到此命令，请检查当前环境和安装来源。可把[接入提示词](../plugins/harness/AI-SETUP.md)交给本机助手，凭据只在本机提供。
 
 ### 选择运行宿主
 
@@ -88,7 +88,7 @@ Python 宿主优先使用 `MemoryService`；跨语言或隔离进程通过 stdio
 | 阶段 | 调用与契约 |
 |---|---|
 | 初始化 | `Memory(namespace=..., backend_config={"db_path": ...})`，再构造 `MemoryService(memory, llm=..., config=..., host=...)` |
-| 显式保存 | `service.save(content, topic=...)` 建立 canonical 记忆并返回 tree leaf，无需 LLM。未发布/develop 新增 `kind="Fact"/"Preference"/"Decision"/"Task"`；调用方选择，与 topic/实体类型分别处理。省略仍为 Fact；v1.0.3 尚无 kind 参数。 |
+| 显式保存 | `service.save(content, topic=...)` 建立 canonical 记忆并返回 tree leaf，无需 LLM。从 v1.0.4 起支持 `kind="Fact"/"Preference"/"Decision"/"Task"`；调用方选择，与 topic/实体类型分别处理。省略仍为 Fact；v1.0.3 尚无 kind 参数。 |
 | 回合结束 | `capture_turn(user=..., assistant=..., session_id=..., thread_id=...)` 按 policy 写 L0；是否放后台由宿主决定 |
 | 提炼 | `extract(session_id, incremental=True, promote=True, regen_pages=True)`；同步调用，应在回复路径外执行；检查 `failure_reason` 与各阶段结果 |
 | prompt 注入 | `recall(query, session_id=..., thread_id=..., manual_context=...)`，使用返回的 `rendered` 或 `snippets` |
@@ -336,7 +336,7 @@ Hermes 适配要求具备 `MemoryProvider` 接口的 v0.10.0+。安装说明不�
 
 ## 终端客户端
 
-当前源码中的两种接入方式沿用 Codex 的服务端提取流程，尚未发布。选择与运行环境对应的一种，避免重复召回和采集。
+两种接入方式均沿用 Codex 的服务端提取流程。选择与运行环境对应的一种，避免重复召回和采集。
 
 - 独立运行的 [CodeBuddy CLI](../plugins/harness/README_CN.md#codebuddy-cli) 使用 `UserPromptSubmit` 和 `Stop` 双钩子。将 `OCTOP_MEMORY_TOKEN` 设为专用空间凭据，再执行 `octop-memory install codebuddy --url http://127.0.0.1:8790/mcp/`。独立安装器仍支持 `octop-memory-harness install --terminals codebuddy --url http://127.0.0.1:8790/mcp/`。从仅采集版升级时要重新安装钩子。
 - Wally Harness 和 Wally 托管的 CodeBuddy 共用 [Wally 扩展](../plugins/wally/README_CN.md)。
@@ -389,9 +389,9 @@ Codex 安装器还会通过 Streamable HTTP MCP 开放 `memory_get` 和 `memory_
 
 ## OpenClaw
 
-### 共享空间（当前源码，尚未发布）
+### 共享空间
 
-先安装本次 Python CLI 和 bridge。远程还需要配套的 TypeScript 插件。请从该版本源码根目录执行下列命令，或直接[安装](https://docs.openclaw.ai/cli/plugins)同一构建提供的本地 `.tgz`。升级时先备份并核对原有插件。发布的同版本号旧包可能没有远程支持。
+先安装本次 Python CLI 和 bridge。远程模式还需要配套版本标签（v1.0.10 或更高）中的 TypeScript 插件。请从该版本源码根目录执行下列命令，或直接[安装](https://docs.openclaw.ai/cli/plugins)同一构建提供的本地 `.tgz`。升级时先备份并核对原有插件。发布的同版本号旧包可能没有远程支持。
 
 ```bash
 cd plugins/openclaw/octopmemory
@@ -496,11 +496,11 @@ OpenClaw 本地模式的 `capture.extract_on_agent_end` 还需要配置 `llm.end
 
 ## Hermes
 
-### 共享空间（当前源码，尚未发布）
+### 共享空间
 
 **仅适用于单用户专属 profile。** 同一个 `HERMES_HOME` 共用一套远程凭据，宿主可能不提供作者或聊天类型。请勿将该 profile 用于群聊、多人网关或其他用户的私聊。
 
-用 `hermes --print-runtime-command` 确认网关解释器。在该 Python 环境里安装当前源码的 `.[cli]` 并验证 `import octop_memory.adapters.remote`。在本机私下设置 `OCTOP_MEMORY_TOKEN`。下面是初次安装步骤，已有 provider 时请先备份，再给安装命令加 `--force`。自定义路径可指定 `--hermes-home` 和 `--hermes-source`，诊断时沿用。
+用 `hermes --print-runtime-command` 确认网关解释器。在该 Python 环境里安装 `octop-memory[cli]>=1.0.10` 并验证 `import octop_memory.adapters.remote`。在本机私下设置 `OCTOP_MEMORY_TOKEN`。下面是初次安装步骤，已有 provider 时请先备份，再给安装命令加 `--force`。自定义路径可指定 `--hermes-home` 和 `--hermes-source`，诊断时沿用。
 
 ```bash
 octop-memory install hermes --url http://127.0.0.1:8790/mcp/
@@ -542,7 +542,7 @@ hermes memory status
 在该解释器中安装 `octop-memory[cli]` 后再重启网关。
 
 仓库没有向 PyPI 发布独立的 `octop-memory-hermes` 插件包（按该命令执行会 404）；
-尚未发布的 `octop-memory install hermes` 命令与仓库内的端到端验证共用 `plugins/hermes/octopmemory/installer.py` 复制并激活 provider。
+`octop-memory install hermes` 命令与仓库内的端到端验证共用 `plugins/hermes/octopmemory/installer.py` 复制并激活 provider。
 维护者也可用 `scripts/build-hermes-plugin.sh` 生成独立插件目录另行分发。本仓不假定插件已被上游内置收录。
 
 ### 配置和文件

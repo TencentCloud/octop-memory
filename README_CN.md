@@ -63,7 +63,7 @@
 
 ## 🚀 快速开始
 
-当前版本：**1.0.9**。更新内容见[中文更新日志](CHANGELOG_CN.md)。
+当前版本：**1.0.10**。更新内容见[中文更新日志](CHANGELOG_CN.md)。
 
 ### 方式一：嵌入 Python 应用（核心零依赖）
 
@@ -104,12 +104,12 @@ print(result.rendered)
 
 ### 方式二　让多个 Agent 共享一个 HTTP MCP 空间
 
-**已有服务**请直接看[十种宿主的接入表](docs/integrations_CN.md#安装宿主适配器)。Wally 在服务端安装扩展，独立终端在本机安装。当前源码中的 Hermes 和 OpenClaw 首装加 `--url` 即使用共享空间，省略则各用本地库。切换不会同步历史数据。
+**已有服务**请直接看[十种宿主的接入表](docs/integrations_CN.md#安装宿主适配器)。Wally 在服务端安装扩展，独立终端在本机安装。Hermes 和 OpenClaw 首装加 `--url` 即使用共享空间，省略则各用本地库。切换不会同步历史数据。
 
-**自建服务**可用下例接入 Codex。统一安装命令尚未发布，请在包含适配器的源码根目录使用 Python 3.12+ 虚拟环境。终端一创建空间、签发专用 token 并保持服务运行。要自动提取候选，先[配置服务端模型](SERVER.md#server-side-extraction)。
+**自建服务**可用下例接入 Codex。请使用 Python 3.12+ 虚拟环境。终端一创建空间、签发专用 token 并保持服务运行。要自动提取候选，先[配置服务端模型](SERVER.md#server-side-extraction)。
 
 ```bash
-python -m pip install '.[server]'
+python -m pip install 'octop-memory[server]>=1.0.10'
 octop-memory adapters
 octop-memory space create my-project --backend sqlite
 octop-memory token create --space my-project --name codex-laptop --scope read,write
@@ -125,7 +125,7 @@ octop-memory install codex --url http://127.0.0.1:8790/mcp/
 unset OCTOP_MEMORY_TOKEN
 ```
 
-重启并检查 Codex 的 `/hooks` 和 `/mcp`，再[验证采集、提取、审核和召回](docs/integrations_CN.md#启用与验证)。[Antigravity](plugins/harness/README_CN.md#antigravity-mcp) 在当前源码中首次安装默认启用 `PreInvocation` 召回和 `Stop` 采集。旧的纯 MCP 安装保留原模式。其他支持 Streamable HTTP MCP 的客户端也可在私有配置中直接注册工具，自动记忆需要另接回合事件。
+重启并检查 Codex 的 `/hooks` 和 `/mcp`，再[验证采集、提取、审核和召回](docs/integrations_CN.md#启用与验证)。[Antigravity](plugins/harness/README_CN.md#antigravity-mcp) 首次安装默认启用 `PreInvocation` 召回和 `Stop` 采集。旧的纯 MCP 安装保留原模式。其他支持 Streamable HTTP MCP 的客户端也可在私有配置中直接注册工具，自动记忆需要另接回合事件。
 
 ```json
 {
@@ -209,14 +209,14 @@ PostgreSQL 上执行 `thread prune` 前先核实 `--thread-id` 的归属。全�
 
 ## 🔌 外部 Agent 适配
 
-按实际运行位置选择[宿主、命令和自动记忆能力](docs/integrations_CN.md#安装宿主适配器)，或把[接入提示词](plugins/harness/AI-SETUP.md)交给本机助手。统一 CLI 尚未发布。已有安装可沿用原命令和配置，升级前请看[现有安装注意事项](docs/integrations_CN.md#已有安装与升级)。
+按实际运行位置选择[宿主、命令和自动记忆能力](docs/integrations_CN.md#安装宿主适配器)，或把[接入提示词](plugins/harness/AI-SETUP.md)交给本机助手。安装 `octop-memory[cli]>=1.0.10` 即可使用统一 CLI。已有安装可沿用原命令和配置，升级前请看[现有安装注意事项](docs/integrations_CN.md#已有安装与升级)。
 
 | 接入方式 | 适用场景 | 入口 |
 |---|---|---|
 | 独立 HTTP MCP 服务 | 多个客户端/终端共享同一记忆空间 | `octop-memory serve`（[SERVER.md](SERVER.md)） |
 | 终端客户端 | Codex、Claude Code、Cursor、独立 CodeBuddy CLI、Kiro、DSH 和 Antigravity | `octop-memory install <host>` 或 `octop-memory-harness install --terminals <host>` |
-| CodeBuddy 和 Wally（尚未发布） | 回合前召回已生效的 Atom，回合后采集原文并请求服务端提取 | [CodeBuddy CLI](plugins/harness/README_CN.md#codebuddy-cli) · [Wally Harness 和 Wally 托管的 CodeBuddy](plugins/wally/README_CN.md) |
-| 原生插件 | 本地库或共享 HTTP MCP 空间（远程模式尚未发布） | [OpenClaw](docs/integrations_CN.md#openclaw) 和 [Hermes](docs/integrations_CN.md#hermes) |
+| CodeBuddy 和 Wally | 回合前召回已生效的 Atom，回合后采集原文并请求服务端提取 | [CodeBuddy CLI](plugins/harness/README_CN.md#codebuddy-cli) · [Wally Harness 和 Wally 托管的 CodeBuddy](plugins/wally/README_CN.md) |
+| 原生插件 | 本地库或共享 HTTP MCP 空间 | [OpenClaw](docs/integrations_CN.md#openclaw) 和 [Hermes](docs/integrations_CN.md#hermes) |
 | Python 进程内 | 自有 Agent / Python 应用 | `MemoryService.capture_turn()` / `recall()` / `search()` / `get()` / `extract()` |
 | JSON-RPC bridge | 跨语言或独立进程 | stdio `octopmemory-bridge` |
 
