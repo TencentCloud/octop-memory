@@ -395,6 +395,9 @@ Common overrides, merged into `plugins.entries.octopmemory.config`:
 
 To enable adaptive ranking in `MemoryService.search()`, set `recall.raw_policy` to `adaptive`
 and recreate the service. This mode ranks facts, page headlines and eligible passages together.
+If a long passage matches only part of a question, search can use the remaining time to look up
+missing terms in the original messages. Both searches share the same visibility rules and limits.
+Each source event contributes at most one raw excerpt.
 Automatic prompt injection still selects only Atoms by default. Supply the current thread and
 session IDs to exclude current dialogue. Use `corpus="evidence"` to search original dialogue directly.
 

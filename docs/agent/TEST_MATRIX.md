@@ -5,6 +5,12 @@ Record actual code-task results in [HANDOFF](HANDOFF.md), not dated test-count b
 
 For adaptive tool retrieval, run `pytest tests/test_backend_parity.py tests/test_migration_rename_preview.py -k 'adaptive or window or diary or rename'` on both databases. Exercise current-session exclusion, source withdrawal, overlapping text, index backfill, deletion, namespace copy and automatic prompt isolation. Check that general searches never query the diary, even for personal questions, and that general path lookup rejects Episode paths. Verify that eligible original messages and dedicated diary readers still work.
 
+For a multi-part query, put one answer near the end of a long event and the other in a short message.
+Check both answers in the first 200 characters of the returned excerpts, reverse their order
+and repeat with two long events. A question repeated in a transcript should not prevent a lookup.
+Check that a shared event appears only once, hidden sources stay excluded and the result limit holds.
+Compare coverage per question and latency under the same time, result and token budgets.
+
 ## Basic checks
 
 Run from the repository root with Python 3.12+. Install the dev group through `make install` first.

@@ -633,6 +633,13 @@ windows with 140-character overlap. Keep the source event and its retention cont
 This trades additional writes and disk space for a bounded lookup. Adaptive tool search gives
 complementary sources early positions and rewards additional query coverage later, without a
 second layer sort. Explicit history review and automatic prompt selection retain separate policies.
+
+A long passage can match one part of a question while a short message answers another.
+Use the remaining raw search time to probe missing terms. Combine window and ordinary message
+hits by event ID before allocating result slots. This keeps a repeated event from consuming
+multiple slots and preserves the existing ranking and budgets. A term match alone cannot
+establish that the excerpt answers the question.
+
 Keep Episode summaries out of general search and path lookup. A first-person query about an interview
 can refer to software or to a past experience. Keywords alone cannot establish a request to read the diary.
 Eligible original messages remain searchable under the raw policy. Diary tools, digests and proactive care

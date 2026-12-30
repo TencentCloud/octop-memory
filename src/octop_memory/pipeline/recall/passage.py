@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from heapq import merge
 
+from octop_memory.pipeline.recall.observations import is_observation
 from octop_memory.pipeline.recall.parser import reference_spans
 
 # Some hosts show only 200 characters. Leave room for the words around
@@ -29,6 +30,19 @@ def passage_pattern(terms: dict[str, float]) -> re.Pattern[str] | None:
     if han:
         parts.append(han)
     return re.compile("|".join(parts), re.I) if parts else None
+
+
+def window_preview(text: str, pattern: re.Pattern[str] | None) -> str:
+    """Bring a late match into the host preview without clipping later evidence."""
+    if len(text) <= _VISIBLE or not pattern or "\n…\n" in text or is_observation(text):
+        return text
+    first = pattern.search(text)
+    if not first or first.end() <= _VISIBLE - 24:
+        return text
+    # Only elide the prefix before the first query term. Preserve the
+    # indexed passage's remaining context, including any exact quotation.
+    start = max(0, first.start() - 96)
+    return "…" + text[start:] if start else text
 
 
 def _best_span(matches: Iterable[tuple[int, int, str]], weights: dict[str, float], *, named: bool) -> tuple[int, int]:

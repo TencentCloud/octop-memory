@@ -1291,6 +1291,142 @@ def _make_digest(**overrides: Any) -> DigestRecord:
 
 
 class TestAdaptiveSearch:
+    @pytest.mark.parametrize(
+        ("tail", "answer", "query"),
+        [
+            ("温室灌溉配置状态是启用。", "阀门是红色。", "温室灌溉配置是什么状态，阀门颜色现在如何？"),
+            (
+                "Greenhouse irrigation is enabled. What color is the valve?",
+                "The valve color is red.",
+                'Is "greenhouse irrigation" enabled? What color is the valve?',
+            ),
+            (
+                "Greenhouse irrigation is enabled.",
+                "The valve is red.",
+                'What is the "greenhouse irrigation" configuration management deployment verification progress? '
+                "What color is the valve?",
+            ),
+        ],
+    )
+    def test_window_leaves_room_for_a_short_second_question(
+        self, backend: Any, tail: str, answer: str, query: str
+    ) -> None:
+        from octop_memory import MemoryService
+
+        backend.save_raw_batch(
+            [_make_raw(id="status", content="overview\n" * 300 + tail), _make_raw(id="color", content=answer)]
+        )
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        hits = service.search(query)["hits"]
+        assert {h["source_id"] for h in hits} == {"status", "color"}
+        assert any(answer in h["snippet"] for h in hits)
+
+    def test_adaptive_window_survives_supplemental_timeout(self, backend: Any) -> None:
+        from unittest.mock import patch
+
+        from octop_memory import MemoryService
+
+        backend.save_raw(_make_raw(content="overview\n" * 300 + "Greenhouse irrigation is enabled."))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        with patch.object(memory, "search_raw", side_effect=TimeoutError) as lookup:
+            result = service.search('Is "greenhouse irrigation" enabled? What color is the valve?')
+            assert lookup.call_count == 1
+            assert "timed out" in result["warning"]
+            [hit] = result["hits"]
+            assert "Greenhouse irrigation is enabled." in hit["snippet"]
+
+    def test_adaptive_supplement_is_bounded_and_skips_complete_lookups(self, backend: Any) -> None:
+        from unittest.mock import patch
+
+        from octop_memory import MemoryService
+
+        backend.save_raw(_make_raw(content="overview\n" * 300 + "Greenhouse irrigation is enabled."))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        with patch.object(memory, "search_raw", wraps=memory.search_raw) as lookup:
+            assert service.search("greenhouse")["hits"]
+            lookup.assert_not_called()
+            service.search('Is "greenhouse irrigation" enabled? What color is the steel valve for the outdoor pump?')
+            probes = [c.args[0] for c in lookup.call_args_list]
+            assert 0 < len(probes) <= 4
+            assert len(probes) == len(set(probes))
+            assert {"greenhouse", "irrigation", "enabled"}.isdisjoint(probes)
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_window_and_short_event_answer_both_questions(self, backend: Any, reverse: bool) -> None:
+        from octop_memory import MemoryService
+
+        events = [
+            _make_raw(id="status", content="概况。" * 500 + "温室灌溉配置已经启用"),
+            _make_raw(id="color", content="阀门颜色是红色"),
+        ]
+        backend.save_raw_batch(events[::-1] if reverse else events)
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        query = "阀门是什么颜色，温室灌溉配置是什么状态？" if reverse else "温室灌溉配置是什么状态，阀门是什么颜色？"
+        hits = service.search(query, max_results=5, session_id="new", thread_id="new")["hits"]
+        assert len(hits) == 2
+        snippets = {h["source_id"]: h["snippet"] for h in hits}
+        # Harness previews only the first 200 characters of each result.
+        assert "已经启用" in snippets["status"][:200]
+        assert "红色" in snippets["color"][:200]
+        [only] = service.search(query, max_results=1, session_id="new", thread_id="new")["hits"]
+        assert only["source_id"] in snippets
+
+    @pytest.mark.parametrize("long_second", [False, True])
+    def test_quoted_window_keeps_its_passage_and_another_event(self, backend: Any, long_second: bool) -> None:
+        from octop_memory import MemoryService
+
+        # Both probes can match the first event. Its early mention of the valve
+        # must neither take a second slot nor replace the quoted passage.
+        first = "Valve checklist\n" + "overview\n" * 400 + "Greenhouse irrigation is enabled."
+        second = ("maintenance\n" * 200 if long_second else "") + "The valve color is red."
+        backend.save_raw_batch([_make_raw(id="status", content=first), _make_raw(id="color", content=second)])
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        query = 'What is the "greenhouse irrigation" status? What color is the valve?'
+        hits = service.search(query, max_results=5)["hits"]
+        assert len(hits) == 2
+        snippets = {h["source_id"]: h["snippet"] for h in hits}
+        assert "Greenhouse irrigation is enabled." in snippets["status"][:200]
+        assert "The valve color is red." in snippets["color"][:200]
+
+    def test_supplemental_raw_respects_owner_session_and_withdrawal(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        memory.add_entity(_make_entity(canonical_name="Fjord", aliases=[]))
+        color = _make_raw(id="color", content="The Fjord valve color is red.")
+        backend.save_raw_batch(
+            [
+                _make_raw(id="status", content="overview\n" * 400 + "Fjord greenhouse irrigation is enabled."),
+                _make_raw(id="other", content="The Beacon valve color is blue."),
+                _make_raw(id="thread", thread_id="current", content="The Fjord valve color is purple."),
+                _make_raw(id="session", session_id="active", content="The Fjord valve color is green."),
+                _make_raw(id="redacted", payload={"content_redacted": True}, content="The Fjord valve color is pink."),
+                color,
+            ]
+        )
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+
+        def sources() -> set[str]:
+            query = "What is the greenhouse irrigation status for Fjord, and what color is the valve?"
+            hits = service.search(query, thread_id="current", session_id="active")["hits"]
+            return {h["source_id"] for h in hits}
+
+        assert sources() == {"status", "color"}
+        backend.save_raw(
+            _make_raw(
+                id="withdraw",
+                session_id="active",
+                timestamp=color.timestamp + timedelta(seconds=5),
+                content="Please forget that " + color.content,
+            )
+        )
+        assert sources() == {"status"}
+
     def test_flexible_slots_reward_new_terms_over_a_repeated_label(self, backend: Any) -> None:
         from octop_memory import MemoryService
 

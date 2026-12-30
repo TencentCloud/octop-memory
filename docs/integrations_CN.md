@@ -375,6 +375,7 @@ setup 默认数据位于 `~/.openclaw/octopmemory/<namespace>/memory.sqlite`；�
 ```
 
 将 `recall.raw_policy` 设为 `adaptive` 并重新创建服务后，`MemoryService.search()` 会对事实、页面标题和允许使用的原文片段统一排序。
+如果长文片段只匹配部分问题，搜索可用剩余时间在原始消息中补查缺失的关键词。两路检索遵循相同的可见性规则，共享检索预算，每个原始事件最多返回一个原文片段。
 自动注入默认仍只取 Atom。请提供当前线程和会话 ID 以排除当前对话。需要单独查证原对话时使用 `corpus="evidence"`。
 
 即使询问个人经历或情绪，`memory_search` 和 `memory_get` 也不返回 Episode 摘要。原始消息仍可在策略允许时作为原文片段返回。

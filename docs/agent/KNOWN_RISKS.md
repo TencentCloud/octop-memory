@@ -6,7 +6,8 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 ## Writes, extraction, and review
 
 - Long events add derived storage on both backends. Upgrade all writers together, back up the store and budget maintenance time for `upgrade_search_index()`. The PostgreSQL backfill takes a shared lock on raw events across namespaces.
-- Excluding Episode summaries from general search leaves eligible source messages searchable under the raw policy. A window match can still suppress a second relevant event in a multi-part question. Check coverage separately from diary isolation.
+- Excluding Episode summaries from general search leaves eligible source messages searchable under the raw policy.
+- Adaptive search can miss a detail when the deadline cuts off additional probes or two answers lie far apart in one event. Check visible text for each part of the question. A matching event ID can hide an incomplete excerpt.
 
 - **Unreleased.** A short answer may depend on a skipped question or an unverified
   speaker. Preserve the source turn and test across capture deliveries. The default

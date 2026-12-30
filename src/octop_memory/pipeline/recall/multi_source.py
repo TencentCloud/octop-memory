@@ -27,7 +27,7 @@ from octop_memory.domain.alias import normalize_alias
 from octop_memory.domain.datetime import as_utc
 from octop_memory.domain.identity import HUMAN_TYPES, UNASSIGNED_ENTITY_ID
 from octop_memory.domain.raw_search import raw_search_text
-from octop_memory.domain.retention import eligible_origins, is_runtime_error
+from octop_memory.domain.retention import eligible_history, eligible_origins, is_runtime_error
 from octop_memory.domain.topics import topic_id
 from octop_memory.pipeline.page.regenerator import eligible_entity_page
 from octop_memory.pipeline.recall.adaptive import Intent, window_hits
@@ -50,7 +50,7 @@ from octop_memory.pipeline.recall.focus import (
 )
 from octop_memory.pipeline.recall.names import project_hint
 from octop_memory.pipeline.recall.parser import ParsedQuery, reference_terms, references, tokenize_text, topic_terms
-from octop_memory.pipeline.recall.passage import excerpt, passage_pattern, personal_question
+from octop_memory.pipeline.recall.passage import excerpt, passage_pattern, personal_question, window_preview
 from octop_memory.pipeline.recall.permissions import permission_ids
 from octop_memory.pipeline.recall.relevance import expanded_terms, matches_topic
 from octop_memory.pipeline.recall.rerank import (
@@ -344,6 +344,7 @@ def gather_candidates(
                         limit=per_source_limit * 2,
                         owner=owner,
                         ambiguous_names=ambiguous_names,
+                        required_name=required_name,
                         scope=raw_scope,
                         hidden=frozenset(raw_seen_ids),
                         intent=intent,
@@ -362,16 +363,14 @@ def gather_candidates(
                 break
             if not batches:
                 continue
-            passages = batches[0].passages
-            weights: dict[str, float]
-            if passages is not None:
-                events, weights = batches[0].events, {}
-            else:
-                events, weights = _rank_raw_probes(batches, parsed, aggregate, limit=per_source_limit * 2)
+            events, passages, weights = _merge_raw_probes(batches, parsed, aggregate, limit=per_source_limit * 2)
             scoped_name = batches[0].scoped_name
             kept = 0
             pattern = None if refs else passage_pattern(weights)
             relation = personal_question(parsed.text, topic_terms(parsed)) if not refs else None
+            preview = None
+            if passages and weights and not (scoped_name or required_name or relation):
+                preview = passage_pattern(dict.fromkeys(topic_terms(parsed), 1.0))
             for event in events:
                 if event.payload.get("manual_document_evidence"):
                     continue
@@ -379,10 +378,10 @@ def gather_candidates(
                     break
                 if event.id in raw_seen_ids:
                     continue  # already covered by an accepted atom
-                candidate = from_raw(event, rank_index=kept, passage=passages.get(event.id) if passages else None)
+                candidate = from_raw(event, rank_index=kept, passage=passages.get(event.id))
                 passage = (
-                    candidate.text
-                    if passages is not None
+                    window_preview(candidate.text, preview)
+                    if event.id in passages
                     else excerpt(candidate.text, weights, refs, scoped_name or required_name, pattern)
                 )
                 if scoped_name and not scoped_name.search(normalize_alias(passage)):
@@ -965,6 +964,70 @@ class _RawProbe:
     passages: dict[str, str] | None = None
 
 
+_SUPPLEMENT_TERMS = 4
+_SUPPLEMENT_DEPTH = 8
+
+
+def _supplement_terms(topic: str, terms: tuple[str, ...], passages: dict[str, str]) -> tuple[str, ...]:
+    """Prioritize gaps in visible passages, then use context to corroborate ambiguous matches."""
+    missing = set(terms)
+    for text in passages.values():
+        # A transcript can repeat the question without recording its answer.
+        statements = text
+        if "?" in text or "？" in text:
+            statements = " ".join(s for s in re.split(r"(?<=[.!?。\uff01？\n])", text) if not s.endswith(("?", "？")))
+        missing.difference_update(tokenize_text(statements))
+        if not missing:
+            if len(terms) == 1 or len(passages) == 1:
+                return ()
+            break
+
+    # Prefer numbers and specific words. Short Han pairs still match when
+    # the original sentence separates a noun from the requested property.
+    ordered = sorted(terms, key=lambda t: (t not in missing, not t.isdigit(), not t.isascii() and len(t) > 2, -len(t)))
+    # A verbose first clause must not consume the entire lookup budget.
+    # Only rearrange the subject's existing terms, never widen its scope.
+    clauses = re.split(r"[?？;\uff1b,，]|\b(?:and|or)\b", topic.rstrip("?？ "), maxsplit=_SUPPLEMENT_TERMS, flags=re.I)
+    if len(clauses) == 1:
+        return tuple(ordered[:_SUPPLEMENT_TERMS])
+    groups = []
+    for clause in clauses:
+        words = missing.intersection(tokenize_text(clause))
+        groups.append([t for t in ordered if t in words][:_SUPPLEMENT_TERMS])
+    probes = (word for row in zip_longest(*groups) for word in row if word is not None)
+    return tuple(dict.fromkeys((*probes, *ordered)))[:_SUPPLEMENT_TERMS]
+
+
+def _merge_raw_probes(
+    batches: list[_RawProbe], parsed: ParsedQuery, aggregate: AggregateQuery | None, *, limit: int
+) -> tuple[list[RawEvent], dict[str, str], dict[str, float]]:
+    """Keep indexed passages intact and rank only real lexical probes by term weight."""
+    lexical = [batch for batch in batches if batch.passages is None]
+    passages: dict[str, str] = {}
+    windows: dict[str, RawEvent] = {}
+    for batch in batches:
+        if batch.passages is not None:
+            for event in batch.events:
+                windows.setdefault(event.id, event)
+                passages.setdefault(event.id, batch.passages[event.id])
+    if not lexical:
+        return list(windows.values()), passages, {}
+    # Bound the additional excerpts to one list's depth, even when the
+    # queries have disjoint results. Ordinary-only retrieval keeps its cap.
+    depth = min(limit, _SUPPLEMENT_DEPTH) if windows else limit
+    ordinary, weights = _rank_raw_probes(lexical, parsed, aggregate, limit=depth)
+    if not windows:
+        return ordinary, passages, weights
+    # Fuse within Raw only. A lone supplemental hit starts at the weight
+    # of the third window. Agreement can promote an event, but cannot
+    # overwrite its indexed passage or give it two slots.
+    scores = {key: 1 / (i + 1) for i, key in enumerate(windows)}
+    for i, event in enumerate(ordinary):
+        windows.setdefault(event.id, event)
+        scores[event.id] = scores.get(event.id, 0.0) + 1 / (i + 3)
+    return sorted(windows.values(), key=lambda e: -scores[e.id])[:limit], passages, weights
+
+
 def _raw_probes(
     memory: Memory,
     parsed: ParsedQuery,
@@ -977,6 +1040,7 @@ def _raw_probes(
     intent: Intent | None = None,
     owner: str | None = None,
     ambiguous_names: tuple[str, ...] = (),
+    required_name: re.Pattern[str] | None = None,
 ) -> Iterator[_RawProbe]:
     """Publish one whole result list per probe, after owner resolution."""
     topic = parsed.topic if parsed.topic is not None else parsed.text
@@ -992,8 +1056,10 @@ def _raw_probes(
     scoped_name = _name_pattern(ambiguous_names) if ambiguous_names else None
     if owner and (refs or named or parsed.has_coreference):
         scoped_name = _owner_pattern(memory, owner, deadline)
+    supplement: tuple[str, ...] | None = None
     if intent and not refs and not aggregate:
         hits = window_hits(memory, parsed, intent, limit=limit, deadline=deadline)
+        relation = personal_question(parsed.text, topic_terms(parsed))
         hits = [
             (e, text)
             for e, text in hits
@@ -1001,22 +1067,31 @@ def _raw_probes(
             and e.thread_id not in scope
             and e.session_id not in scope
             and (not scoped_name or scoped_name.search(normalize_alias(text)))
+            and (not required_name or required_name.search(normalize_alias(text)))
+            and (not relation or relation.supported(text))
         ]
+        visible = {e.id for e in eligible_history(memory.backend, [e for e, _ in hits])}
+        hits = [(e, text) for e, text in hits if e.id in visible]
         if hits:
-            yield _RawProbe("", "", 1.0, [e for e, _ in hits], scoped_name, 0, {e.id: text for e, text in hits})
-            return
+            # Publish before issuing any further reads. collect_raw retains
+            # completed batches even if a subsequent lookup times out.
+            passages = {e.id: text for e, text in hits}
+            yield _RawProbe("", "", 1.0, [e for e, _ in hits], scoped_name, 0, passages)
+            supplement = _supplement_terms(topic, terms, passages)
+            if not supplement:
+                return
     if aggregate:
         split = split_subjects(topic)
         focused = topic_terms(replace(parsed, topic=split))
         if focused:
             terms, topic = focused, split
     # Bounded probes keep a long user turn from spawning hundreds of FTS calls.
-    depth = min(limit, 32)
+    depth = min(limit, _SUPPLEMENT_DEPTH if supplement else 32)
     # Exact probes always run first. Use spare slots only for sparse
     # multiword queries. A derived spelling contributes less than a literal.
-    exact = tuple(dict.fromkeys(terms if refs else _raw_terms(terms, topic)))
+    exact = supplement or tuple(dict.fromkeys(terms if refs else _raw_terms(terms, topic)))
     positions = {term: i for i, term in enumerate(exact)}
-    schedule = exact if refs else _literal_schedule(exact, topic, aggregate)
+    schedule = exact if refs or supplement else _literal_schedule(exact, topic, aggregate)
 
     def lookup(token: str, stem: str, boost: float) -> _RawProbe | None:
         # Owner resolution and failed driver calls also consume time.
@@ -1029,7 +1104,11 @@ def _raw_probes(
         except DRIVER_ERRORS as exc:
             _log.warning("recall raw search failed for token %r: %s", token, exc, exc_info=True)
             return None
-        if aggregate and (scope or hidden):
+        if intent and not refs and not aggregate:
+            # A term hit can also point to a legacy row that was excluded
+            # from the window index. Apply the same redaction boundary.
+            events = [e for e in events if not e.payload.get("content_redacted")]
+        if (aggregate or (intent and not refs)) and (scope or hidden):
             # Ineligible rows must not displace other sessions in the diversity pass.
             events = [
                 e for e in events if e.id not in hidden and e.session_id not in scope and e.thread_id not in scope
@@ -1051,7 +1130,7 @@ def _raw_probes(
         yield batch
 
     # Allocate scarce spelling slots in the original order. Keep single-word lookups exact.
-    if refs or (len(terms) == 1 and len(parsed.raw_tokens) <= 1):
+    if supplement or refs or (len(terms) == 1 and len(parsed.raw_tokens) <= 1):
         return
     used = set(exact)
     for token in exact:
