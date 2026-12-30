@@ -6,7 +6,7 @@ export type HostFilesPolicy = "off" | "include" | "only";
 export type CitationPolicy = "off" | "auto" | "always";
 export type CaptureRole = "user" | "assistant" | "tool";
 export type LayerName = "atom" | "host_file" | "page" | "raw";
-export type MemoryBackend = "sqlite" | "postgres";
+export type MemoryBackend = "sqlite" | "postgres" | "remote";
 
 export interface RecallConfig {
   mode?: RecallMode;
@@ -33,10 +33,8 @@ export interface CaptureConfig {
   skip_memory_echo?: boolean;
   /**
    * Trigger bridge `extract` (L0→L1 candidate extraction + promotion +
-   * page regen) after each agent_end capture. Only takes effect when
-   * `llm.endpoint` is configured — without an LLM the bridge can't
-   * extract anyway. The bridge tracks already-extracted events per
-   * session, so repeat triggers on a quiet session are no-ops.
+   * page regen) for local storage with `llm.endpoint`. Remote capture
+   * asks the server to produce candidates using its configured model.
    */
   extract_on_agent_end?: boolean;
 }
@@ -105,6 +103,8 @@ export interface OctopMemoryPluginConfig {
    * subprocess via argv/config-json and show up in process listings.
    */
   backend?: MemoryBackend;
+  /** Path only. The bridge reads the connection and credentials. */
+  remote_config?: string;
   db_path?: string;
   namespace?: string;
   host_files_root?: string;
@@ -120,6 +120,7 @@ export interface OctopMemoryPluginConfig {
 
 export interface EffectiveOctopMemoryConfig extends Required<Pick<OctopMemoryPluginConfig, "profile" | "mode">> {
   backend: MemoryBackend;
+  remote_config?: string;
   db_path?: string;
   namespace?: string;
   host_files_root?: string;
@@ -306,6 +307,24 @@ export function resolveEffectiveConfig(input: OctopMemoryPluginConfig = {}): Eff
   const profile = input.profile ?? "balanced";
   const profileDefaults = deepMerge(BALANCED_DEFAULTS, PROFILE_OVERRIDES[profile] ?? {});
   const merged = deepMerge(profileDefaults, stripUndefined(input) as DeepPartial<ProfileDefaults>);
+  if (input.remote_config !== undefined && input.backend !== "remote") {
+    throw new Error("remote_config requires backend=remote");
+  }
+  if (input.backend === "remote") {
+    merged.recall = {
+      ...merged.recall,
+      mode: input.recall?.mode ?? "hybrid",
+      host_files_policy: "off",
+    };
+    merged.capture = {
+      ...merged.capture,
+      host_files_watcher: false,
+      include_tool_calls: false,
+      include_tool_results: false,
+      min_message_chars: input.capture?.min_message_chars ?? 0,
+    };
+    merged.compaction = { ...merged.compaction, enabled: false };
+  }
 
   return {
     ...merged,

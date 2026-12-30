@@ -198,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session", default="")
     parser.add_argument("--path", required=True)
     parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--connection-id")
+    parser.add_argument("--end-offset", type=int)
     parser.add_argument("--prefix", default="")
     parser.add_argument("--turn-id", default="")
     parser.add_argument("--state-dir", type=Path)
@@ -206,6 +208,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     config = _config(args.config)
+    codebuddy = args.source == "codebuddy"
+    if codebuddy and args.connection_id:
+        # The installer may have replaced config.json after Stop selected
+        # the unacknowledged bytes for the previous credential.
+        identity = json.dumps(
+            [config.get("url"), config.get("token"), "server"], ensure_ascii=False, separators=(",", ":")
+        )
+        if hashlib.sha256(identity.encode()).hexdigest() != args.connection_id:
+            print(json.dumps({"ok": False, "error": "CodeBuddy connection changed"}))
+            return 2
     if args.source == "codex" and config.get("codexPanelSync") and args.codex_mode:
         config["codexExtraction"] = args.codex_mode
     client_extraction = args.source == "codex" and config.get("codexExtraction") == "codex"
@@ -222,9 +234,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "error": f"read failed: {exc}"}))
         return 2
 
+    if codebuddy and args.end_offset is not None:
+        raw = raw[: args.end_offset]
     start = args.offset if 0 <= args.offset <= len(raw) else 0
     if start and raw[start - 1 : start] != b"\n":
         start = 0
+    if codebuddy and start != args.offset:
+        # The file changed between Stop and ingestion. Never retry from byte
+        # zero when the initial prompt was explicitly selected mid-session.
+        print(json.dumps({"ok": False, "error": "CodeBuddy transcript changed"}))
+        return 2
 
     if delegated and args.turn_id and start:
         # A concurrent Stop worker may already have acknowledged bytes from this
@@ -250,6 +269,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     full = parse(text)
 
+    if codebuddy and full.session_id and args.session and full.session_id != args.session:
+        print(json.dumps({"ok": False, "error": "CodeBuddy transcript session mismatch"}))
+        return 2
     session_id = full.session_id or args.session
     if not session_id:
         print(json.dumps({"ok": False, "error": "no session id"}))
@@ -262,9 +284,22 @@ def main(argv: list[str] | None = None) -> int:
     # stable across batches and across Stop increments, so server-side dedupe cannot
     # collapse two different messages.
     spans = _record_spans(complete)
+    if codebuddy and full.pending_record is not None:
+        # Re-read the pending user prompt with its answer, even after a
+        # successful upload of earlier turns or an empty first delta.
+        complete = complete[: spans[full.pending_record][0]]
+    events = full.events
+    if codebuddy:
+        # Keep complete pairs together when removing injected recall text.
+        events = [
+            event
+            for prompt, answer in zip(events[::2], events[1::2], strict=True)
+            if not any(marker in prompt.content or marker in answer.content for marker in SKIP_MARKERS)
+            for event in (prompt, answer)
+        ]
     entries: list[tuple[dict, int | None]] = []
     remaining: dict[int, int] = {}
-    for event in full.events:
+    for event in events:
         content = event.content.strip()
         if not content or any(marker in content for marker in SKIP_MARKERS):
             continue
@@ -299,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     batch_limit = _batch_size()
+    if codebuddy:
+        batch_limit = max(2, min(200, batch_limit - batch_limit % 2))
     next_record = 0
     safe_end = start
     # Events whose key is not line-based (uuid / content-hash parsers) cannot be
@@ -337,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
                     },
                 },
             },
+            **({"timeout": 3.0} if codebuddy and os.environ.get("OCTOP_CAPTURE_SYNC") == "1" else {}),
         )
         top_error = body.get("error")
         tool_error = _tool_error(body)

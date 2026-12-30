@@ -138,7 +138,7 @@ function renderQueryContext(ctx: MemoryPromptBuilderCtx): string[] {
   return lines;
 }
 
-function renderPrefetchedRecall(
+export function renderPrefetchedRecall(
   recallResults: MemoryPromptRecallResult[] | undefined,
   maxPromptChars: number,
 ): string[] {

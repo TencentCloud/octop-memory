@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -876,6 +877,73 @@ def capture_space(request, control, tmp_path):
     control.create_space(space, space, request.param, storage)
     _, token = control.create_token(space, "terminal", ["read", "write"])
     return space, token, {"control": {"sqlite": {"db_path": str(control.path)}}}
+
+
+@pytest.mark.parametrize(
+    "source", ["codex", "codebuddy", "wally-harness", "wally-codebuddy", "antigravity", "hermes", "openclaw"]
+)
+def test_server_extraction_requires_review_before_cross_host_recall(
+    source, capture_space, control, tmp_path, monkeypatch
+):
+    """Only the LLM is simulated. Capture, promotion and both readers use authenticated MCP."""
+    decision = "Atlas will use PostgreSQL as the default database."
+
+    class Model:
+        supports_memory_reasoning = True
+        candidate_calls = 0
+
+        def call_llm(self, prompt, *, memory_policy, **kwargs):
+            if memory_policy.stage == "episode":
+                return '{"episodes":[]}'
+            self.candidate_calls += 1
+            user = re.search(r'"event_id":\s*"([^"]+)",\s*"event_type":\s*"user_message"', prompt)
+            assert user and decision in prompt
+            candidate = {
+                "candidate_type": "Decision",
+                "title": "Atlas database",
+                "assertion": decision,
+                "verbatim_quote": decision,
+                "quote_event_id": user[1],
+                "source_refs": [user[1]],
+                "subject": {"name": "Atlas", "entity_type": "Project"},
+                "confidence": "high",
+                "importance": "high",
+                "recommended_action": "promote",
+            }
+            return json.dumps({"candidates": [candidate]})
+
+    model = Model()
+    monkeypatch.setattr("octop_memory.application.runtime._build_llm_client", lambda config: model)
+    space, _, server_config = capture_space
+    control.create_space("beta", "beta", "sqlite", {"db_path": str(tmp_path / "beta.db")})
+    _, writer = control.create_token(space, source, ["read", "write"])
+    _, reader = control.create_token(space, "codebuddy" if source == "codex" else "codex", ["read"])
+    _, reviewer = control.create_token(space, "reviewer", ["review"])
+    _, outsider = control.create_token("beta", "codex", ["read"])
+    events = [
+        {"event_type": "user_message", "content": decision, "payload": {"src_key": "u1"}},
+        {"event_type": "assistant_message", "content": "I will follow that decision.", "payload": {"src_key": "a1"}},
+    ]
+    capture = dict(source=source, session_id="original", extract=True, events=events)
+    search = dict(corpus="atom", query="Atlas PostgreSQL", session_id="next")
+    with TestClient(build_app(server_config)) as client:
+        assert _mcp_call(client, writer, "memory_capture", **capture)["accepted"] == 2
+        assert _mcp_call(client, writer, "memory_capture", **capture)["skipped_duplicates"] == 2
+        assert model.candidate_calls == 1
+        [draft] = _mcp_call(client, reader, "memory_candidates", session_id="original")["candidates"]
+        assert draft["status"] == "pending" and draft["assertion"] == decision
+        assert _mcp_call(client, reader, "memory_search", **search)["hits"] == []
+        ids = [draft["candidate_id"]]
+        for tool, params in (
+            ("memory_extract", {"session_id": "original", "promote": True}),
+            ("memory_promote", {"candidate_ids": ids}),
+        ):
+            denied = _mcp_result(client, writer, tool, **params)
+            assert denied["isError"] and "missing required scope 'review'" in denied["content"][0]["text"]
+        assert _mcp_call(client, reviewer, "memory_promote", candidate_ids=ids)["promoted"] == 1
+        [hit] = _mcp_call(client, reader, "memory_search", **search)["hits"]
+        assert hit["layer"] == "atom" and hit["snippet"] == decision
+        assert _mcp_call(client, outsider, "memory_search", **search)["hits"] == []
 
 
 def test_capture_filters_legacy_codex_tool_role(capture_space, monkeypatch):

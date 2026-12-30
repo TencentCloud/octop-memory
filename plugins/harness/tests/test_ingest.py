@@ -137,7 +137,17 @@ def test_codex_parser_classifies_native_tool_outputs():
     )
     events = octop_ingest._PARSERS["codex"](transcript).events
     assert [(e.event_type, e.payload["role"]) for e in events] == [("tool_result", "tool")] * len(kinds)
-    assert (LIB / "transcript.py").read_bytes() == (PLUGIN_ROOT / "octopmemory_harness" / "transcript.py").read_bytes()
+    sys.path.insert(0, str(PLUGIN_ROOT))
+    try:
+        from octopmemory_harness import archive, transcript
+        from octopmemory_harness.hook_scripts.lib import transcript as shipped
+    finally:
+        sys.path.pop(0)
+    assert transcript._PARSERS is shipped._PARSERS
+    assert transcript.parse_codex_text is shipped.parse_codex_text
+    assert archive._iter_records is shipped._iter_records
+    assert Path(shipped.__file__).resolve() == LIB / "transcript.py"
+    assert set(shipped._PARSERS) == set(octop_ingest._PARSERS)
 
 
 def test_codex_only_requests_evidence_for_the_hook_turn(monkeypatch, tmp_path, capsys):

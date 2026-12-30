@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+from octop_memory.domain import withdrawals
 from octop_memory.domain.alias import normalize_alias as normalized
+from octop_memory.domain.proposals import property_key, proposal_fields
+from octop_memory.domain.retention import RecallOrigin, permitted_citation
+from octop_memory.types import Candidate, CodexFact, RawEvent
 
 POLICY = """Classify each independent clause by speech act AND time scope, in its original context.
 Propose persistent preferences, stable facts and standing project requirements, even without "remember".
@@ -28,6 +33,85 @@ If a proposed value is refused, temporary, conditional
 or merely under discussion, never label it as a durable change. An example, another person's
 preference, a different project, or a one-time exception does not change an existing default.
 A repeated user assertion IS new evidence: submit it even if the fact was already saved."""
+
+
+def same_review_turn(event: RawEvent, first: RawEvent) -> bool:
+    """A turn ID is meaningful only within one caller's eligible Codex session."""
+    return bool(
+        event.host == "codex"
+        and first.user
+        and event.user == first.user
+        and event.event_type == "user_message"
+        and first.session_id
+        and event.session_id == first.session_id
+        and first.payload.get("turn_id")
+        and event.payload.get("turn_id") == first.payload["turn_id"]
+        and (event.payload.get("codex_review") or event.payload.get("octop_model_review"))
+        and not event.payload.get("content_redacted")
+    )
+
+
+def permitted_proposal(
+    primary: str,
+    quote: str,
+    assertion: str,
+    refs: Sequence[str],
+    origins: Mapping[str, RecallOrigin],
+    withdrawn: set[str],
+    fields: Mapping[str, Any],
+) -> bool:
+    """A mixed turn authorizes only labels grounded in its surviving instruction."""
+    if primary not in refs or not permitted_citation(primary, quote, assertion, refs, origins, withdrawn):
+        return False
+    if primary not in withdrawn:
+        return True
+    scope, aspect, value = (fields.get(name) for name in ("scope", "aspect", "value"))
+    if any(item is not None and not isinstance(item, str) for item in (scope, aspect, value)):
+        return False
+    # Only the verified assertion can supply a subject elided from the quote.
+    # A field name such as 发送日 need not be verbatim, but its value must be.
+    return (
+        (not value or value in quote)
+        and (not scope or scope in ("user", "用户") or scope in quote or scope in assertion)
+        and (not aspect or aspect in quote or withdrawals.names_field(aspect, quote, assertion))
+    )
+
+
+def is_supplement(fact: CodexFact, event: RawEvent, accepted: list[Candidate]) -> bool:
+    """Only a new, independently quoted property can extend a turn's receipt."""
+    if fact.relation != "new" or fact.target_id:
+        return False
+    fields = proposal_fields(scope=fact.scope, aspect=fact.aspect, value=fact.value)
+    key = property_key(fields)
+    value = fields.get("value")
+    if not key or not value or value not in fact.quote:
+        return False
+    excerpt = normalized(fact.quote)
+    start = event.content.find(fact.quote)
+    for old in accepted:
+        previous = property_key(old.payload)
+        if not previous or previous == key or normalized(old.assertion) == normalized(fact.assertion):
+            return False
+        before = old.payload.get("value", "")
+        if not isinstance(before, str) or (previous[0] == key[0] and normalized(before) == normalized(value)):
+            return False
+        # Model labels can drift. A renamed or shortened excerpt is still
+        # the original evidence, including after a cross-turn repeat.
+        shared = event.id in old.raw_event_ids
+        quote = old.verbatim_quote
+        if shared and event.id != old.quote_event_id:
+            quotes = old.payload.get("evidence_quotes")
+            if not isinstance(quotes, dict) or not isinstance(quotes.get(event.id), str):
+                return False
+            quote = quotes[event.id]
+        earlier = normalized(quote)
+        if excerpt in earlier or earlier in excerpt:
+            return False
+        if shared:
+            offset = event.content.find(quote)
+            if offset < 0 or (start < offset + len(quote) and offset < start + len(fact.quote)):
+                return False
+    return True
 
 
 def terms(s: str) -> set[str]:

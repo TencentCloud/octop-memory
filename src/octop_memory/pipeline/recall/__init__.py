@@ -32,6 +32,7 @@ from functools import partial
 from typing import Literal
 
 from octop_memory.core import Memory
+from octop_memory.domain.disclosure import private_source, public_fact, public_request
 from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
 from octop_memory.domain.raw_search import raw_search_text
 from octop_memory.domain.retention import (
@@ -41,8 +42,13 @@ from octop_memory.domain.retention import (
     is_runtime_error,
     withdrawal_target,
 )
+from octop_memory.domain.role_versions import ended_roles
+from octop_memory.pipeline.page.regenerator import eligible_entity_page
+from octop_memory.pipeline.recall.employment import outside_role_window
 from octop_memory.pipeline.recall.evidence import PromptEvidencePolicy, render_quote, supplement_prompt
+from octop_memory.pipeline.recall.focus import personal_taste
 from octop_memory.pipeline.recall.rerank import RerankCandidate, from_raw
+from octop_memory.pipeline.recall.schedule import outside_schedule_window
 from octop_memory.pipeline.recall.suppress import manual_recall_policy
 from octop_memory.pipeline.recall.timeout import Stopwatch
 from octop_memory.storage.driver_errors import DRIVER_ERRORS
@@ -441,6 +447,7 @@ def recall_with_status(
     context_entity_ids: tuple[str, ...] = (),
     manual_context: dict[str, str] | None = None,
     prompt_evidence: PromptEvidencePolicy | None = None,
+    active_search: bool = False,
 ) -> tuple[RecallResult, bool]:
     """Return the current call's result and whether any source ran out of time."""
     if stage_timings_ms is not None:
@@ -469,6 +476,7 @@ def recall_with_status(
             atom_only=atom_only,
             manual_context=manual_context,
             prompt_evidence=prompt_evidence,
+            active_search=active_search,
         )
     except DRIVER_ERRORS:
         _log.warning("recall_for_prompt failed; degrading to empty recall", exc_info=True)
@@ -496,6 +504,7 @@ def _recall_for_prompt_impl(
     atom_only: bool,
     manual_context: dict[str, str] | None,
     prompt_evidence: PromptEvidencePolicy | None,
+    active_search: bool,
 ) -> RecallResult:
     from datetime import UTC
 
@@ -532,13 +541,34 @@ def _recall_for_prompt_impl(
     # Re-resolve before accepting a cache hit. A newly ambiguous name
     # or a different thread focus must invalidate the previous result.
     resolve = partial(
-        route, memory, parsed, thread_id=thread_id, context_entity_ids=context_entity_ids, atom_only=atom_only
+        route,
+        memory,
+        parsed,
+        thread_id=thread_id,
+        context_entity_ids=context_entity_ids,
+        atom_only=atom_only,
+        state_clock=clock,
     )
     decision = resolve()
+    external = atom_only and public_request(parsed.text)
+
+    def applicable(atom: AtomCard, inactive: set[str]) -> bool:
+        if decision.personal_preference and not personal_taste(atom.assertion):
+            return False
+        # The dedicated lookup already resolved the requested local instant.
+        if decision.role_lookup or decision.schedule_lookup:
+            return True
+        return not (
+            outside_schedule_window(atom, query, clock)
+            or outside_role_window(atom, query, clock)
+            or atom.id in inactive
+        )
+
     # A quotation has no verified owner. It cannot disambiguate names or
     # pronouns or fill in a missing project. Tool search is a separate path.
     if (
         not atom_only
+        or external
         or raw_policy not in ("fallback", "always")
         or decision.unresolved_subject
         or decision.contextual
@@ -578,6 +608,11 @@ def _recall_for_prompt_impl(
         and memory.vector_index is None
         and not decision.topic_ids
         and len(decision.resolved_entity_ids) <= 1
+        and decision.role_lookup is None
+        and decision.schedule_lookup is None
+        and decision.direct_save_at is None
+        and not (parsed.time_window and parsed.time_window.label == "as_of_day")
+        and not external
         else None
     )
     manual_policy = memory.get_meta(MANUAL_DOCUMENTS_RECALL_KEY)
@@ -636,6 +671,7 @@ def _recall_for_prompt_impl(
                 return hit
         elif hit is not None and all(s.layer == "atom" for s in hit.snippets):
             live = memory.live_atoms_by_id([s.source_id for s in hit.snippets])
+            inactive = ended_roles(memory, live.values(), clock.date()) if atom_only else set()
             eligible = scoped_origins(
                 memory,
                 list(live.values()),
@@ -646,6 +682,7 @@ def _recall_for_prompt_impl(
             if all(
                 s.source_id in eligible
                 and live[s.source_id].assertion.strip() == s.text
+                and (not atom_only or applicable(live[s.source_id], inactive))
                 and (not decision.resolved_entity_ids or live[s.source_id].entity_id in decision.resolved_entity_ids)
                 for s in hit.snippets
             ):
@@ -664,18 +701,30 @@ def _recall_for_prompt_impl(
     # Pull a wider candidate pool than the final limit so rerank /
     # diversify / suppress have headroom. 4x is generous but cheap
     # (single SQLite call returns rows in ms).
-    scope = PromptScope.parse(query, decision.topic if decision.topic is not None else query) if atom_only else None
+    scope = (
+        PromptScope.parse(
+            query,
+            decision.topic if decision.topic is not None else query,
+            resolved_labels=decision.labels,
+            get_entity=memory.get_entity,
+        )
+        if atom_only
+        else None
+    )
     manual_evidence: set[str] = set()
-    candidates = gather_candidates(
+    gather = partial(
+        gather_candidates,
         memory,
         parsed,
-        sources=sources,
         per_source_limit=max(limit * 4, 10),
         sw=sw,
         entity_anchor_ids=decision.resolved_entity_ids,
         topic_ids=decision.topic_ids,
         resolved_labels=decision.labels if decision.contextual else None,
         ambiguous_names=decision.ambiguous_names,
+        role_lookup=decision.role_lookup,
+        schedule_lookup=decision.schedule_lookup,
+        direct_save_at=decision.direct_save_at,
         report_clock=clock if atom_only and weights is None and parsed.time_window and not floor else None,
         prompt_scope=scope,
         raw_scope=_session_scope_keys(thread_id=thread_id, session_id=session_id),
@@ -683,9 +732,48 @@ def _recall_for_prompt_impl(
         manual_evidence=manual_evidence,
         min_token_coverage=floor,
     )
-    if decision.contextual:
-        # Do not re-introduce a namesake through cross-owner lexical hits.
-        candidates = [c for c in candidates if c.entity_id in decision.resolved_entity_ids]
+
+    def collect(enabled: tuple[str, ...]) -> list[RerankCandidate]:
+        candidates = gather(sources=enabled)
+        if decision.contextual:
+            # Do not re-introduce a namesake through cross-owner lexical hits.
+            candidates = [
+                c
+                for c in candidates
+                if c.entity_id in decision.resolved_entity_ids
+                or (decision.project_owner_id and c.entity_id == decision.project_owner_id)
+                or (decision.direct_save_at and c.entity_id == UNASSIGNED_ENTITY_ID and c.lexical_rank is not None)
+            ]
+        if external:
+            # A rewrite or a short quote may omit "keep this confidential".
+            # Inspect original instructions locally before optional reranking.
+            candidates = _public_candidates(memory, candidates, parsed.text)
+        if atom_only:
+            atoms = [c.raw_payload for c in candidates if isinstance(c.raw_payload, AtomCard)]
+            inactive = ended_roles(memory, atoms, clock.date()) if not decision.role_lookup else set()
+            candidates = [
+                c for c in candidates if isinstance(c.raw_payload, AtomCard) and applicable(c.raw_payload, inactive)
+            ]
+        return candidates
+
+    managed = memory.managed_embedding
+    if (
+        atom_only
+        and not active_search
+        and "vector" in sources
+        and "atom" in sources
+        and managed is not None
+        and managed.prompt_fallback_only
+    ):
+        # A timeout is not a lexical miss. Both passes share the original
+        # deadline, eligibility checks, and prompt budget.
+        candidates = collect(("atom",))
+        if candidates:
+            sw.split("vector_lexical")
+        elif not sw.incomplete and not sw.expired:
+            candidates = collect(sources)
+    else:
+        candidates = collect(sources)
     if not atom_only:
         # A suppressed manual fact may have arrived after raw search.
         # Visible Atom/Raw duplicates are handled later at selection time.
@@ -699,7 +787,10 @@ def _recall_for_prompt_impl(
             c
             for c in candidates
             if (c.layer != "raw" or c.source_id in visible)
-            and (c.layer != "page_headline" or (c.entity_id and memory.get_entity_page(c.entity_id) == c.raw_payload))
+            and (
+                c.layer != "page_headline"
+                or (c.entity_id and eligible_entity_page(memory, c.entity_id) == c.raw_payload)
+            )
         ]
     candidates = _filter_prompt_raw(
         candidates,
@@ -709,7 +800,8 @@ def _recall_for_prompt_impl(
     )
     # 6. Rerank --------------------------------------------------------
     use_weights = weights or DEFAULT_WEIGHTS
-    if atom_only and weights is None and (terms := topic_terms(parsed)):
+    terms = topic_terms(parsed) if atom_only and weights is None else ()
+    if terms:
         apply_relevance(candidates, terms, parsed.text, now=clock)
         use_weights = TOPICAL_WEIGHTS
     elif not atom_only and weights is None:
@@ -769,9 +861,40 @@ def _recall_for_prompt_impl(
         prior_ids=prior_ids,
     )
     if (
+        terms
+        and not floor
+        and not hybrid
+        and not external
+        and scope is not None
+        and not decision.resolved_entity_ids
+        and not decision.topic_ids
+        and not decision.ambiguous_names
+        and not decision.contextual
+        and not decision.unresolved_subject
+        and 2 < len(selected) < len(ranked)
+        and not sw.incomplete
+        and not sw.expired
+    ):
+        from octop_memory.pipeline.recall.coverage import complete_coverage
+
+        complete_coverage(
+            memory,
+            selected,
+            ranked=ranked,
+            parsed=parsed,
+            terms=terms,
+            scope=scope,
+            participants=context_entity_ids,
+            sw=sw,
+            budget=budget,
+            threshold=suppress_threshold,
+            now=pin,
+        )
+    if (
         scope is not None
         and weights is None
         and not floor
+        and not external
         and len(decision.resolved_entity_ids) == 1
         and decision.labels
         and not decision.contextual
@@ -803,8 +926,8 @@ def _recall_for_prompt_impl(
         return RecallResult(snippets=[], rendered="")
 
     # A detail lookup can outlive the name resolution used for the bridge.
-    recheck_route = "vector" in sources or "continuation" in sw.splits
-    if "continuation_timeout" in sw.splits:
+    recheck_route = "vector" in sources or "continuation" in sw.splits or "coverage" in sw.splits
+    if "continuation_timeout" in sw.splits or "coverage_timeout" in sw.splits:
         original = [s.candidate for s in selected]
         try:
             current, allowed = with_deadline(
@@ -892,9 +1015,17 @@ def _recall_for_prompt_impl(
     accepted: list[RecallSnippet] = []
     topics: dict[str, str] = {}
     hit_entity_ids: list[str] = []
+    inactive = set()
+    if atom_only and not decision.role_lookup:
+        final_atoms = (s.candidate.raw_payload for s in selected)
+        inactive = ended_roles(memory, (a for a in final_atoms if isinstance(a, AtomCard)), clock.date())
     for ranked_snippet in selected:
         c = ranked_snippet.candidate
         text = c.text.strip()
+        if atom_only and isinstance(c.raw_payload, AtomCard) and not applicable(c.raw_payload, inactive):
+            continue
+        if external and not public_fact(text, query=parsed.text):
+            continue
         layer: RecallLayer = "page" if c.layer == "page_headline" else "atom" if c.layer == "atom" else "raw"
         accepted.append(
             RecallSnippet(
@@ -996,3 +1127,25 @@ def _raw_from_current_session(candidate: RerankCandidate, scope: frozenset[str])
         return False
     event_keys = {key for key in (payload.thread_id, payload.session_id) if key}
     return bool(event_keys & scope)
+
+
+def _public_candidates(memory: Memory, candidates: list[RerankCandidate], query: str) -> list[RerankCandidate]:
+    """Read the cited events in one batch. A missing source cannot authorize sharing."""
+    refs: dict[str, set[str]] = {}
+    for candidate in candidates:
+        atom = candidate.raw_payload
+        if (
+            isinstance(atom, AtomCard)
+            and atom.quote_event_id
+            and public_fact(candidate.text, query=query)
+            and public_fact(atom.verbatim_quote, query=query)
+        ):
+            refs[atom.id] = {*atom.raw_event_ids, atom.quote_event_id}
+    if not refs:
+        return []
+    allowed = {
+        event.id
+        for event in memory.get_raw_events_by_ids(sorted(set().union(*refs.values())))
+        if event.content and not event.payload.get("content_redacted") and not private_source(event.content)
+    }
+    return [c for c in candidates if c.source_id in refs and refs[c.source_id] <= allowed]

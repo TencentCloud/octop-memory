@@ -15,6 +15,7 @@ from octop_memory.adapters.cli.db_cmd import db_group
 from octop_memory.adapters.cli.entity_cmd import entity_group
 from octop_memory.adapters.cli.episode_cmd import digest_group, episode_group
 from octop_memory.adapters.cli.gc_cmd import gc_group
+from octop_memory.adapters.cli.host_cmd import adapters_cmd, doctor_cmd, install_cmd, uninstall_cmd
 from octop_memory.adapters.cli.journal_cmd import journal_group
 from octop_memory.adapters.cli.memory_cmd import memory_group
 from octop_memory.adapters.cli.migration_cmd import (
@@ -112,6 +113,10 @@ def main(
         ctx.obj["dsn"] = dsn or ""
 
 
+main.add_command(adapters_cmd)
+main.add_command(doctor_cmd)
+main.add_command(install_cmd)
+main.add_command(uninstall_cmd)
 main.add_command(config_group)
 main.add_command(serve)
 main.add_command(space_group)

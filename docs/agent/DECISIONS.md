@@ -29,6 +29,12 @@ This supports tests, inspection, and retries, but callers must distinguish failu
 The extractor currently calls the model in batches and stops at the first failed batch. Only after the entire extraction
 pass succeeds does Runtime atomically commit candidates and the `extracted_ids/v1/<session>` cursor, then advance memory state.
 Runtime does not persist partial successes batch by batch; candidate/cursor write failures roll back together.
+A rejected role or action must never silently change ownership or authorize promotion.
+Re-extract a wholly rejected batch once when the shared budget permits. Keep valid
+siblings without a second model pass. Hold all candidates from a field correction
+for review because a new generation can drop a previous restriction or change identity.
+A failed or empty correction leaves the cursor
+available for a later pass.
 See [extraction and durable progress](PROJECT_MAP.md#extraction-and-durable-progress) for budgets and downstream-stage boundaries.
 
 ## ADR-004: Rule-first promotion (Accepted)
@@ -603,3 +609,64 @@ the remaining slots and budget. The contact does not become the next pronoun tar
 A low relative score does not establish that no answer exists. Check a concrete conflict
 against the whole visible set. For an empty first-person event lookup, require a unique
 account owner and matching calendar windows to use a later report. Preserve record times.
+
+## Selective writing and scoped recall (unreleased)
+
+⚠️ Recall/write path change. Extend the source checks in ADR-065 and the retrieval
+limits in ADR-066 and ADR-067. Preserve the existing host ownership of manual documents.
+
+- Ask the six selection questions in the existing batch request. Keep the shortest
+  sufficient quote, its speaker and the conditions that determine future use. This
+  avoids a separate model round trip per claim. A missing condition or uncertain
+  source can require review. An explicit conflict inspection produces advice only.
+- Store a verified appointment's effective day separately from approval time. An
+  immediate replacement would hide the current role too soon. Reopening the prior
+  term after a withdrawal would invent a change. Conflicting dates can leave a gap.
+- Retain scoped restrictions across source cleanup and migration. A protected stream
+  needs a compatible reader and the original host identity. This costs metadata
+  and limits portable rewrites, but prevents a restore from silently lifting a stop.
+- Match the requested object and leave audience checks to the host. Recover one missing
+  piece of evidence from the existing shortlist only when independent support justifies
+  replacing a lower-ranked item. Keep lexical-first vector fallback opt-in because a
+  plausible keyword match can still miss a better semantic answer. Compare false
+  injections, complete evidence coverage and latency together before enabling it.
+
+## CodeBuddy and Wally server extraction (unreleased)
+
+⚠️ Recall/write path change. Match the Codex server path. Clients request approved
+Atoms before the turn and send original message pairs for server extraction afterward.
+Keep promotion behind separate review credentials. Separate sessions and checkpoints
+prevent an upgrade from implicitly sending old capture-only evidence for extraction.
+
+Standalone CodeBuddy provides prompt and transcript hooks. Wally isolates CLI homes.
+Its ordinary model middleware misses both executors and a stream can close before
+approval. Use an extension to wrap the two preparation calls for recall and observe
+committed replies for capture. This trades polling latency and sensitivity to Wally
+internals for a single installation outside the host repository. Replace the wrappers
+and polling when supported turn lifecycle hooks cover both paths.
+
+## Host adapters and backward-compatible installation (unreleased)
+
+Use a per-host declaration to drive discovery and installation. Only the host knows
+where to read original messages, how to inject recall, when a turn is committed and
+how to cancel outstanding work. Keep runtime bindings in the native process or
+protocol. Preserve the local Hermes and OpenClaw defaults for existing installations.
+
+Ship installation assets with the CLI so upgrades can reuse the exact old commands
+and configuration layout without resolving a second Python package at runtime.
+The independently built terminal installer needs the same fragments even when
+unpacked outside a Git checkout. Test both build paths on every packaging change.
+
+## Shared memory as an explicit host backend (unreleased)
+
+Route remote Hermes and OpenClaw through a single Python HTTP MCP client. Keep
+the TypeScript plugin on stdio so the host config, process arguments and logs need
+no bearer token. Remote requests use the same service and review rules as Codex.
+Keep the client's credential and transport fixed for the lifetime of each binding.
+Mixing local and remote writes on a failed request would make recall inconsistent
+and could expose another profile's history. Fail the memory operation instead.
+The tradeoff is that an unavailable service can leave a gap in capture.
+
+Antigravity runs a callback before each model invocation. Identify a top-level user
+step and pair it with a completed answer. A previous explicit-tool registration
+does not authorize uploading every turn on upgrade. Keep that mode until opt-in.
