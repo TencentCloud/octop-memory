@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from octop_memory.pipeline.recall.diversify import diversify
 from octop_memory.pipeline.recall.rerank import RankedSnippet, RerankCandidate
-from octop_memory.pipeline.recall.suppress import jaccard, suppress_duplicates
+from octop_memory.pipeline.recall.suppress import (
+    DEFAULT_JACCARD_THRESHOLD,
+    jaccard,
+    near_duplicate,
+    suppress_duplicates,
+)
 
 _NOW = datetime(2026, 6, 3, 12, 0, tzinfo=UTC)
 
@@ -70,7 +77,8 @@ class TestJaccard:
         assert jaccard("hello world", "hello world") == 1.0
 
     def test_mixed_words_and_unicode_case(self) -> None:
-        assert jaccard("v2项目 ÉCOLE", "项 目 école") == 1.0
+        assert jaccard("v2项目 ÉCOLE", "v2 项 目 école") == 1.0
+        assert jaccard("v2项目 ÉCOLE", "项 目 école") == 0.75
         assert jaccard("foo_bar!", "FOO BAR") == 0
         assert jaccard("🔎", "🔎") == 0
 
@@ -135,3 +143,19 @@ class TestSuppressDuplicates:
         ]
         result = suppress_duplicates(ranked, threshold=0.85)
         assert len(result.kept) == 2
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("数据库用MySQL", "数据库用Postgres"),
+        ("小王负责Atlas项目", "小王负责Borealis项目"),
+        ("部署在AWS上", "部署在Azure上"),
+    ],
+)
+def test_names_next_to_han_text_are_not_duplicates(first: str, second: str) -> None:
+    assert not near_duplicate(first, second, DEFAULT_JACCARD_THRESHOLD)
+
+
+def test_spaces_between_scripts_do_not_change_similarity() -> None:
+    assert jaccard("数据库用MySQL 8部署", "数据库用 mysql 8 部署") == 1.0
