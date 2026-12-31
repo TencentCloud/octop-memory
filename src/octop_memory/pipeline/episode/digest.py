@@ -30,6 +30,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from octop_memory.domain.retention import citation_controls, withdrawal_target
 from octop_memory.ports.llm import LLMClient
 from octop_memory.ports.llm._protocol import LLMClientError
 from octop_memory.ports.llm.reasoning import stage_options
@@ -352,6 +353,24 @@ def _llm_markdown(
 
 
 # ---------------------------------------------------------------------------
+# Source eligibility
+# ---------------------------------------------------------------------------
+
+
+def _eligible_episodes(memory: Memory, episodes: list[Episode]) -> list[Episode]:
+    refs = list(dict.fromkeys(ref for ep in episodes for ref in (*ep.raw_event_ids, ep.quote_event_id) if ref))
+    _, withdrawn = citation_controls(memory.backend, refs)
+    return [
+        ep
+        for ep in episodes
+        if ep.quote_event_id not in withdrawn
+        and withdrawn.isdisjoint(ep.raw_event_ids)
+        and not withdrawal_target(ep.verbatim_quote)
+        and not withdrawal_target(ep.summary)
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Public entrypoints
 # ---------------------------------------------------------------------------
 
@@ -411,14 +430,21 @@ def generate_digest(
     else:  # pragma: no cover — Literal guards this
         raise ValueError(f"unknown period_kind {period_kind!r}")
 
-    episodes = memory.list_episodes_in_range(start=start, end=end, limit=2000)
-
     # For roll-up periods (weekly / monthly), prefer to summarize the
     # already-generated daily digests rather than re-chewing all episodes.
     sub_digests: list[DigestRecord] = []
     if period_kind in ("weekly", "monthly"):
         all_daily = memory.list_digests(period_kind="daily", limit=400)
         sub_digests = [d for d in all_daily if start <= d.period_start < end]
+
+    episodes = _eligible_episodes(memory, memory.list_episodes_in_range(start=start, end=end, limit=2000))
+    if sub_digests:
+        allowed = {ep.id for ep in episodes}
+        # Daily prose is indivisible. If even one input is no longer
+        # verifiable, rebuild from eligible episodes, including the safe
+        # episodes from the affected day.
+        if any(not d.episode_ids or not allowed.issuperset(d.episode_ids) for d in sub_digests):
+            sub_digests = []
 
     # Render markdown
     markdown: str | None = None
@@ -434,28 +460,36 @@ def generate_digest(
         )
         if markdown is not None:
             used_llm = True
-    if markdown is None:
-        markdown = _fallback_markdown(
+    with memory.backend.transaction():
+        # A withdrawal can arrive while the host is generating the digest.
+        # Discard the entire result before writing either the row or the file.
+        current = _eligible_episodes(memory, episodes)
+        if len(current) != len(episodes):
+            episodes = current
+            sub_digests = []
+            markdown = None
+            used_llm = False
+        if markdown is None:
+            markdown = _fallback_markdown(
+                period_kind=period_kind,
+                period_key=period_key,
+                episodes=episodes,
+                sub_digests=sub_digests if period_kind != "daily" else None,
+            )
+        now = datetime.now(UTC)
+        digest = DigestRecord(
+            id=str(uuid.uuid4()),
             period_kind=period_kind,
             period_key=period_key,
-            episodes=episodes,
-            sub_digests=sub_digests if period_kind != "daily" else None,
+            period_start=start,
+            period_end=end,
+            markdown=markdown,
+            episode_ids=[ep.id for ep in episodes],
+            llm_version=DIGEST_PROMPT_VERSION,
+            created_at=now,
+            updated_at=now,
         )
-
-    now = datetime.now(UTC)
-    digest = DigestRecord(
-        id=str(uuid.uuid4()),
-        period_kind=period_kind,
-        period_key=period_key,
-        period_start=start,
-        period_end=end,
-        markdown=markdown,
-        episode_ids=[ep.id for ep in episodes],
-        llm_version=DIGEST_PROMPT_VERSION,
-        created_at=now,
-        updated_at=now,
-    )
-    memory.upsert_digest(digest)
+        memory.upsert_digest(digest)
 
     file_path: Path | None = None
     if output_dir is not None:

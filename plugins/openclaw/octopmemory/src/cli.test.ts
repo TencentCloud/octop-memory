@@ -39,6 +39,14 @@ class FakeCommand {
 }
 
 describe("octopmemory native CLI", () => {
+  it("omits local setup and administrative commands for remote spaces", () => {
+    const program = new FakeCommand();
+    registerOctopmemoryCli(program, { pluginConfig: { backend: "remote" } } as never);
+    const root = program.children.get("octopmemory");
+    assert.ok(root);
+    assert.deepEqual([...root.children.keys()].sort(), ["search", "show", "status"]);
+  });
+
   it("registers native status/search/show/reindex/dashboard commands", () => {
     const program = new FakeCommand();
     registerOctopmemoryCli(program, fakeApi(), async () => fakeBridge());

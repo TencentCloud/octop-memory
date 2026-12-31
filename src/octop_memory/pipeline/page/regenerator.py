@@ -36,6 +36,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from octop_memory.domain.datetime import as_utc
+from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
+from octop_memory.domain.retention import citation_controls, eligible_origins, is_withdrawal_atom
 from octop_memory.pipeline.page.headline import coerce_headline, truncate_headline
 from octop_memory.pipeline.page.prompts import PAGE_REGEN_VERSION, render_page_regen_prompt
 from octop_memory.pipeline.page.user_notes import (
@@ -45,7 +48,7 @@ from octop_memory.pipeline.page.user_notes import (
 )
 from octop_memory.ports.llm._protocol import LLMClient, LLMClientError
 from octop_memory.ports.llm.reasoning import stage_options
-from octop_memory.types import AtomCard, JournalEntry
+from octop_memory.types import AtomCard, EntityPage, JournalEntry
 
 if TYPE_CHECKING:
     from octop_memory.core import Memory
@@ -55,6 +58,76 @@ _LOG = logging.getLogger(__name__)
 # Cap on atom count per prompt; safer than blindly trusting the host
 # LLM context window. Entities with more atoms get the newest N.
 DEFAULT_MAX_ATOMS_PER_REGEN = 50
+_PAGE_SOURCES = "page_sources/v1/"
+_MAX_SOURCE_BYTES = 16_384
+_SOURCE_SCAN_LIMIT = 500
+
+
+def eligible_entity_page(memory: Memory, entity_id: str) -> EntityPage | None:
+    """Check projected content at read time, leaving the archival page intact."""
+    page = memory.get_entity_page(entity_id)
+    # Newly promoted entities have empty, dirty stubs. There is no text
+    # to project or provenance to resolve until the first regeneration.
+    if page is None or not (page.headline or page.summary_markdown or page.topics):
+        return page
+    sources = memory.get_meta(_PAGE_SOURCES + entity_id)
+    if sources:
+        if len(sources) > _MAX_SOURCE_BYTES:
+            return None
+        try:
+            snapshot = json.loads(sources)
+        except ValueError:
+            return None
+        if not isinstance(snapshot, dict):
+            return None
+        # A concurrent regeneration can replace the source list between
+        # reads. Never apply that newer list to an older page. A user edit
+        # or a dirty mark preserves the generation stamp and its citations.
+        revision = snapshot.get("revision")
+        if not isinstance(revision, int) or revision > page.mutation_version:
+            return None
+        # PostgreSQL may return the same instant in the connection's zone.
+        # A missing offset cannot establish which generation was summarized.
+        try:
+            generated = datetime.fromisoformat(snapshot.get("generated_at", ""))
+        except (TypeError, ValueError):
+            return None
+        if (
+            page.last_regen_at
+            and generated.tzinfo is not None
+            and as_utc(generated) == as_utc(page.last_regen_at)
+            and (
+                revision == page.mutation_version
+                or page.dirty
+                or (page.last_user_edit_at and as_utc(page.last_user_edit_at) >= as_utc(page.last_regen_at))
+            )
+        ):
+            ids = snapshot.get("ids")
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                return None
+            atoms = memory.live_atoms_by_id(ids)
+            if len(atoms) != len(ids) or any(a.entity_id != entity_id for a in atoms.values()):
+                return None
+            return page if len(eligible_origins(memory.backend, list(atoms.values()))) == len(ids) else None
+        # A known snapshot for another generation cannot authenticate
+        # this body. Legacy scanning is only for pages with no snapshot.
+        return None
+
+    # Legacy and externally edited pages have no precise list of contributors.
+    # A dirty summary can outlive a retired source even after GC removes its
+    # last trace. Keep user-only pages distinct from generated summaries.
+    if page.dirty and (page.last_regen_at or not page.last_user_edit_at):
+        return None
+    # Check all possible contributors, withholding an unverifiable oversized
+    # page until regeneration.
+    prior = memory.list_atoms(entity_id=entity_id, include_deprecated=True, limit=_SOURCE_SCAN_LIMIT + 1)
+    if len(prior) > _SOURCE_SCAN_LIMIT or any(
+        is_withdrawal_atom(a) or (page.dirty and a.deprecated_at is not None) for a in prior
+    ):
+        return None
+    refs = list(dict.fromkeys(ref for a in prior for ref in (*a.raw_event_ids, a.quote_event_id) if ref))
+    _, withdrawn = citation_controls(memory.backend, refs)
+    return None if withdrawn else page
 
 
 @dataclass
@@ -127,24 +200,44 @@ def regenerate_page(
     expected_version = existing.mutation_version
     _, preserved_notes = extract_user_notes(existing.summary_markdown)
 
-    atoms = memory.list_atoms(
-        entity_id=entity_id,
-        include_deprecated=False,
-        limit=max_atoms,
+    # No shared subject can be inferred from unassigned manual writes.
+    # Keep the notes and the optimistic update guard, without a model call.
+    unassigned = entity_id == UNASSIGNED_ENTITY_ID
+    atoms = (
+        []
+        if unassigned
+        else memory.list_atoms(
+            entity_id=entity_id,
+            include_deprecated=False,
+            limit=max_atoms,
+        )
     )
+    allowed = eligible_origins(memory.backend, atoms)
+    if len(atoms) == max_atoms and len(allowed) < max_atoms < _SOURCE_SCAN_LIMIT:
+        # A hidden recent source must not occupy the only available prompt
+        # slot. Backfill once, without an unbounded scan of a large entity.
+        atoms = memory.list_atoms(entity_id=entity_id, limit=_SOURCE_SCAN_LIMIT)
+        allowed = eligible_origins(memory.backend, atoms)
+    atoms = [a for a in atoms if a.id in allowed][:max_atoms]
 
     # Empty entity is a degenerate case — produce an empty page rather
     # than calling the LLM. Still counts as a success.
     if not atoms:
-        empty_md = merge_user_notes("", preserved_notes)
+        reason = "unassigned facts" if unassigned else "empty entity"
+        empty_md = (
+            existing.summary_markdown
+            if unassigned and eligible_entity_page(memory, entity_id) is not None
+            else merge_user_notes("", preserved_notes)
+        )
         updated = _apply_success(
             memory,
             entity_id=entity_id,
+            atoms=atoms,
             summary_markdown=empty_md,
             headline="",
             topics=[],
             when=when,
-            note=f"empty entity (no atoms); {PAGE_REGEN_VERSION}",
+            note=f"{reason}; {PAGE_REGEN_VERSION}",
             expected_mutation_version=expected_version,
         )
         if not updated:
@@ -152,13 +245,14 @@ def regenerate_page(
         return PageRegenResult(
             entity_id=entity_id,
             success=True,
-            reason="empty entity",
+            reason=reason,
             summary_markdown=empty_md,
         )
 
     prompt = render_page_regen_prompt(
         canonical_name=entity.canonical_name,
         entity_type=entity.entity_type,
+        is_owner=entity.is_owner,
         atoms_json=_atoms_to_prompt_json(atoms),
     )
 
@@ -229,6 +323,7 @@ def regenerate_page(
     updated = _apply_success(
         memory,
         entity_id=entity_id,
+        atoms=atoms,
         summary_markdown=merged,
         headline=headline,
         topics=topics,
@@ -351,6 +446,7 @@ def _apply_success(
     memory: Memory,
     *,
     entity_id: str,
+    atoms: list[AtomCard],
     summary_markdown: str,
     headline: str,
     topics: list[str],
@@ -358,40 +454,44 @@ def _apply_success(
     note: str,
     expected_mutation_version: int,
 ) -> bool:
-    # Journal success only after the conditional page update succeeds;
-    # a rejected snapshot records an attempt without mutating the page.
-    headline_clamped = truncate_headline(headline)
-    updated = memory.apply_entity_page_regen(
-        entity_id,
-        summary_markdown=summary_markdown,
-        headline=headline_clamped,
-        topics=topics,
-        when=when,
-        expected_mutation_version=expected_mutation_version,
-    )
-    if not updated:
+    # Withdrawal receipts can change without incrementing the page revision.
+    # Recheck after model work, in the same short transaction as the CAS.
+    headline = truncate_headline(headline)
+    expected = {a.id: a for a in atoms}
+    with memory.backend.transaction():
+        updated = (
+            memory.live_atoms_by_id(list(expected)) == expected
+            and len(eligible_origins(memory.backend, atoms)) == len(expected)
+            and memory.apply_entity_page_regen(
+                entity_id,
+                summary_markdown=summary_markdown,
+                headline=headline,
+                topics=topics,
+                when=when,
+                expected_mutation_version=expected_mutation_version,
+            )
+        )
+        if updated and entity_id != UNASSIGNED_ENTITY_ID:
+            # One bounded record per page, replaced on success. No quoted text.
+            snapshot = json.dumps(
+                {
+                    "revision": expected_mutation_version + 1,
+                    "generated_at": as_utc(when).isoformat(),
+                    "ids": list(expected),
+                }
+            )
+            memory.set_meta(_PAGE_SOURCES + entity_id, snapshot if len(snapshot) <= _MAX_SOURCE_BYTES else "")
         memory.append_journal(
             JournalEntry(
                 id=str(uuid.uuid4()),
                 timestamp=when,
-                action="page_regen_failed",
+                action="page_regen" if updated else "page_regen_failed",
                 actor="auto",
                 target_entity_id=entity_id,
-                note="stale_snapshot",
+                note=note if updated else "stale_snapshot",
             )
         )
-        return False
-    memory.append_journal(
-        JournalEntry(
-            id=str(uuid.uuid4()),
-            timestamp=when,
-            action="page_regen",
-            actor="auto",
-            target_entity_id=entity_id,
-            note=note,
-        )
-    )
-    return True
+    return updated
 
 
 def _apply_failure(
@@ -419,6 +519,7 @@ __all__ = [
     "DEFAULT_MAX_ATOMS_PER_REGEN",
     "PageRegenBatchResult",
     "PageRegenResult",
+    "eligible_entity_page",
     "regenerate_dirty",
     "regenerate_page",
 ]

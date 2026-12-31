@@ -268,8 +268,10 @@ def list_atoms(memory: Memory, params: dict[str, Any]) -> dict[str, Any]:
     # Enrich each atom with its kind so the frontend doesn't need a
     # second roundtrip for the chip rendering.
     out: list[dict[str, Any]] = []
+    topic_names = memory.atom_topic_names([a.id for a in window])
     for atom in window:
         payload = _to_jsonable(atom)
+        payload["topics"] = topic_names.get(atom.id, [])
         payload["kind"] = _atom_kind(memory, atom, kind_cache)
         out.append(payload)
 
@@ -396,7 +398,11 @@ def list_entities(memory: Memory, params: dict[str, Any]) -> dict[str, Any]:
 
     window, total, has_more = _paginate(entities, offset, limit)
     return {
-        "items": [_to_jsonable(e) for e in window],
+        # ProfileSummary explicitly checks the old discriminator after requesting User.
+        "items": [
+            dict(_to_jsonable(e), entity_type="User") if entity_type == "User" and e.is_owner else _to_jsonable(e)
+            for e in window
+        ],
         "total": total,
         "has_more": has_more,
     }
@@ -716,6 +722,7 @@ def get_atom(memory: Memory, params: dict[str, Any]) -> dict[str, Any]:
     payload = _to_jsonable(atom)
     cand = memory.get_candidate(atom.candidate_id)
     payload["kind"] = cand.candidate_type if cand else None
+    payload["topics"] = memory.atom_topic_names([atom.id]).get(atom.id, [])
     return payload  # type: ignore[no-any-return]
 
 
@@ -979,6 +986,7 @@ def deprecate_atom(memory: Memory, params: dict[str, Any]) -> dict[str, Any]:
 def _serialize_atom(memory: Memory, atom: AtomCard) -> dict[str, Any]:
     payload = _to_jsonable(atom)
     payload["kind"] = _atom_kind(memory, atom, {})
+    payload["topics"] = memory.atom_topic_names([atom.id]).get(atom.id, [])
     return payload  # type: ignore[no-any-return]
 
 
@@ -990,6 +998,12 @@ def create_atom(memory: Memory, params: dict[str, Any]) -> dict[str, Any]:
     entity_id = _opt_str(params, "entity_id")
     entity_name = _opt_str(params, "entity_name")
     entity_type = _opt_str(params, "entity_type") or "Fact"
+    topics = params.get("topics", [])
+    if not isinstance(topics, list):
+        raise ValueError("topics must be a list of strings")
+    is_owner = params.get("is_owner", False)
+    if not isinstance(is_owner, bool):
+        raise ValueError("is_owner must be boolean")
     kind = _opt_str(params, "kind") or _opt_str(params, "candidate_type") or "Fact"
     importance = _opt_str(params, "importance") or "medium"
     confidence = _opt_str(params, "confidence") or "high"
@@ -1003,6 +1017,8 @@ def create_atom(memory: Memory, params: dict[str, Any]) -> dict[str, Any]:
             entity_id=entity_id,
             entity_name=entity_name,
             entity_type=entity_type,  # type: ignore[arg-type]
+            is_owner=is_owner,
+            topics=topics,
             kind=kind,  # type: ignore[arg-type]
             importance=importance,  # type: ignore[arg-type]
             confidence=confidence,  # type: ignore[arg-type]

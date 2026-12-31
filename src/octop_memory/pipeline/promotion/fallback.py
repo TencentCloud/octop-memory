@@ -2,12 +2,9 @@
 
 Two scheduled tasks the user can run via ``memory candidate fallback``:
 
-1. **Stale needs_review → auto-promote (D19)**
-   Per design §8.3.3, a candidate sitting in ``needs_review`` longer
-   than ``stale_days`` (default 7) gets force-promoted as a low-confidence
-   atom. We do NOT silently drop it — even if the rule path was uncertain,
-   the user's words deserve to live somewhere recallable. The
-   journal actor is ``"rule"`` so audit can distinguish from auto / user.
+1. **Stale needs_review → guarded promotion (D19)**
+   An old draft may enter the same transactional write path at low
+   confidence. Expiry grants no right to bypass evidence or replace a fact.
 
 2. **Repeated rejections → re-escalate**
    Per design §8.3.3, when a candidate's normalized assertion has been
@@ -28,11 +25,9 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
-from octop_memory.pipeline.promotion.checks import build_atom_from_candidate
+from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.types import (
-    Alias,
     Candidate,
-    Entity,
     JournalEntry,
 )
 
@@ -98,140 +93,24 @@ def _promote_stale_needs_review(
     stale_days: int,
     limit: int,
 ) -> list[str]:
-    """Auto-promote needs_review candidates older than ``stale_days``.
-
-    The atom is created with ``importance`` and ``confidence`` of the
-    candidate **forced down to "low"** so it ranks low at recall time
-    (per design §8.3.3 "not lost, but ranked low").
-    """
+    """Resolve stale drafts without changing the review state of blocked rows."""
     cutoff = when - timedelta(days=stale_days)
-    queue = memory.list_candidates(status="needs_review", limit=limit)
-
-    promoted: list[str] = []
-    for cand in queue:
-        # ``decided_at`` is when the candidate ENTERED needs_review —
-        # we age from there. Some legacy rows may not have decided_at;
-        # fall back to created_at so they still age out eventually.
+    worker = PromotionWorker(memory)
+    promoted = []
+    # Skip known targets cheaply. The worker rechecks after taking the writer
+    # lock because a new proposal may arrive while processing this batch.
+    pending: set[str] = getattr(memory.backend, "pending_codex_targets", set)()
+    for cand in memory.list_candidates(status="needs_review", limit=limit):
+        if cand.id in pending:
+            continue
         anchor = cand.decided_at or cand.created_at
         if anchor.tzinfo is None:
             anchor = anchor.replace(tzinfo=UTC)
-        if anchor > cutoff:
-            continue
-
-        # Force-promote: build atom with confidence=low; reuse subject_name
-        # to resolve / create the entity, mirroring the worker happy path
-        # but with actor="rule" + reason flagging the fallback.
-        downgraded = _downgrade_for_fallback(cand)
-        if cand.promotion_reason.startswith(("ambiguous entity name:", "possible entity alias ")):
-            continue
-        entity_id = _resolve_or_create_entity(memory, downgraded, when=when)
-        if entity_id is None:
-            continue
-        atom = build_atom_from_candidate(
-            downgraded,
-            atom_id=str(uuid.uuid4()),
-            entity_id=entity_id,
-            now=when,
-        )
-        memory.add_atom(atom)
-        memory.bump_entity_atom_count(entity_id, delta=1, last_promoted_at=when)
-        memory.update_candidate_status(
-            cand.id,
-            status="promoted",
-            decided_by="rule",
-            decided_at=when,
-            target_entity_id=entity_id,
-            promotion_reason=f"7-day fallback auto-promote (stale needs_review > {stale_days}d)",
-        )
-        memory.append_journal(
-            JournalEntry(
-                id=str(uuid.uuid4()),
-                timestamp=when,
-                action="promote",
-                actor="rule",
-                target_entity_id=entity_id,
-                target_atom_id=atom.id,
-                target_candidate_id=cand.id,
-                note=f"stale_days={stale_days}",
-            )
-        )
-        promoted.append(cand.id)
+        if anchor <= cutoff and worker.promote_stale(cand, when=when):
+            promoted.append(cand.id)
     return promoted
 
 
-def _downgrade_for_fallback(c: Candidate) -> Candidate:
-    """Return a copy with confidence forced to 'low' for fallback promotion."""
-    return Candidate(
-        id=c.id,
-        raw_event_ids=list(c.raw_event_ids),
-        candidate_type=c.candidate_type,
-        status=c.status,
-        title=c.title,
-        assertion=c.assertion,
-        verbatim_quote=c.verbatim_quote,
-        quote_event_id=c.quote_event_id,
-        subject_name=c.subject_name,
-        subject_entity_type=c.subject_entity_type,
-        target_entity_id=c.target_entity_id,
-        confidence="low",  # forced
-        importance=c.importance,
-        recommended_action=c.recommended_action,
-        promotion_reason=c.promotion_reason,
-        extractor_version=c.extractor_version,
-        created_at=c.created_at,
-        decided_at=c.decided_at,
-        decided_by=c.decided_by,
-        session_id=c.session_id,
-        payload=dict(c.payload),
-    )
-
-
-def _resolve_or_create_entity(memory: Memory, c: Candidate, *, when: datetime) -> str | None:
-    """Mini version of check 3 happy path (no LLM). Returns entity_id.
-
-    Mirrors the User singleton rule from ``check_entity``: if the candidate
-    is of entity_type "User", always resolve to the single existing User
-    entity (if any) rather than creating a duplicate.
-    """
-    # User singleton rule: one agent → one User entity, regardless of subject_name.
-    if c.subject_entity_type == "User":
-        existing_users = memory.list_entities(entity_type="User", limit=1)
-        if existing_users:
-            return existing_users[0].id
-
-    normalized = normalize_alias(c.subject_name)
-    owners = [
-        e for e in memory.match_entity_names([normalized]).get(normalized, []) if e.entity_type == c.subject_entity_type
-    ]
-    if len(owners) > 1:
-        return None
-    if owners:
-        return owners[0].id
-    new_id = str(uuid.uuid4())
-    memory.add_entity(
-        Entity(
-            id=new_id,
-            entity_type=c.subject_entity_type,
-            canonical_name=c.subject_name or "(unknown)",
-            aliases=[],
-            atom_count=0,
-            created_at=when,
-        )
-    )
-    if normalized:
-        memory.add_alias(
-            Alias(
-                alias=normalized,
-                entity_id=new_id,
-                entity_type=c.subject_entity_type,
-                created_by="rule",
-                created_at=when,
-            )
-        )
-    return new_id
-
-
-# ---------------------------------------------------------------------------
 # Task 2 — repeated rejections → re-escalate to needs_review
 # ---------------------------------------------------------------------------
 
@@ -254,10 +133,15 @@ def _re_escalate_repeated_rejections(
     if not rejected:
         return []
 
-    rejection_counts: dict[str, int] = {}
+    def key(c: Candidate) -> tuple[str, bool, str, str]:
+        # Identical first-person text can refer to distinct people.
+        name = "" if c.subject_is_owner else normalize_alias(c.subject_name)
+        return c.subject_entity_type, c.subject_is_owner, name, normalize_alias(c.assertion)
+
+    rejection_counts: dict[tuple[str, bool, str, str], int] = {}
     for r in rejected:
-        sig = normalize_alias(r.assertion)
-        if sig:
+        if r.assertion.strip():
+            sig = key(r)
             rejection_counts[sig] = rejection_counts.get(sig, 0) + 1
 
     if not rejection_counts:
@@ -266,8 +150,7 @@ def _re_escalate_repeated_rejections(
     pending = memory.list_candidates(status="pending", limit=limit)
     escalated: list[str] = []
     for cand in pending:
-        sig = normalize_alias(cand.assertion)
-        count = rejection_counts.get(sig, 0)
+        count = rejection_counts.get(key(cand), 0)
         if count < threshold:
             continue
         memory.update_candidate_status(

@@ -1,0 +1,10 @@
+{
+  "id": "hermes",
+  "label": "Hermes",
+  "installer": "hermes",
+  "transport": "python-bridge",
+  "before_turn": "prefetch",
+  "after_turn": "sync_turn",
+  "extraction": "remote-only",
+  "backends": ["local", "remote"]
+}

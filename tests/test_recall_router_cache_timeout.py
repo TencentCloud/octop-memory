@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from octop_memory.pipeline.recall.router import route
 from octop_memory.pipeline.recall.timeout import (
     Stopwatch,
     TimeoutExceededError,
+    collect_raw,
     with_deadline,
 )
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
@@ -181,3 +184,60 @@ class TestStopwatch:
         sw = Stopwatch(total_budget_ms=100)
         sw.split("first")
         assert "first" in sw.splits
+
+
+def test_raw_probes_allow_four_independent_reads() -> None:
+    barrier = threading.Barrier(4, timeout=3)
+
+    def run(i):
+        def probe():
+            barrier.wait()
+            yield i
+
+        return collect_raw(probe(), deadline=time.monotonic() + 4)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(run, range(4))) == [([i], True) for i in range(4)]
+
+
+def test_raw_capacity_stays_reserved_until_a_late_read_finishes(monkeypatch) -> None:
+    from octop_memory.pipeline.recall import timeout
+
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(timeout, "_RAW_SLOTS", slots)
+    started = threading.Event()
+    release = threading.Event()
+    late = threading.Event()
+
+    def probe():
+        yield 1
+        started.set()
+        assert release.wait(4)
+        late.set()
+        yield 2
+        pytest.fail("must not start another read after deadline")
+
+    try:
+        batches, complete = collect_raw(probe(), deadline=time.monotonic() + 0.15)
+        assert started.is_set() and not late.is_set()
+        assert batches == [1] and not complete
+        assert collect_raw(iter([9]), deadline=time.monotonic() + 0.01) == ([], False)
+    finally:
+        release.set()
+    assert late.wait(2)
+    assert collect_raw(iter([3]), deadline=time.monotonic() + 2) == ([3], True)
+    assert batches == [1]
+
+
+def test_expired_raw_budget_never_starts_a_read() -> None:
+    it = iter([1])
+    assert collect_raw(it, deadline=time.monotonic() - 1) == ([], False)
+    assert next(it) == 1
+
+
+def test_raw_driver_timeout_keeps_completed_batches() -> None:
+    def probe():
+        yield 1
+        raise TimeoutError
+
+    assert collect_raw(probe(), deadline=time.monotonic() + 2) == ([1], False)

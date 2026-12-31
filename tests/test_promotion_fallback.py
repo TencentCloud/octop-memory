@@ -16,7 +16,7 @@ from octop_memory.pipeline.promotion.fallback import (
     run_fallback_pass,
 )
 from octop_memory.storage.backends.sqlite import SqliteMemoryBackend
-from octop_memory.types import Candidate
+from octop_memory.types import Candidate, RawEvent
 
 
 def _now() -> datetime:
@@ -29,27 +29,31 @@ def memory(tmp_path: Path) -> Memory:
     return Memory(namespace="m28", backend=backend)
 
 
+def _project_message(memory: Memory, *, timestamp: datetime | None = None) -> RawEvent:
+    return memory.add_raw(content="项目用 PostgreSQL", event_type="user_message", session_id="s1", timestamp=timestamp)
+
+
 def _make_cand(
     cid: str,
     *,
     status: str = "needs_review",
     decided_at: datetime | None = None,
     created_at: datetime | None = None,
-    assertion: str = "x",
+    assertion: str | None = None,
     importance: str = "medium",
     confidence: str = "medium",
     subject_name: str = "Project",
-    raw_event_id: str = "raw-1",
+    raw: RawEvent,
 ) -> Candidate:
     return Candidate(
         id=cid,
-        raw_event_ids=[raw_event_id],
+        raw_event_ids=[raw.id],
         candidate_type="Fact",
         status=status,  # type: ignore[arg-type]
         title="t",
-        assertion=assertion,
-        verbatim_quote=assertion,
-        quote_event_id=raw_event_id,
+        assertion=assertion if assertion is not None else raw.content,
+        verbatim_quote=raw.content,
+        quote_event_id=raw.id,
         subject_name=subject_name,
         subject_entity_type="Project",
         target_entity_id=None,
@@ -71,14 +75,14 @@ def _make_cand(
 
 class TestStalePromote:
     def test_stale_candidate_is_promoted_with_low_confidence(self, memory: Memory) -> None:
-        ev = memory.add_raw(content="hi", event_type="user_message")
         old_dt = _now() - timedelta(days=8)
+        ev = _project_message(memory, timestamp=old_dt)
         c = _make_cand(
             "c-old",
             status="needs_review",
             decided_at=old_dt,
             created_at=old_dt,
-            raw_event_id=ev.id,
+            raw=ev,
         )
         memory.add_candidate(c)
 
@@ -97,12 +101,12 @@ class TestStalePromote:
         assert any(j.action == "promote" and j.actor == "rule" for j in journal)
 
     def test_fresh_needs_review_left_alone(self, memory: Memory) -> None:
-        ev = memory.add_raw(content="hi", event_type="user_message")
+        ev = _project_message(memory)
         c = _make_cand(
             "c-fresh",
             status="needs_review",
             decided_at=_now(),
-            raw_event_id=ev.id,
+            raw=ev,
         )
         memory.add_candidate(c)
         result = run_fallback_pass(memory)
@@ -111,27 +115,28 @@ class TestStalePromote:
         assert loaded is not None and loaded.status == "needs_review"
 
     def test_threshold_is_configurable(self, memory: Memory) -> None:
-        ev = memory.add_raw(content="hi", event_type="user_message")
+        old_dt = _now() - timedelta(days=3)
+        ev = _project_message(memory, timestamp=old_dt)
         # decided_at = 3d ago. Default 7d would skip; threshold=2 catches it.
         c = _make_cand(
             "c-3d",
             status="needs_review",
-            decided_at=_now() - timedelta(days=3),
-            raw_event_id=ev.id,
+            decided_at=old_dt,
+            raw=ev,
         )
         memory.add_candidate(c)
         result = run_fallback_pass(memory, stale_days=2)
         assert c.id in result.stale_promoted
 
     def test_idempotent_second_run_zero_action(self, memory: Memory) -> None:
-        ev = memory.add_raw(content="hi", event_type="user_message")
         old_dt = _now() - timedelta(days=10)
+        ev = _project_message(memory, timestamp=old_dt)
         c = _make_cand(
             "c-old",
             status="needs_review",
             decided_at=old_dt,
             created_at=old_dt,
-            raw_event_id=ev.id,
+            raw=ev,
         )
         memory.add_candidate(c)
         run_fallback_pass(memory)
@@ -146,14 +151,13 @@ class TestStalePromote:
 
 class TestRepeatedRejection:
     def test_pending_with_two_prior_rejections_escalates(self, memory: Memory) -> None:
-        ev = memory.add_raw(content="hi", event_type="user_message")
+        ev = _project_message(memory)
         # Two prior rejections of the same assertion
         for i in range(2):
             r = _make_cand(
                 f"r-{i}",
                 status="rejected",
-                assertion="项目用 PostgreSQL",
-                raw_event_id=ev.id,
+                raw=ev,
             )
             memory.add_candidate(r)
         # New pending candidate with the same normalized assertion
@@ -161,7 +165,7 @@ class TestRepeatedRejection:
             "c-pending",
             status="pending",
             assertion="  项目用  PostgreSQL ",  # whitespace differs, normalize collapses
-            raw_event_id=ev.id,
+            raw=ev,
         )
         memory.add_candidate(c)
 
@@ -174,9 +178,9 @@ class TestRepeatedRejection:
         assert any(j.action == "conflict" and j.actor == "rule" for j in journal)
 
     def test_below_threshold_does_not_escalate(self, memory: Memory) -> None:
-        ev = memory.add_raw(content="hi", event_type="user_message")
-        memory.add_candidate(_make_cand("r-1", status="rejected", assertion="X", raw_event_id=ev.id))
-        c = _make_cand("c-1", status="pending", assertion="X", raw_event_id=ev.id)
+        ev = _project_message(memory)
+        memory.add_candidate(_make_cand("r-1", status="rejected", raw=ev))
+        c = _make_cand("c-1", status="pending", raw=ev)
         memory.add_candidate(c)
         # Threshold = 2; only 1 prior rejection
         result = run_fallback_pass(memory)
@@ -185,9 +189,9 @@ class TestRepeatedRejection:
         assert loaded is not None and loaded.status == "pending"
 
     def test_threshold_is_configurable(self, memory: Memory) -> None:
-        ev = memory.add_raw(content="hi", event_type="user_message")
-        memory.add_candidate(_make_cand("r-1", status="rejected", assertion="X", raw_event_id=ev.id))
-        c = _make_cand("c-1", status="pending", assertion="X", raw_event_id=ev.id)
+        ev = _project_message(memory)
+        memory.add_candidate(_make_cand("r-1", status="rejected", raw=ev))
+        c = _make_cand("c-1", status="pending", raw=ev)
         memory.add_candidate(c)
         result = run_fallback_pass(memory, rejection_threshold=1)
         assert c.id in result.re_escalated
@@ -215,15 +219,15 @@ class TestFallbackCLI:
         # Seed a stale candidate
         backend = SqliteMemoryBackend(namespace="fb", db_path=db)
         m = Memory(namespace="fb", backend=backend)
-        ev = m.add_raw(content="hi", event_type="user_message")
         old = _now() - timedelta(days=10)
+        ev = _project_message(m, timestamp=old)
         m.add_candidate(
             _make_cand(
                 "c-old",
                 status="needs_review",
                 decided_at=old,
                 created_at=old,
-                raw_event_id=ev.id,
+                raw=ev,
             )
         )
 
