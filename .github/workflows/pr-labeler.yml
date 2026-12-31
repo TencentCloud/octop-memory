@@ -1,19 +1,88 @@
 name: PR Auto-Labeler
 
+# Run via `workflow_run` on `CI` (from the default branch) instead of
+# `pull_request_target`, which GitHub blocks by default in public
+# repositories with `startup_failure`. This grants `pull-requests: write`
+# for both same-repo and fork PRs without checking out untrusted PR code.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [in_progress]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to label manually (e.g. 146 or #146)"
+        required: true
+        type: string
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
+
+concurrency:
+  group: pr-labeler-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ github.event.workflow_run.head_branch || inputs.pr_number || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   label:
     name: Label PR by changed paths
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      !startsWith(github.event.workflow_run.head_branch, 'chore/sync-develop-after-'))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
-      - uses: actions/labeler@v7
+      - name: Resolve pull request number
+        id: resolve
+        uses: actions/github-script@v9
+        with:
+          result-encoding: string
+          script: |
+            if (context.eventName === 'workflow_dispatch') {
+              const raw = String(context.payload.inputs?.pr_number || '').trim().replace(/^#/, '').trim();
+              if (!/^\d+$/.test(raw)) {
+                core.setFailed(`Invalid pr_number input: ${raw}`);
+                return '';
+              }
+              return raw;
+            }
+
+            const wr = context.payload.workflow_run;
+            let prNumber = wr?.pull_requests?.[0]?.number;
+            if (!prNumber && wr?.head_repository?.owner?.login && wr?.head_branch) {
+              const { data: prs } = await github.rest.pulls.list({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                head: `${wr.head_repository.owner.login}:${wr.head_branch}`,
+                per_page: 5,
+              });
+              const match = prs.find((p) => p.head?.sha === wr.head_sha) || (prs.length === 1 ? prs[0] : undefined);
+              prNumber = match?.number;
+            }
+
+            if (!prNumber) {
+              core.info('No matching open pull request found for workflow_run; skipping.');
+              return '';
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            if (pr.state !== 'open') {
+              core.info(`PR #${prNumber} is ${pr.state}; skipping.`);
+              return '';
+            }
+            return String(prNumber);
+
+      - name: Apply labels
+        if: steps.resolve.outputs.result != ''
+        uses: actions/labeler@v7
         with:
           configuration-path: .github/labeler.yml
           sync-labels: false
+          pr-number: ${{ steps.resolve.outputs.result }}

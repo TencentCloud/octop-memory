@@ -9,7 +9,9 @@ See [CHANGELOG](../CHANGELOG.md) for release changes and [ACKNOWLEDGMENTS](../AC
 |---|---|
 | Save and recall memory from Python | [Quick start](../README.md#quick-start), [public API example](../examples/basic_usage.py) |
 | Correct a decision and trace its history | [SQLite decision walkthrough](../examples/decision_conflict_walkthrough.py) |
-| Integrate your agent, OpenClaw, Hermes, or a coding terminal | Integration guide: [English](integrations.md), [Chinese](integrations_CN.md) |
+| Connect a terminal, Wally, Hermes or OpenClaw | [Install by host](integrations.md#install-a-host-adapter) · [中文接入表](integrations_CN.md#安装宿主适配器) · [Assistant prompt](../plugins/harness/AI-SETUP.md) |
+| Check capture, extraction, review and recall | [Verification](integrations.md#activate-and-verify) · [中文验证步骤](integrations_CN.md#启用与验证) · [Server configuration](../SERVER.md#server-side-extraction) |
+| Build a custom agent using HTTP MCP, Python or stdio | [Custom agents](integrations.md#custom-agents) · [自研 Agent](integrations_CN.md#自研-agent) |
 | Decide whether a change belongs in memory, Harness, or Octop | [Repository ownership](../AGENTS.md#repository-ownership-and-collaboration), [integration map](agent/PROJECT_MAP.md#repository-integration-map) |
 | Upgrade an installation using previous names/paths | Migration guide: [English](integrations.md#renaming-and-migrating-existing-installations), [Chinese](integrations_CN.md#更名与已有安装迁移) |
 | Back up, slim, or roll back checkpoint formats | [Checkpoint maintenance](../CONTRIBUTING.md#checkpoint-maintenance) |

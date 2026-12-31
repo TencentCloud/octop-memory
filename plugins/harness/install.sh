@@ -22,7 +22,7 @@ usage() {
 
   --url       必填，例如 https://memory.example.com/mcp/
   --token     该接入端专用的空间 token；也可用环境变量 OCTOP_MEMORY_TOKEN
-  --terminals 单选：claude-code、codex、cursor、kiro、dsh 或 antigravity（默认交互选择）
+  --terminals 单选：claude-code、codebuddy、codex、cursor、kiro、dsh 或 antigravity（默认交互选择）
   --project   只装到这个项目目录（默认全局）
 USAGE
 }

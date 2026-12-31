@@ -32,7 +32,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO, TypeGuard
 
 from octop_memory.core import Memory
-from octop_memory.operations.migration import EXPORT_TABLES, EXPORT_VERSION
+from octop_memory.domain.identity import legacy_type
+from octop_memory.operations.migration import EXPORT_TABLES, EXPORT_VERSION, protection
 
 if TYPE_CHECKING:
     from octop_memory.storage.backends.postgres import PostgresMemoryBackend
@@ -84,22 +85,37 @@ def _iter_table_rows(memory: Memory, table: str) -> Iterator[dict[str, Any]]:
         # Avoid reusing `row` across branches — mypy strict infers the
         # first loop variable type and rejects later reassignments.
         for cand in memory.list_candidates(limit=10**9):
-            yield _coerce(dataclasses.asdict(cand))
+            # Keep the v1 wire marker so older readers retain the account
+            # role even when they ignore the new boolean fields.
+            candidate_data = dataclasses.asdict(cand)
+            candidate_data["subject_entity_type"] = legacy_type(cand.subject_entity_type, cand.subject_is_owner)
+            yield _coerce(candidate_data)
         return
 
     if table == "atoms":
+        # One lookup for the namespace, including deprecated atoms. Avoid
+        # computing per-topic aggregate counts for each individual atom.
+        links = memory.backend.atom_topic_names()
         for atom in memory.list_atoms(include_deprecated=True, limit=10**9):
-            yield _coerce(dataclasses.asdict(atom))
+            # Explicit links can differ from the original extraction, even
+            # when all topics have been removed. Keep an explicit empty list.
+            atom_row = dataclasses.asdict(atom)
+            atom_row["topics"] = links.get(atom.id, [])
+            yield _coerce(atom_row)
         return
 
     if table == "entities":
         for entity_row in memory.list_entities(limit=10**9):
-            yield _coerce(dataclasses.asdict(entity_row))
+            entity_data = dataclasses.asdict(entity_row)
+            entity_data["entity_type"] = legacy_type(entity_row.entity_type, entity_row.is_owner)
+            yield _coerce(entity_data)
         return
 
     if table == "aliases":
         for alias_row in memory.list_aliases(limit=10**9):
-            yield _coerce(dataclasses.asdict(alias_row))
+            alias_data = dataclasses.asdict(alias_row)
+            alias_data["entity_type"] = legacy_type(alias_row.entity_type, alias_row.is_owner)
+            yield _coerce(alias_data)
         return
 
     if table == "entity_pages":
@@ -236,8 +252,11 @@ def _open_output(path: Path, *, gzip_compress: bool) -> Iterator[TextIO]:
             yield fp
 
 
-def _write_record(fp: TextIO, table: str, data: Any) -> None:
-    fp.write(json.dumps({"v": EXPORT_VERSION, "table": table, "data": data}, ensure_ascii=False))
+def _write_record(fp: TextIO, table: str, data: Any, *, version: int) -> None:
+    record = json.dumps({"v": version, "table": table, "data": data}, ensure_ascii=False)
+    if table == "__header__" and len(record.encode()) > protection.HEADER_LIMIT:
+        raise ValueError("migration header too large")
+    fp.write(record)
     fp.write("\n")
 
 
@@ -267,7 +286,14 @@ def export_namespace(
     silently produce empty dumps.
     """
     out = Path(out_path).expanduser()
+    if any(table not in EXPORT_TABLES for table in tables):
+        raise ValueError("unknown export table")
+    policy = protection.snapshot(memory)
+    version = protection.PROTECTED_VERSION if policy else EXPORT_VERSION
     summary = ExportSummary(namespace=memory.namespace, out_path=out, counts={t: 0 for t in tables})
+    if policy:
+        protection.require_sources(tables)
+        summary.counts[protection.RECEIPTS] = len(policy)
 
     with _open_output(out, gzip_compress=gzip_compress) as fp:
         # Header first so partial writes are still self-identifying.
@@ -275,19 +301,29 @@ def export_namespace(
             fp,
             "__header__",
             {
-                "version": EXPORT_VERSION,
+                "version": version,
                 "tool_version": _TOOL_VERSION,
                 "namespace": memory.namespace,
                 "created_at": summary.started_at.isoformat(),
                 "tables": list(tables),
+                **(
+                    {"retention_count": len(policy), "retention_sha256": protection.fingerprint(policy)}
+                    if policy
+                    else {}
+                ),
             },
+            version=version,
         )
+        for key, value in policy.items():
+            _write_record(fp, protection.RECEIPTS, {"key": key, "value": value}, version=version)
 
         for table in tables:
             for row in _iter_table_rows(memory, table):
-                _write_record(fp, table, row)
+                _write_record(fp, table, row, version=version)
                 summary.counts[table] += 1
 
+        if protection.snapshot(memory) != policy:
+            raise ValueError("retention policy changed during export; discard the file and retry")
         summary.finished_at = datetime.now(UTC)
         _write_record(
             fp,
@@ -297,6 +333,7 @@ def export_namespace(
                 "counts": summary.counts,
                 "total_rows": summary.total_rows,
             },
+            version=version,
         )
 
     return summary

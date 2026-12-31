@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -418,6 +419,12 @@ def test_mcp_search_corpora_and_paginated_get(backend, control, tmp_path, reques
         assert [hit["layer"] for hit in raw["hits"]] == ["raw"]
         captured = _mcp_call(client, reader, "memory_search", query="slate", corpus="raw")
         assert captured["hits"][0]["snippet"] == raw_text
+        evidence = _mcp_call(
+            client, reader, "memory_search", query="What label was used at the cobalt meeting?", corpus="evidence"
+        )
+        assert evidence["hits"][0]["source_id"] == captured["hits"][0]["source_id"]
+        assert evidence["hits"][0]["layer"] == "raw"
+        assert raw_text in _mcp_call(client, reader, "memory_get", path=evidence["hits"][0]["path"])["content"]
         raw_doc = _mcp_call(client, reader, "memory_get", path=captured["hits"][0]["path"])
         assert raw_text in raw_doc["content"]
 
@@ -427,6 +434,34 @@ def test_mcp_search_corpora_and_paginated_get(backend, control, tmp_path, reques
         assert page["from_line"] == page["to_line"] == 2
         assert page["content"] == page["excerpt"] == doc["content"].splitlines()[1]
         assert page == _mcp_call(client, reader, "memory_get", path=path, from_line=2, lines=1)
+
+        observation = "RootWebArea 'Installations | Haven'\n" + "[15] heading 'Menu'\n" * 50
+        observation += "[24] button 'Reassign seat'\n  [25] StaticText 'Seats left: 12'"
+        _mcp_call(client, writer, "memory_capture", source="test", content=observation, extract=False)
+        evidence = _mcp_call(
+            client,
+            reader,
+            "memory_search",
+            query='I am working with our Haven portal. What is next to "Reassign seat"?',
+            corpus="evidence",
+        )["hits"][0]
+        assert evidence["evidence_kind"] == "page_observation"
+        focused = _mcp_call(
+            client,
+            reader,
+            "memory_get",
+            path=evidence["path"],
+            from_line=evidence["from_line"],
+            lines=evidence["lines"],
+        )
+        assert "Seats left: 12" in focused["content"]
+        assert focused["total_lines"] > evidence["lines"]
+
+        _mcp_call(
+            client, writer, "memory_capture", source="test", content="Please forget that " + raw_text, extract=False
+        )
+        for name in ("raw", "all", "evidence"):
+            assert _mcp_call(client, reader, "memory_search", query="slate", corpus=name)["hits"] == []
 
 
 @pytest.mark.parametrize("alias", ["relative", "symlink", "hardlink"])
@@ -844,6 +879,73 @@ def capture_space(request, control, tmp_path):
     return space, token, {"control": {"sqlite": {"db_path": str(control.path)}}}
 
 
+@pytest.mark.parametrize(
+    "source", ["codex", "codebuddy", "wally-harness", "wally-codebuddy", "antigravity", "hermes", "openclaw"]
+)
+def test_server_extraction_requires_review_before_cross_host_recall(
+    source, capture_space, control, tmp_path, monkeypatch
+):
+    """Only the LLM is simulated. Capture, promotion and both readers use authenticated MCP."""
+    decision = "Atlas will use PostgreSQL as the default database."
+
+    class Model:
+        supports_memory_reasoning = True
+        candidate_calls = 0
+
+        def call_llm(self, prompt, *, memory_policy, **kwargs):
+            if memory_policy.stage == "episode":
+                return '{"episodes":[]}'
+            self.candidate_calls += 1
+            user = re.search(r'"event_id":\s*"([^"]+)",\s*"event_type":\s*"user_message"', prompt)
+            assert user and decision in prompt
+            candidate = {
+                "candidate_type": "Decision",
+                "title": "Atlas database",
+                "assertion": decision,
+                "verbatim_quote": decision,
+                "quote_event_id": user[1],
+                "source_refs": [user[1]],
+                "subject": {"name": "Atlas", "entity_type": "Project"},
+                "confidence": "high",
+                "importance": "high",
+                "recommended_action": "promote",
+            }
+            return json.dumps({"candidates": [candidate]})
+
+    model = Model()
+    monkeypatch.setattr("octop_memory.application.runtime._build_llm_client", lambda config: model)
+    space, _, server_config = capture_space
+    control.create_space("beta", "beta", "sqlite", {"db_path": str(tmp_path / "beta.db")})
+    _, writer = control.create_token(space, source, ["read", "write"])
+    _, reader = control.create_token(space, "codebuddy" if source == "codex" else "codex", ["read"])
+    _, reviewer = control.create_token(space, "reviewer", ["review"])
+    _, outsider = control.create_token("beta", "codex", ["read"])
+    events = [
+        {"event_type": "user_message", "content": decision, "payload": {"src_key": "u1"}},
+        {"event_type": "assistant_message", "content": "I will follow that decision.", "payload": {"src_key": "a1"}},
+    ]
+    capture = dict(source=source, session_id="original", extract=True, events=events)
+    search = dict(corpus="atom", query="Atlas PostgreSQL", session_id="next")
+    with TestClient(build_app(server_config)) as client:
+        assert _mcp_call(client, writer, "memory_capture", **capture)["accepted"] == 2
+        assert _mcp_call(client, writer, "memory_capture", **capture)["skipped_duplicates"] == 2
+        assert model.candidate_calls == 1
+        [draft] = _mcp_call(client, reader, "memory_candidates", session_id="original")["candidates"]
+        assert draft["status"] == "pending" and draft["assertion"] == decision
+        assert _mcp_call(client, reader, "memory_search", **search)["hits"] == []
+        ids = [draft["candidate_id"]]
+        for tool, params in (
+            ("memory_extract", {"session_id": "original", "promote": True}),
+            ("memory_promote", {"candidate_ids": ids}),
+        ):
+            denied = _mcp_result(client, writer, tool, **params)
+            assert denied["isError"] and "missing required scope 'review'" in denied["content"][0]["text"]
+        assert _mcp_call(client, reviewer, "memory_promote", candidate_ids=ids)["promoted"] == 1
+        [hit] = _mcp_call(client, reader, "memory_search", **search)["hits"]
+        assert hit["layer"] == "atom" and hit["snippet"] == decision
+        assert _mcp_call(client, outsider, "memory_search", **search)["hits"] == []
+
+
 def test_capture_filters_legacy_codex_tool_role(capture_space, monkeypatch):
     _, token, config = capture_space
     tool_text = "Diagnostic output with a distinctive toolonlymarker."
@@ -1005,6 +1107,23 @@ def test_delegated_codex_review_only_reads_the_credential_and_turns_evidence(bac
         }
         for token, turn in [(other, "turn"), (writer, "different")]:
             assert _mcp_result(client, token, "memory_codex_review_evidence", **{**args, "turn_id": turn})["isError"]
+
+        local = {**batch, "octop_model_review": False, "session_id": "codex:local"}
+        local_ids = _mcp_call(client, writer, "memory_capture", **local)["user_event_ids"]
+        policy = _mcp_call(client, writer, "memory_codex_related", event_ids=local_ids)["policy"]
+        delegated = _mcp_call(client, writer, "memory_codex_review_evidence", **args, include_related=True)
+        # Octop validates a whole batch against these four relations. One extra
+        # enum value would discard durable facts alongside a one-off instruction.
+        assert delegated["policy"] == policy
+        assert "Omit temporary overrides" in policy
+        assert "only new, repeat, change or conflict" in policy
+        _mcp_call(client, writer, "memory_capture", source="codex", content="Forget " + phrase, extract=False)
+        for tool, params in (
+            ("memory_codex_related", {"event_ids": local_ids}),
+            ("memory_codex_review_evidence", {**args, "include_related": True}),
+        ):
+            denied = _mcp_result(client, writer, tool, **params)
+            assert denied["isError"] and phrase not in str(denied)
 
 
 def test_usage_accounting_failure_does_not_reject_a_valid_request(control, tmp_path, monkeypatch):

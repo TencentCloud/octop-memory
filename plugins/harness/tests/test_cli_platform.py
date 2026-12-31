@@ -56,3 +56,10 @@ def test_install_rejects_one_credential_for_two_terminals(monkeypatch):
         cli.main(["install", "--url", "https://x/mcp/", "--token", "omcp_test", "--terminals", "codex,cursor"])
     assert error.value.code == 2
     assert not captured
+
+
+def test_codebuddy_forwards_the_installers_base_python(monkeypatch):
+    captured = _fake_run(monkeypatch)
+    monkeypatch.setattr(sys, "_base_executable", "/stable/python3.12", raising=False)
+    cli.main(["install", "--url", "https://x/mcp/", "--token", "omcp_test", "--terminals", "codebuddy"])
+    assert captured["env"]["OCTOP_INSTALLER_PYTHON"] == "/stable/python3.12"

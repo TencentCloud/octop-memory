@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Literal
 
 from octop_memory.storage.backends.fts_text import fts_index_value, register_fts_functions
+from octop_memory.storage.backends.sqlite import create_atom_topics
 
 RenameMode = Literal["rename", "copy"]
 
@@ -267,12 +268,27 @@ def apply_rename(plan: RenamePlan, *, allow_overwrite: bool = False) -> int:
         elif plan.mode == "copy":
             # Copy base rows only. Opening the destination installs empty FTS
             # tables and triggers. db upgrade-index populates historical rows.
+            topic_table = f"{plan.dst_namespace}_atom_topics"
             for step in plan.steps:
                 if step.is_fts_shadow:  # actually "is FTS virtual" — see plan_rename
+                    continue
+                if step.dst_table == topic_table:
                     continue
                 conn.execute(f'CREATE TABLE "{step.dst_table}" AS SELECT * FROM "{step.src_table}"')
                 if step.dst_table == f"{plan.dst_namespace}_raw_capture_keys":
                     conn.execute(f'CREATE UNIQUE INDEX "{step.dst_table}_key" ON "{step.dst_table}" (capture_key)')
+                if step.dst_table == f"{plan.dst_namespace}_entity_pages":
+                    # Deprecating a copied atom must still be able to upsert
+                    # the dirty page for its original subject.
+                    conn.execute(f'CREATE UNIQUE INDEX "{step.dst_table}_entity" ON "{step.dst_table}" (entity_id)')
+            # CREATE TABLE AS drops primary keys and cascading deletes.
+            # Recreate the link table only after its atoms have been copied.
+            if any(step.dst_table == topic_table for step in plan.steps):
+                create_atom_topics(conn, plan.dst_namespace)
+                conn.execute(
+                    f'INSERT INTO "{topic_table}" (atom_id, topic_id, name, position) '
+                    f'SELECT atom_id, topic_id, name, position FROM "{plan.src_namespace}_atom_topics"'
+                )
             # The copied {dst}_meta carries the source's index versions,
             # but its historical rows have not been indexed.
             meta_table = f"{plan.dst_namespace}_meta"

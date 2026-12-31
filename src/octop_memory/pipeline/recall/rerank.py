@@ -27,12 +27,16 @@ guarantee deterministic test output.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from octop_memory.domain.raw_search import raw_search_text
+from octop_memory.pipeline.recall.timeout import Stopwatch, TimeoutExceededError, rerank_with_deadline
 from octop_memory.types import AtomCard, ConfidenceLevel, ImportanceLevel, RawEvent
+
+if TYPE_CHECKING:
+    from octop_memory.storage.vector.onnx import OnnxReranker
 
 # ---------------------------------------------------------------------------
 # Default factor weights (D38-A)
@@ -93,6 +97,23 @@ class RerankCandidate:
     raw_payload: object | None = None
     """Optional handle back to the original ``AtomCard`` / ``RawEvent`` /
     ``EntityPage``. Used by renderers; never inspected here."""
+
+    topic_scope: str | None = None
+
+    @property
+    def scope_key(self) -> str | None:
+        """Use comparison groups for presentation without changing subject identity."""
+        return self.topic_scope or self.entity_id
+
+    lexical_rank: int | None = None
+    vector_rank: int | None = None
+    """Independent zero-based positions for a single admitted Atom."""
+    retrieval_score: float | None = None
+    """Calibrated topical relevance, when available, in [0, 1]."""
+    origin_session: str | None = None
+    """Session of the checked citation, if the store can resolve it."""
+    visible_terms: frozenset[int] = frozenset()
+    """Query term groups present in the assertion itself for aggregate requests."""
 
 
 @dataclass
@@ -156,7 +177,7 @@ def score_candidate(
 ) -> RankedSnippet:
     """Score a single candidate. Returns ranked snippet with factor map."""
     cur = now or datetime.now(UTC)
-    f1 = _bm25_factor(candidate.rank_index)
+    f1 = candidate.retrieval_score if candidate.retrieval_score is not None else _bm25_factor(candidate.rank_index)
     f2 = _importance_factor(candidate.importance)
     f3 = _confidence_factor(candidate.confidence)
     f4 = _recency_factor(candidate.occurred_at, now=cur)
@@ -190,6 +211,32 @@ def rerank(
     scored = [score_candidate(c, weights=weights, now=cur) for c in candidates]
     scored.sort(key=lambda s: (-s.score, s.candidate.source_id))
     return scored
+
+
+def refine_atoms(ranked: list[RankedSnippet], query: str, model: OnnxReranker, sw: Stopwatch) -> list[RankedSnippet]:
+    """Rescore a bounded shortlist. A late worker cannot edit the caller's list."""
+    texts = tuple(hit.candidate.text for hit in ranked[:10])
+    try:
+        scores = rerank_with_deadline(lambda: model.score(query, texts), sw.remaining_ms)
+        if len(scores) != len(texts) or not all(math.isfinite(x) for x in scores):
+            raise ValueError("Expected one finite score per candidate")
+    except TimeoutExceededError:
+        sw.split("rerank_timeout")
+        return ranked
+    except (RuntimeError, TypeError, ValueError, OSError):
+        sw.split("rerank_failed")
+        return ranked
+    sw.split("rerank")
+    # A relative logit gap is insensitive to a constant shift of the
+    # model's output. Keep most of the lexical, temporal and vector score.
+    best = max(scores)
+    refined = []
+    for i, hit in enumerate(ranked):
+        vote = math.exp((scores[i] - best) / 4) if i < len(scores) else 0.0
+        factors = {**hit.factors, "rerank": vote} if i < len(scores) else hit.factors
+        refined.append(replace(hit, score=0.65 * hit.score + 0.35 * vote, factors=factors))
+    refined.sort(key=lambda hit: -hit.score)
+    return refined
 
 
 # ---------------------------------------------------------------------------

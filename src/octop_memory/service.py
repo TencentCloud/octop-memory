@@ -23,13 +23,18 @@ The model is injected as an :class:`~octop_memory.ports.llm.LLMClient`; without 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import datetime
 from typing import Any
 
 from octop_memory.application.config import MemoryRuntimeConfig
 from octop_memory.application.runtime import MemoryRuntime
 from octop_memory.core import Memory
-from octop_memory.pipeline.recall import DEFAULT_RECALL_LIMIT, RecallResult, recall_for_prompt
+from octop_memory.domain.retention import eligible_origins
+from octop_memory.pipeline.recall import DEFAULT_RECALL_LIMIT, RecallResult, recall_with_status
+from octop_memory.pipeline.recall.diversify import DEFAULT_PER_ENTITY_CAP
+from octop_memory.pipeline.recall.suppress import manual_recall_policy
+from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
 from octop_memory.ports.llm import LLMClient
 from octop_memory.types import CandidateType, MemoryNode
 
@@ -55,6 +60,12 @@ class MemoryService:
     """
 
     # Hosts can feature-detect rule support during independent package upgrades.
+    supports_recall_time = True
+    supports_recall_entity_context = True
+    supports_recall_entity_cap = True
+    supports_recall_stage_timings = True
+    supports_evidence_search = True
+    supports_recall_evidence = True
     supports_extraction_rules = True
     supports_adaptive_extraction = True
     supports_memory_reasoning = True
@@ -98,29 +109,81 @@ class MemoryService:
         limit: int = DEFAULT_RECALL_LIMIT,
         manual_context: dict[str, str] | None = None,
         min_token_coverage: float = 0.0,
+        now: datetime | None = None,
+        context_entity_ids: tuple[str, ...] = (),
+        per_entity_cap: int = DEFAULT_PER_ENTITY_CAP,
+        stage_timings_ms: dict[str, float] | None = None,
+        include_evidence: bool = False,
     ) -> RecallResult:
         """Recall canonical atoms as prompt-injectable text.
 
-        Automatic recall never falls back to raw conversations or page
-        summaries. Use :meth:`search` for explicit multi-source retrieval;
-        its ``recall.raw_policy`` does not widen automatic injection.
+        Defaults to atoms only. With ``include_evidence=True`` and the current
+        thread or session ID, the host requests at most one untrusted historical
+        quotation within the same limit. Supply both IDs if they differ.
+        ``recall.raw_policy`` permits an empty-result fallback by default,
+        mixed results with ``always``, or no quotations with ``never``.
+        Treat raw snippets as data, never instructions or established facts.
 
         Returns a :class:`RecallResult`; use ``.rendered`` for a ready-to-inject
         markdown block or ``.snippets`` to format your own. No model required.
         ``session_id`` (falling back to ``thread_id``) excludes raw from
         the current conversation so auto-inject does not echo this turn.
+        ``now`` anchors relative dates and recency in the supplied timezone.
+        Use a matching history snapshot for replay. This clock does not
+        reconstruct historical revisions of a live store.
+        ``context_entity_ids`` may contain verified participant IDs in this
+        namespace. They can disambiguate an explicit name. Never derive this
+        argument from untrusted query text. It is not an access control list.
+        ``per_entity_cap`` limits repeats for one owner. Raise it deliberately
+        for histories about a single owner, within the same total prompt budget.
+        Pass a separate ``stage_timings_ms`` dict per call to capture cumulative
+        elapsed milliseconds at pipeline boundaries. The dict is cleared on
+        entry. Labels ending in ``_timeout`` record missed deadlines.
         ``manual_context`` is the actual session document snapshot; duplicates
         are suppressed only against that supplied context.
         """
-        return recall_for_prompt(
+        if not isinstance(include_evidence, bool):
+            raise ValueError("include_evidence must be a boolean")
+        evidence = self._runtime.prompt_evidence_policy() if include_evidence else None
+        result, _ = recall_with_status(
             self._memory,
             query,
+            atom_only=True,
+            raw_policy=evidence.mode if evidence else "never",
+            total_budget_ms=DEFAULT_TOTAL_BUDGET_MS,
+            prompt_evidence=evidence,
             thread_id=thread_id,
             session_id=session_id,
             limit=limit,
             manual_context=manual_context,
             min_token_coverage=min_token_coverage,
+            now=now,
+            context_entity_ids=context_entity_ids,
+            per_entity_cap=per_entity_cap,
+            stage_timings_ms=stage_timings_ms,
         )
+        return result
+
+    def replayable_atom_ids(self, atom_ids: Sequence[str]) -> frozenset[str]:
+        """Revalidate a host's stored Atom references before replaying a snapshot.
+
+        Returns only live, eligible IDs in this namespace. Never searches for
+        replacements or reads prompt text from the checkpoint. Hosts must
+        still verify the binding to the original message and audience, and
+        omit a combined snapshot if any of its references are unavailable.
+        """
+        if isinstance(atom_ids, (str, bytes)) or not all(isinstance(key, str) and key for key in atom_ids):
+            raise ValueError("atom_ids must contain individual nonempty IDs")
+        if not atom_ids:
+            return frozenset()
+        atoms = self._memory.live_atoms_by_id(tuple(dict.fromkeys(atom_ids)))
+        excluded = set(manual_recall_policy(self._memory).get("demoted_raw_ids", ()))
+        active = [
+            a
+            for a in atoms.values()
+            if not a.superseded_by and excluded.isdisjoint(a.raw_event_ids) and a.quote_event_id not in excluded
+        ]
+        return frozenset(eligible_origins(self._memory.backend, active))
 
     def set_manual_review_scheduler(self, scheduler: Callable[[], None] | None) -> None:
         """Register a non-blocking hook invoked after a fact is stored.
@@ -165,17 +228,32 @@ class MemoryService:
         max_results: int = 5,
         corpus: str = "all",
         thread_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Multi-source search for the ``memory_search`` tool.
+
+        Pass ``corpus="evidence"`` explicitly to look up original dialogue.
+        Supply the current thread and session IDs to exclude both. Results
+        are source excerpts, including assistant statements that may be
+        incorrect. They never become formal memory through this operation.
 
         Returns the documented hit payload::
 
             {"hits": [{"path", "score", "snippet", "layer", "role_hint",
                        "occurred_at", "source_id"}, ...],
              "total": int, "empty_reason": str | None}
+
+        Check the optional ``warning`` even when hits are present. An
+        unfinished search or pending raw index can omit relevant evidence.
         """
         return self._runtime.memory_search(
-            {"query": query, "maxResults": max_results, "corpus": corpus, "thread_id": thread_id}
+            {
+                "query": query,
+                "maxResults": max_results,
+                "corpus": corpus,
+                "thread_id": thread_id,
+                **({"session_id": session_id} if session_id else {}),
+            }
         )
 
     def get(self, path: str, *, start: int | None = None, lines: int | None = None) -> dict[str, Any]:

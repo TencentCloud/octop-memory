@@ -1,0 +1,10 @@
+{
+  "id": "openclaw",
+  "label": "OpenClaw",
+  "installer": "openclaw",
+  "transport": "stdio-bridge",
+  "before_turn": "recallPrefetcher",
+  "after_turn": "agent_end",
+  "extraction": "configurable",
+  "backends": ["local", "remote"]
+}

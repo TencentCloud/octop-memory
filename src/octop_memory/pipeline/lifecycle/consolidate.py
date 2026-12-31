@@ -13,18 +13,13 @@ fully-journaled lifecycle pass that cron and CLI share through one
 
 Pipeline per entity (``atom_count >= min_atoms`` only):
 
-1. List live atoms (``include_deprecated=False``, capped at 200 like
+1. List live, source-eligible atoms (``include_deprecated=False``, capped at 200 like
    ``check_duplicate`` — wider entities are pathological, skip).
-2. **Cheap prefilter** — pairwise Jaccard (reusing
-   :func:`octop_memory.pipeline.recall.suppress.jaccard`). Pairs scoring
-   ``>= jaccard_prefilter`` are "suspect". This keeps the O(n²) LLM
-   confirmation down to only suspect pairs.
-3. **Confirm**:
-   - ``jaccard >= 0.85`` (``suppress.DEFAULT_JACCARD_THRESHOLD``) →
-     near-duplicate, confirmed without an LLM call.
-   - else if an ``llm_hook`` is supplied and the budget isn't spent →
-     ``llm_hook.same_assertion(...)``; ``None``/``False`` means "not a
-     duplicate" (conservative: when unsure, keep both).
+2. Compare normalized assertions within the same provenance and scope.
+   Only an exact match can authorize an automatic merge.
+3. If an ``llm_hook`` is supplied, use Jaccard to select possible
+   paraphrases for confirmation within budget. Contradictions, changes
+   and exceptions cannot be merged by a model verdict.
 4. **Cluster** confirmed pairs via union-find.
 5. **Pick keeper** per cluster: importance > confidence > newer
    ``occurred_at`` > newer ``created_at``.
@@ -46,12 +41,19 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cache
 from typing import TYPE_CHECKING
 
-from octop_memory.pipeline.recall.suppress import DEFAULT_JACCARD_THRESHOLD, jaccard
+from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.evidence_values import value_risk
+from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID, transcript_speaker
+from octop_memory.domain.retention import eligible_origins
+from octop_memory.pipeline.promotion.comparison import different_objects, direct_opposition
+from octop_memory.pipeline.recall.suppress import near_duplicate
 from octop_memory.types import AtomCard, ConfidenceLevel, ImportanceLevel, JournalEntry
 
 if TYPE_CHECKING:
@@ -67,10 +69,7 @@ DEFAULT_MIN_ATOMS = 2
 duplicates, so we skip them outright."""
 
 DEFAULT_JACCARD_PREFILTER = 0.6
-"""Suspect-pair cutoff. Lower than the near-duplicate confirm threshold
-(:data:`DEFAULT_JACCARD_THRESHOLD`) so paraphrases survive the prefilter
-and get a chance at LLM confirmation, but high enough that obviously
-unrelated atoms never reach the (expensive) confirm step."""
+"""Minimum token overlap before optional paraphrase confirmation."""
 
 DEFAULT_MAX_ENTITIES = 200
 """Soft cap on entities processed per pass so a single tick can't lock
@@ -117,7 +116,7 @@ class DuplicateCluster:
     entity_id: str
     keeper_id: str
     keeper_assertion: str
-    confirmed_by: str  # "rule" (high-Jaccard) | "auto" (LLM-confirmed)
+    confirmed_by: str  # "rule" (normalized equality) | "auto" (LLM-confirmed)
     losers: list[tuple[str, str]] = field(default_factory=list)
 
 
@@ -141,10 +140,9 @@ def run_consolidation(
 ) -> ConsolidationStats:
     """Run one intra-entity semantic-dedup pass over the namespace.
 
-    With ``llm_hook=None`` only high-Jaccard near-duplicates are merged
-    (no LLM calls). Supplying a hook additionally confirms paraphrase
-    duplicates in the grey zone between ``jaccard_prefilter`` and
-    :data:`DEFAULT_JACCARD_THRESHOLD`.
+    With ``llm_hook=None`` only normalized exact duplicates are merged.
+    Supplying a hook allows paraphrase confirmation above the Jaccard
+    prefilter, subject to ``max_llm_calls``.
 
     Set ``dry_run=True`` to compute the clusters and counters without
     calling ``supersede_atom`` / ``mark_entity_page_dirty`` / writing
@@ -159,7 +157,9 @@ def run_consolidation(
 
     entities = memory.list_entities(entity_type=entity_type, limit=max_entities)  # type: ignore[arg-type]
     for entity in entities:
-        if entity.atom_count < min_atoms:
+        # The neutral anchor satisfies an FK. It cannot establish that two
+        # similar statements describe the same person or even the same topic.
+        if entity.id == UNASSIGNED_ENTITY_ID or entity.atom_count < min_atoms:
             continue
         stats.entities_scanned += 1
         clusters = _consolidate_entity(
@@ -174,27 +174,37 @@ def run_consolidation(
             continue
 
         for cluster in clusters:
-            stats.duplicate_clusters_found += 1
             if on_cluster is not None:
+                if not _cluster_is_current(memory, cluster):
+                    continue
                 on_cluster(cluster)
-            for loser_id, loser_assertion in cluster.losers:
-                if not dry_run:
-                    memory.supersede_atom(loser_id, new_atom_id=cluster.keeper_id, deprecated_at=now)
-                _journal(
-                    memory,
-                    keeper_id=cluster.keeper_id,
-                    loser_id=loser_id,
-                    entity_id=cluster.entity_id,
-                    loser_assertion=loser_assertion,
-                    actor=cluster.confirmed_by,
-                    when=now,
-                    stats=stats,
-                    dry_run=dry_run,
-                )
-                stats.atoms_deprecated += 1
-
-        if not dry_run:
-            memory.mark_entity_page_dirty(entity.id, when=now)
+            # No transaction across model calls or a host callback. Either
+            # can invalidate the proposed keeper while this pass is running.
+            with memory.backend.transaction():
+                if not _cluster_is_current(memory, cluster):
+                    continue
+                stats.duplicate_clusters_found += 1
+                changed = False
+                for loser_id, loser_assertion in cluster.losers:
+                    if not dry_run and not memory.supersede_atom(
+                        loser_id, new_atom_id=cluster.keeper_id, deprecated_at=now
+                    ):
+                        continue
+                    _journal(
+                        memory,
+                        keeper_id=cluster.keeper_id,
+                        loser_id=loser_id,
+                        entity_id=cluster.entity_id,
+                        loser_assertion=loser_assertion,
+                        actor=cluster.confirmed_by,
+                        when=now,
+                        stats=stats,
+                        dry_run=dry_run,
+                    )
+                    stats.atoms_deprecated += 1
+                    changed = True
+                if changed and not dry_run:
+                    memory.mark_entity_page_dirty(entity.id, when=now)
 
     stats.finished_at = datetime.now(UTC)
     return stats
@@ -203,6 +213,41 @@ def run_consolidation(
 # ---------------------------------------------------------------------------
 # Single-entity work
 # ---------------------------------------------------------------------------
+
+
+def _cluster_is_current(memory: Memory, cluster: DuplicateCluster) -> bool:
+    expected = {cluster.keeper_id: cluster.keeper_assertion, **dict(cluster.losers)}
+    current = memory.live_atoms_by_id(list(expected))
+    return (
+        len(current) == len(expected)
+        and all(a.entity_id == cluster.entity_id and a.assertion == expected[a.id] for a in current.values())
+        and len(eligible_origins(memory.backend, list(current.values()))) == len(expected)
+    )
+
+
+def _merge_context(memory: Memory, atom: AtomCard) -> tuple[object, ...] | None:
+    """A shared entity alone cannot identify the author or a scoped exception."""
+    raw = memory.get_raw(atom.quote_event_id)
+    author = None
+    if raw is not None:
+        speaker = transcript_speaker(raw)
+        author = (raw.host, raw.user or (raw.session_id, raw.thread_id), speaker)
+    candidate = memory.get_candidate(atom.candidate_id)
+    if candidate is None:
+        return (author,)  # Legacy atoms without an extraction record.
+    fields = candidate.payload
+    if fields.get("relation", "new") not in ("new", "repeat") or fields.get("model_deferred"):
+        return None
+    return (
+        author,
+        candidate.candidate_type,
+        candidate.subject_entity_type,
+        candidate.subject_is_owner,
+        normalize_alias(candidate.subject_name),
+        fields.get("scope"),
+        fields.get("aspect"),
+        fields.get("value"),
+    )
 
 
 def _consolidate_entity(
@@ -224,49 +269,72 @@ def _consolidate_entity(
         include_deprecated=False,
         limit=DEFAULT_ATOM_SCAN_LIMIT,
     )
+    allowed = eligible_origins(memory.backend, atoms)
+    atoms = [a for a in atoms if a.id in allowed]
     if len(atoms) < DEFAULT_MIN_ATOMS:
         return []
 
     uf = _UnionFind(atom.id for atom in atoms)
     by_id = {atom.id: atom for atom in atoms}
-    # Atoms touched by an LLM-confirmed edge: a cluster containing any of
-    # them is attributed to "auto", otherwise to the pure-rule path.
-    llm_confirmed: set[str] = set()
+    signatures = {a.id: normalize_alias(a.assertion) for a in atoms}
+
+    @cache
+    def context(atom_id: str) -> tuple[object, ...] | None:
+        # Only inspect sources that have a plausible peer, at most once each.
+        return _merge_context(memory, by_id[atom_id])
+
+    confirmed: Counter[str] = Counter()
 
     for i in range(len(atoms)):
         for j in range(i + 1, len(atoms)):
             a, b = atoms[i], atoms[j]
-            score = jaccard(a.assertion, b.assertion)
-            if score < jaccard_prefilter:
+            left, right = signatures[a.id], signatures[b.id]
+            if not left or not right or (left != right and (llm_hook is None or stats.llm_calls >= max_llm_calls)):
                 continue
-            if score >= DEFAULT_JACCARD_THRESHOLD:
-                uf.union(a.id, b.id)
+            if not near_duplicate(left, right, jaccard_prefilter):
                 continue
-            # Grey zone — needs LLM confirmation (conservative when absent).
-            if llm_hook is None or stats.llm_calls >= max_llm_calls:
+            if (origin := context(a.id)) is None or origin != context(b.id):
                 continue
-            stats.llm_calls += 1
-            same = llm_hook.same_assertion(
-                candidate_assertion=a.assertion,
-                existing_assertion=b.assertion,
-            )
-            if same is True:
-                uf.union(a.id, b.id)
-                llm_confirmed.update((a.id, b.id))
+            quotes = normalize_alias(a.verbatim_quote), normalize_alias(b.verbatim_quote)
+            if left == right:
+                # An old extractor may have dropped a qualifier from one
+                # assertion. Comparing identical claims cannot recover it.
+                if quotes[0] != quotes[1]:
+                    continue
+            else:
+                if (
+                    llm_hook is None
+                    or direct_opposition(left, right)
+                    or direct_opposition(*quotes)
+                    or different_objects(a, b)
+                    or value_risk(left, right)
+                    or memory.live_atoms_by_id([a.id, b.id]) != {a.id: a, b.id: b}
+                    or len(eligible_origins(memory.backend, (a, b))) != 2
+                ):
+                    continue
+                stats.llm_calls += 1
+                if llm_hook.same_assertion(candidate_assertion=a.assertion, existing_assertion=b.assertion) is not True:
+                    continue
+            uf.union(a.id, b.id)
+            confirmed.update((a.id, b.id))
 
     clusters: list[DuplicateCluster] = []
     for member_ids in uf.groups():
         if len(member_ids) < DEFAULT_MIN_ATOMS:
             continue
+        # A vague paraphrase must not join two conflicting alternatives.
+        # Each pair is visited once, so only accept fully confirmed groups.
+        if any(confirmed[mid] != len(member_ids) - 1 for mid in member_ids):
+            continue
         members = [by_id[mid] for mid in member_ids]
         keeper = max(members, key=_keeper_sort_key)
-        confirmed_by = "auto" if any(mid in llm_confirmed for mid in member_ids) else "rule"
+        paraphrases = len({signatures[mid] for mid in member_ids}) > 1
         clusters.append(
             DuplicateCluster(
                 entity_id=entity_id,
                 keeper_id=keeper.id,
                 keeper_assertion=keeper.assertion,
-                confirmed_by=confirmed_by,
+                confirmed_by="auto" if paraphrases else "rule",
                 losers=[(m.id, m.assertion) for m in members if m.id != keeper.id],
             )
         )
