@@ -3,11 +3,27 @@
 Keep risks that still affect maintenance: triggers, effects, mitigations, and validation.
 Remove obsolete descriptions after a fix, or retain a short Resolved note with its PR.
 
+## Adapter compatibility
+
+A new terminal must keep existing menu positions stable. Give it a distinct ID and
+validate the lifecycle declarations against native hook names. Check both wheel
+allowlists and standalone script sizes. POSIX installers send each base64 manifest
+as one environment value. New host code can exceed a platform limit before the
+installer program starts. Rendering PowerShell cannot validate native Windows behavior.
+
 ## Writes, extraction, and review
 
 - Long events add derived storage on both backends. Upgrade all writers together, back up the store and budget maintenance time for `upgrade_search_index()`. The PostgreSQL backfill takes a shared lock on raw events across namespaces.
 - Excluding Episode summaries from general search leaves eligible source messages searchable under the raw policy.
 - Adaptive search can miss a detail when the deadline cuts off additional probes or two answers lie far apart in one event. Check visible text for each part of the question. A matching event ID can hide an incomplete excerpt.
+- **CodeBuddy and Wally (unreleased).** Verify transcript fields, Wally chat schema and internal
+  preparation functions on upgrades. Wally needs a restart after reconfiguration. New settings
+  default to recall and server extraction. Set both flags to false before upgrading to keep capture
+  only. Enable just one hook installation per session. Recalled text may persist in host sessions
+  or be visible to local processes in CLI arguments. Disablement does not erase previous context.
+  Capture depends on the source still being available during retry. Wally's cursor assumes increasing
+  committed message IDs. Multiple concurrent writers on a PostgreSQL **host** could commit a smaller ID
+  late. Wally's local SQLite store and Octop's two MCP storage backends are separate validation targets.
 
 - **Unreleased.** A short answer may depend on a skipped question or an unverified
   speaker. Preserve the source turn and test across capture deliveries. The default
@@ -118,13 +134,23 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 
 ## Host integration and distribution
 
-- Hermes `llm`/`extraction` configuration only forwards capabilities to Runtime. Current `sync_turn()`, `on_memory_write()`, and
+- Remote mode needs compatible host and plugin versions. An OpenClaw process that lacks
+  an owner-private audience or the current user message cannot perform automatic remote
+  memory. Use one trusted owner per OpenClaw instance or Hermes profile. Cross-user access
+  controls on a shared service require different tokens **and** different spaces.
+- There is no offline spool, automatic local fallback or history migration. An interrupted
+  capture may need a retry with the same source keys. Do not treat capture receipts as
+  proof of extraction or review. On credential changes restart the host and check its space.
+- Antigravity depends on the native transcript path, step schema and completion reason.
+  A missing, truncated or unmatched turn can be skipped. Check the target app, IDE or CLI
+  with an isolated workspace and a fresh synthetic conversation.
+- Local Hermes `llm`/`extraction` configuration only forwards capabilities to Runtime. Current `sync_turn()`, `on_memory_write()`, and
   `on_pre_compress()` only capture; they do not extract automatically. Additional host scheduling must call extract explicitly.
   Configuring a model alone does not generate atoms. Shutdown joins each thread for at most 5 seconds and does not close the
   Memory backend; inspect slow tasks and resource release separately. See the [provider](../../plugins/hermes/octopmemory/__init__.py)
   and [integration guide](../integrations.md#hermes).
 - `HostFilesIndex` remains a SQLite sidecar with PG memory. Scanning files is not semantic document review.
-  `MemoryService.recall()` and Hermes prefetch call prompt recall directly, without automatically applying all Runtime
+  `MemoryService.recall()` and local Hermes prefetch call prompt recall directly, without automatically applying all Runtime
   tool-search configuration or host-file sources.
 - Hermes/Python Runtime does not expand profile policies. Setting `profile="privacy"` alone does not tighten capture/redaction.
   Set policies explicitly and inspect stats. OpenClaw's TS profile table applies only to that plugin.
@@ -249,7 +275,7 @@ Remove obsolete descriptions after a fix, or retain a short Resolved note with i
 - Atom-only injection can return off-topic atoms. The optional [coverage floor](PROJECT_MAP.md#recall-threshold-and-result-limits)
   uses lexical overlap. Exact supported handles have a separate prompt check. A low floor can still admit an unrelated
   property on a shared word. A high floor can miss a lexical paraphrase. Independent durable-value checks and workload-specific negative-query evaluation remain follow-up work.
-- Hermes captures raw without automatic extraction; its prefetch stays empty until canonical atoms exist through save or promotion.
+- Local Hermes captures raw without automatic extraction; its prefetch stays empty until canonical atoms exist through save or promotion.
 - Machine load affects recall wall-clock budgets. A late raw read can still hold a connection lock and a worker slot. A ninth concurrent request may exhaust its budget waiting for a slot. The raw deadline covers acquisition and term reads. Caller-side scoring, formatting and the generic single-use executor joining on exit can extend wall time. A caller ignoring tool warnings can mistake partial evidence for a complete result. Measure stage and end-to-end latency separately.
 - Managed local Chroma has a real-service synthetic evaluation for SQLite and PostgreSQL. One process owns
   a writable Chroma directory. The cosine floor needs calibration for each deployed model. Pending work after

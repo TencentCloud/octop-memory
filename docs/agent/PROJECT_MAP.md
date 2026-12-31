@@ -14,11 +14,15 @@ Public Python imports are `from octop_memory import Memory, MemoryService`.
 
 ```text
 Python host → MemoryService ─────────┐
-Hermes → in-process Bridge ──────────┤
-OpenClaw → stdio Bridge ─────────────┴→ MemoryRuntime → pipeline → Memory
+Local Hermes → Bridge      ──────────┤
+Local OpenClaw → Bridge ─────────────┴→ MemoryRuntime → pipeline → Memory
 CLI → application / operations ──────────────────────────────────┘
                                                      ├→ SQLite / PostgreSQL
                                                      └→ optional VectorIndex
+
+Remote Hermes → RemoteMemory ────────────────────┐
+Remote OpenClaw → stdio RemoteBridge → RemoteMemory → HTTP MCP space → MemoryRuntime
+Antigravity → native hooks + explicit MCP tools ─┘
 ```
 
 `MemoryService.recall()` uses the recall pipeline directly; some CLI operations call Memory/operations directly.
@@ -50,13 +54,47 @@ Paths in this table are relative to `src/octop_memory/`.
 | `operations/migration/`, `operations/migration/portable/` | JSONL export/import, namespace migration, backfill, portable packages |
 | `operations/retention.py` | Historical runtime-error governance, semantic manual-document reconciliation, audit metadata |
 
-Root `plugins/<host>/` contains external adapters: OpenClaw, Hermes, and the terminal client installer in `plugins/harness`. See the [integration guide](../integrations.md).
+### External host adapters
+
+- `adapters/hosts.py` discovers `plugins/<id>/adapter.json` and describes the native
+  before/after callbacks, transport and extraction policy. `adapters/cli/host_cmd.py`
+  dispatches `adapters`, `install`, `uninstall` and `doctor`. Discovery is offline and
+  describes capabilities, independent of activation. See the [integration guide](../integrations.md).
+- Seven terminal adapters own their installation and removal fragments. At render
+  time `plugins/harness/octopmemory_harness/registry.py` reads the same declarations
+  for script files, hook directories, lifecycle events and legacy menu slots.
+  The POSIX and PowerShell launchers embed the same Python programs. Retain
+  `plugins/harness` as the legacy package root and the home of deployed hook payloads.
+  Its `transcript.py` re-exports the standalone parser sent to clients.
+- The main wheel bundles installation resources under `adapters/_hosts`. It adds no
+  top-level provider package. The terminal wheel carries a private copy of the terminal
+  manifests and fragments. Existing clients keep their own configuration and tokens.
+- WallyAdapter and HermesAdapter expose `before_turn` and `after_turn`. OpenClawAdapter
+  exposes `beforeTurn` and `afterTurn` on its TypeScript plugin. Each host schedules
+  its own work. Local Hermes captures without extracting. Local OpenClaw uses its own
+  model configuration. Remote clients request extraction from the service.
+- `adapters/remote.py` binds a private endpoint and token for the client lifetime.
+  `adapters/bridge/remote.py` limits the remote stdio surface to handshake, search,
+  get and capture. Remote modes never construct local memory or a host file index.
+  Session and thread IDs include source, extraction mode, client binding and host ID.
+  Receipt keys must be stable across retries. Credentials select the remote space.
+  Changing the token starts a fresh session stream, without importing prior messages.
 
 MCP capture normalizes each source key in `domain/capture.py`. After admission and redaction,
 `Memory.capture_raw_batch` commits new raws and unique per-caller/session receipts together.
 On first delivery, an atomic marker guards a streamed backfill of legacy rows. Existing duplicate
 evidence IDs remain readable. Receipts survive raw pruning and database restarts. Low-level
 append and unkeyed native turn capture retain their existing semantics.
+
+Claude Code, Cursor, Codex and CodeBuddy call the shared `beforeTurn` in
+`lib/octop-memory-client.mjs`. Codex and CodeBuddy additionally share
+`lib/prompt-recall.mjs` for Atom-only `UserPromptSubmit` recall. Stop runs `octop_ingest.py` in a background worker.
+`parse_codebuddy_text` reads native JSONL and pairs prompts with completed answers.
+The [Wally extension](../../plugins/wally/README.md) wraps `prepare_harness_message`
+and `cli_turn.start` during the router lifespan. It reads committed, owner-scoped
+messages for capture and releases the host connection before upload. Both clients
+use message keys and `memory_capture(extract=true)` by default. Server extraction
+requires an LLM. Only reviewed, eligible Atoms can enter subsequent prompt recall.
 
 The Codex installer registers a Streamable HTTP MCP server in `config.toml`. Its header helper reads the same
 local credential file as the hooks. Recall includes virtual paths for `memory_get`. Read-only setup exposes
@@ -121,7 +159,41 @@ Tool search retains its multi-source policies and file sources.
 
 ## Memory configuration
 
-Antigravity uses the terminal installer for explicit MCP tools. Global registration uses Streamable HTTP; project registration starts a private stdio relay. The serving process owns embedding configuration for both transports.
+### Shared native-host memory (unreleased)
+
+`octop-memory adapters --json` lists supported `backends`. The CLI installs one
+host at a time. An installation has one credential and one trust boundary. Use
+independent tokens in the same space to share an owner's memory across hosts.
+Use separate installations and spaces for different owners.
+
+| Setting | Behavior and verification |
+|---|---|
+| `install hermes --url` / `install openclaw --url` | Use `OCTOP_MEMORY_TOKEN` once. Require HTTPS or loopback HTTP. Without a URL, first installs stay local and existing mode is preserved. `--local` restores local storage without migrating data. Restart the gateway after changes. Run the matching `doctor` for configuration checks and verify a synthetic turn separately. |
+| Hermes remote connection | `$HERMES_HOME/octopmemory/remote/connection.json` belongs to the service account. The enclosing directory selects remote mode. The provider prefetches Atoms and captures the current pair through `sync_turn`. `capture.extract_on_agent_end` defaults to true remotely. Set false for capture only. Existing provider replacement requires `--force`. |
+| OpenClaw `backend=remote` and `remote_config` | Use a matching npm plugin and Python bridge. `--remote-config` names a private connection file. The remote installer defaults to `hybrid` recall, `agent_end` capture and server extraction. Use `--no-extract` to opt out. Check the owner-private audience, current user message and matching run in `before_prompt_build` / `agent_end`. |
+| Remote policy | `privacy.store_raw_content=false` disables automatic capture. Sensitive text passes through local redaction before network I/O. `recall.raw_policy=never` restricts remote searches to Atoms and denies direct raw paths. A remote request has a 3 s socket timeout for reads or explicit save and 25 s for capture. Server-side LLM and independent review control candidate creation and activation. |
+| Antigravity | New installs use `PreInvocation` and `Stop` plus MCP. Older MCP-only receipts keep their mode. Set `OCTOP_ANTIGRAVITY_MCP_ONLY=0` to opt in, `=1` for tools only, or `OCTOP_ANTIGRAVITY_READ_ONLY=1` with a read token for recall without capture. Reinstall in the same scope. Global MCP uses Streamable HTTP, project MCP a private stdio relay. Verify active hooks, original user step, final answer and a single injection across model calls. |
+
+The serving process owns embedding configuration. Read candidates with an independent
+authorized client and verify `memory_search(corpus="atom")` before and after review.
+For each host distinguish explicit tool results from actual prompt injection.
+
+### CodeBuddy and Wally server mode
+
+- `octop-memory-harness install --terminals codebuddy` installs both hooks. Use
+  `OCTOP_MEMORY_TOKEN` with the MCP URL and optionally `--project`. Restart the
+  client. `OCTOP_RECALL_MAX_RESULTS` accepts a positive integer (default 5).
+  `OCTOP_CAPTURE_SYNC=1` runs Stop synchronously for debugging (default background).
+  Verify `cb:server:` evidence with `memory_raws` and inspect `memory_candidates`.
+- `OCTOP_WALLY_CONFIG` defaults to unset (idle). Set it on Wally Open to a private
+  JSON path with `url`, stable `instance`, and `owners` mapping exact owner names
+  to distinct `space` and `token` values. Top-level booleans `recall` and `extract`
+  both default to true, including for existing files. Use false for both to
+  retain capture only. Restart Wally. Changing extraction mode resets the cursor.
+  Polling runs every two seconds. Look for `wally-harness:` and `wally-codebuddy:`.
+- Use dedicated read/write credentials and a separate reviewer in the same
+  space. Approve a candidate and check a fresh session for Atom recall. Both
+  clients limit automatic search to two seconds. Wally requests up to five hits.
 
 ### Optional embedding configuration
 
@@ -350,7 +422,10 @@ Hosts can check `MemoryService.supports_extraction_rules` before forwarding `ext
 Candidate v3.1 checks each claim inside the batch prompt. It asks who spoke and who the
 claim concerns, what confirms it, what changed, how it could help later, how long it applies
 and which standalone assertion preserves the necessary conditions. This adds no per-claim
-model call. The parser omits proposed, temporary and private items independently. Optional
+model call. The prompt pairs two languages in one batch and asks the model to
+follow each supporting statement for the title, assertion, topics, search phrases
+and promotion reason. Names and code can retain their original spelling.
+The parser omits proposed, temporary and private items independently. Optional
 `basis` values are `stated`, `verified` and `inferred`. Optional `retention` values are
 `durable`, `dated` and `uncertain`. Inferred or uncertain claims, dated preferences
 and dated changes defer to review. `_check_context` also checks the speaker and nearby
@@ -371,7 +446,17 @@ when output capacity is unknown, or 16,384 with known capacity. A model's smalle
 estimated remaining context always take precedence when supplied. These bounds apply per request.
 
 When all reported output tokens went to reasoning, the built-in handler stops without splitting. On other explicit length stops, a root batch can double its limit once if its retry budget allows.
-Candidate JSON repair and growth share the same retry allowance. A host opting into
+Candidate JSON repair, field correction and growth share the same retry allowance.
+If every returned item fails on a recognized role attached to a non-person entity
+or an invalid or missing `recommended_action`, the extractor can spend one remaining
+attempt on the same input batch. The follow-up prompt contains fixed guidance for the
+failed fields and no rejected output. The response goes through the same validation
+and must yield a candidate. Mark every candidate from this pass as `model_deferred`
+to prevent automatic promotion. This last attempt cannot grow or split. Ordinary empty
+selections, intentional exclusions, valid siblings, invalid evidence references and
+conflicting legacy identities do not trigger field correction.
+
+A host opting into
 `supports_extraction_budget` receives the plan via `extraction_budget`, resolves each actual route,
 calls `plan` with its constraints, reports `success` or `truncated` and charges growth against
 its transport retry limit. Legacy clients receive ordinary integer `max_tokens`. Generic clients

@@ -1,0 +1,11 @@
+{
+  "id": "dsh",
+  "label": "DSH",
+  "installer": "terminal",
+  "transport": "native-plugin",
+  "before_turn": "native",
+  "after_turn": "native",
+  "extraction": "native",
+  "menu": 3,
+  "hooks_dir": "~/.dsh/hooks"
+}

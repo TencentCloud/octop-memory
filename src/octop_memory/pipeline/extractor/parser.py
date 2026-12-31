@@ -43,6 +43,14 @@ class ExtractorParseError(ValueError):
     """Raised when LLM output cannot be parsed into Candidate JSON."""
 
 
+class _FieldError(ExtractorParseError):
+    """A known schema mistake eligible for a bounded re-extraction."""
+
+    def __init__(self, field_name: str, message: str) -> None:
+        super().__init__(message)
+        self.field_name = field_name
+
+
 @dataclass
 class ParseResult:
     """Outcome of parsing one LLM response.
@@ -170,7 +178,7 @@ def _map_candidate_dict(
     role = subject.get("role")
     if role is not None:
         _validate_enum(role, {"owner", "participant"}, "subject.role")
-        if subject_entity_type_str != "Person" and not (subject_entity_type_str == "User" and role == "owner"):
+        if subject_entity_type_str == "User" and role != "owner":
             raise ExtractorParseError("subject.role is incompatible with subject.entity_type")
 
     # --- source refs (must reference real events when possible) ----------
@@ -185,7 +193,6 @@ def _map_candidate_dict(
     # --- enums -----------------------------------------------------------
     confidence = _validate_enum(item.get("confidence"), _VALID_CONFIDENCE, "confidence")
     importance = _validate_enum(item.get("importance"), _VALID_IMPORTANCE, "importance")
-    recommended_action = _validate_enum(item.get("recommended_action"), _VALID_ACTIONS, "recommended_action")
     promotion_reason = _validate_str(item.get("promotion_reason", ""), "promotion_reason")
 
     # Keep legacy payloads unchanged. Never accept model-supplied IDs or arbitrary metadata.
@@ -197,6 +204,14 @@ def _map_candidate_dict(
     for key, allowed in _SELECTION_LABELS.items():
         if key in item:
             payload[key] = _validate_enum(item[key], allowed, key)
+    # Only classify repairable fields after checking evidence and other required fields.
+    if role is not None and subject_entity_type_str not in ("Person", "User"):
+        raise _FieldError("subject.role", "subject.role is incompatible with subject.entity_type")
+    try:
+        recommended_action = _validate_enum(item.get("recommended_action"), _VALID_ACTIONS, "recommended_action")
+    except ExtractorParseError as error:
+        raise _FieldError("recommended_action", str(error)) from error
+
     if (
         recommended_action in ("needs_review", "reject", "conflict")
         or candidate_type == "ConflictCandidate"
@@ -281,6 +296,18 @@ def parse_extractor_output(
             structural validation are skipped (warning) so one bad model
             item cannot discard the rest of the batch.
     """
+    result, _ = _parse_batch(raw_output, session_id, raw_event_ids, raw_contents, extractor_version)
+    return result
+
+
+def _parse_batch(
+    raw_output: str,
+    session_id: str | None,
+    raw_event_ids: set[str] | None,
+    raw_contents: dict[str, str] | None,
+    extractor_version: str,
+) -> tuple[ParseResult, set[str]]:
+    """Keep retry diagnostics internal and independent of human-readable warnings."""
     decoded, _ = _decode_object(raw_output)
     items = decoded.get("candidates")
     if not isinstance(items, list):
@@ -291,6 +318,7 @@ def parse_extractor_output(
     all_warnings: list[str] = []
     cap_warning: str | None = None
     invalid_count = 0
+    field_errors: list[str] = []
 
     for idx, item in enumerate(items):
         # A skipped claim must never leave a draft or a diagnostic containing
@@ -314,18 +342,22 @@ def parse_extractor_output(
             # One malformed candidate must not discard the rest of a
             # usable batch — the model is assumed unreliable.
             invalid_count += 1
+            if isinstance(e, _FieldError):
+                field_errors.append(e.field_name)
             all_warnings.append(f"candidates[{idx}] skipped: {e}")
             continue
         candidates.append(cand)
         all_warnings.extend(f"candidates[{idx}]: {w}" for w in warns)
 
-    return ParseResult(
+    result = ParseResult(
         candidates=candidates,
         warnings=all_warnings,
         cap_warning=cap_warning,
         raw_count=len(items),
         invalid_count=invalid_count,
     )
+    # Deliberate skips, valid siblings and unrelated errors must not trigger a retry.
+    return result, set(field_errors) if len(field_errors) == len(items) else set()
 
 
 # Re-exports used by other modules so they don't need to import from internals.

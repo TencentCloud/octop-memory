@@ -298,6 +298,7 @@ def _message(memory: Memory, text: str) -> RawEvent:
     )
 
 
+@pytest.mark.usefixtures("deterministic_recall")
 @pytest.mark.parametrize("live", [False, True], ids=["draft", "approved"])
 @pytest.mark.parametrize(
     ("field", "hidden"),

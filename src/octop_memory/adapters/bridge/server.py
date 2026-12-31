@@ -37,6 +37,8 @@ from pathlib import Path
 from typing import IO, Any
 
 from octop_memory.adapters.bridge.handlers import ERR_PARSE, Bridge, _error
+from octop_memory.adapters.bridge.remote import RemoteBridge
+from octop_memory.adapters.remote import RemoteError, RemoteMemory
 from octop_memory.application.config import MemoryRuntimeConfig
 from octop_memory.application.host_files import DEFAULT_HOST_FILE_GLOBS, HostFilesIndex
 from octop_memory.core import Memory
@@ -78,10 +80,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=["sqlite", "postgres"],
+        choices=["sqlite", "postgres", "remote"],
         default="sqlite",
         help="Memory storage backend for this namespace (default: sqlite).",
     )
+    parser.add_argument("--remote-config", type=Path, help="Private MCP connection file for --backend remote.")
     parser.add_argument(
         "--dsn-env",
         default="OCTOP_MEMORY_DSN",
@@ -142,7 +145,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def serve(
-    bridge: Bridge,
+    bridge: Bridge | RemoteBridge,
     *,
     stdin: IO[str] | None = None,
     stdout: IO[str] | None = None,
@@ -164,7 +167,7 @@ def serve(
         sink.flush()
 
 
-def _handle_one(bridge: Bridge, line: str) -> dict[str, Any]:
+def _handle_one(bridge: Bridge | RemoteBridge, line: str) -> dict[str, Any]:
     """Parse one line into a JSON-RPC response dict.
 
     Parse errors return a ``-32700`` envelope with ``id: null`` per
@@ -242,6 +245,28 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
         stream=sys.stderr,
     )
+
+    if args.backend == "remote" or args.remote_config is not None:
+        if args.backend != "remote" or args.remote_config is None:
+            raise SystemExit("Remote memory requires both --backend remote and --remote-config")
+        if args.db_path or args.host_files_root:
+            raise SystemExit("Remote memory does not use local databases or host files")
+        cfg = _parse_bridge_config(args.config_json)
+        try:
+            client = RemoteMemory.from_file(
+                args.remote_config,
+                source="openclaw",
+                namespace=args.namespace,
+                privacy=cfg.privacy,
+                raw_policy=cfg.recall.get("raw_policy", "fallback"),
+            )
+        except RemoteError as exc:
+            raise SystemExit(str(exc)) from None
+        try:
+            serve(RemoteBridge(client, args.namespace, cfg.capture))
+        except KeyboardInterrupt:
+            logger.info("remote bridge interrupted")
+        return 0
 
     # host_files indexing (D51-C) is always SQLite-backed, independent of the
     # memory backend choice below — so this path is computed unconditionally.

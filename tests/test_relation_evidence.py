@@ -18,6 +18,8 @@ from octop_memory.pipeline.recall.multi_source import gather_candidates
 from octop_memory.pipeline.recall.rerank import RerankCandidate
 from octop_memory.types import Entity
 
+pytestmark = pytest.mark.usefixtures("deterministic_recall")
+
 QUESTION = "Which file format does the field coordinator for Compass prefer for the route map?"
 ASSIGNMENT = "The field coordinator for Compass is Morgan."
 FORMAT = "Morgan prefers the route map in PDF."
@@ -232,8 +234,9 @@ def test_withdrawal_during_either_probe_does_not_leak_the_link_or_detail(
 
 
 @pytest.mark.parametrize("deadline", [1, 2])
+@pytest.mark.parametrize("expiry", ["atom_timeout", "probe_budget"])
 def test_a_timed_out_role_or_detail_probe_only_preserves_the_live_initial_hit(
-    projects: Memory, monkeypatch: pytest.MonkeyPatch, deadline: int
+    projects: Memory, monkeypatch: pytest.MonkeyPatch, deadline: int, expiry: str
 ) -> None:
     link, _, _ = projects.create_atom(ASSIGNMENT, entity_id="project")
     projects.create_atom(FORMAT, entity_id="person")
@@ -242,10 +245,14 @@ def test_a_timed_out_role_or_detail_probe_only_preserves_the_live_initial_hit(
     def late(*args: Any, **kwargs: Any) -> list[RerankCandidate]:
         probes.append(kwargs["entity_anchor_ids"])
         assert kwargs["sources"] == ("atom",)
-        assert kwargs["sw"].total_budget_ms <= 15
+        timer = kwargs["sw"]
+        assert 0 < timer.total_budget_ms <= 15
         hits = gather_candidates(*args, **kwargs)
         if len(probes) == deadline:
-            kwargs["sw"].split("atom_timeout")
+            if expiry == "atom_timeout":
+                timer.split("atom_timeout")
+            else:
+                timer.total_budget_ms = 0
         return hits
 
     monkeypatch.setattr(continuation, "gather_candidates", late)

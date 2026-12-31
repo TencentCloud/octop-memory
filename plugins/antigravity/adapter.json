@@ -1,0 +1,15 @@
+{
+  "id": "antigravity",
+  "label": "Antigravity",
+  "installer": "terminal",
+  "transport": "http-mcp",
+  "before_turn": "PreInvocation",
+  "after_turn": "Stop",
+  "extraction": "server",
+  "menu": 6,
+  "scripts": [
+    "antigravity/pre-invocation.mjs",
+    "antigravity/stop-capture.mjs",
+    "antigravity/turn.mjs"
+  ]
+}

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 def _load_provider_module() -> ModuleType:
@@ -134,6 +136,77 @@ def test_save_config_expands_dotted_keys_and_coerces_values(tmp_path: Path) -> N
         "store_raw_content": False,
         "store_tool_payloads": True,
     }
+
+
+def test_turn_adapter_preserves_capture_contract_without_triggering_extraction(tmp_path: Path) -> None:
+    provider = OctopMemoryProvider()
+    provider.initialize("original", hermes_home=str(tmp_path))
+    try:
+        adapter = provider._require_adapter()
+        assert isinstance(adapter, _mod.HermesAdapter)
+        bridge = provider._require_bridge()
+        user = "My Hermes project database uses PostgreSQL."
+        answer = "I will keep this in mind."
+        with patch.object(bridge, "handle", wraps=bridge.handle) as rpc:
+            adapter.after_turn(user, answer, session_id="explicit", messages_count=3)
+        rpc.assert_called_once()
+        request = rpc.call_args.args[0]
+        assert request["method"] == "capture"
+        params = request["params"]
+        assert params["host"] == "hermes" and params["session_id"] == "explicit"
+        question, reply = params["events"]
+        assert question["id"] != reply["id"]
+        for event, role, text in ((question, "user", user), (reply, "assistant", answer)):
+            assert event["event_type"] == f"{role}_message"
+            assert event["content"] == text
+            assert event["payload"] == {"role": role, "messages_count": 3}
+
+        query = "What database does the Hermes project use?"
+        assert adapter.before_turn(query) == ""
+        atom, _, _ = provider._require_memory().create_atom(user, entity_name="Hermes")
+        block = adapter.before_turn(query)
+        assert f"atom/{atom.id}.md" in block
+        assert atom.assertion in block and "raw/" not in block
+    finally:
+        provider.shutdown()
+
+
+def test_native_hooks_delegate_and_freeze_session_before_scheduling(tmp_path: Path) -> None:
+    (tmp_path / "octopmemory.json").write_text('{"prefetch_limit": 2}', encoding="utf-8")
+    provider = OctopMemoryProvider()
+    assert provider.prefetch("before initialization") == ""
+    provider.sync_turn("before initialization", "reply")
+    assert provider._threads == []
+    provider.initialize("original", hermes_home=str(tmp_path))
+    adapter = provider._require_adapter()
+    worker_started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def capture(user_content, assistant_content, **kwargs):
+        worker_started.set()
+        release.wait(timeout=3)
+        calls.append((user_content, assistant_content, kwargs, threading.current_thread()))
+
+    try:
+        adapter.before_turn = Mock(return_value="context")
+        assert provider.prefetch("question", session_id="original") == "context"
+        adapter.before_turn.assert_called_once_with("question", limit=2)
+        adapter.after_turn = capture
+        history = [{"role": "user", "content": "first"}]
+        provider.sync_turn("first", "reply", messages=history)
+        assert worker_started.wait(timeout=3)
+        provider.on_session_switch("new")
+        history.clear()
+    finally:
+        release.set()
+        provider.shutdown()
+
+    assert provider._threads == []
+    [(question, answer, metadata, worker)] = calls
+    assert (question, answer) == ("first", "reply")
+    assert metadata == {"session_id": "original", "messages_count": 1}
+    assert worker.daemon and not worker.is_alive()
 
 
 def test_sync_turn_writes_searchable_raw_events(tmp_path: Path) -> None:
