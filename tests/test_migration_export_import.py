@@ -305,13 +305,30 @@ class TestImport:
         with pytest.raises(ValueError, match="namespace mismatch"):
             import_namespace(dst, out, expect_namespace="not-the-source")
 
-    def test_gzip_input(self, src: Memory, dst: Memory, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(("filename", "force_gzip"), [("dump.jsonl.gz", False), ("dump.jsonl", True)])
+    def test_gzip_input(self, src: Memory, dst: Memory, tmp_path: Path, filename: str, force_gzip: bool) -> None:
         _seed_full(src)
-        out = tmp_path / "dump.jsonl.gz"
-        export_namespace(src, out)
-        summary = import_namespace(dst, out)
+        out = tmp_path / filename
+        exported = export_namespace(src, out, gzip_compress=force_gzip)
+        with out.open("rb") as fp:
+            assert fp.read(2) == b"\x1f\x8b"
+
+        summary = import_namespace(dst, out, expect_namespace="src")
         assert summary.errors == []
-        assert dst.get_raw("raw-1") is not None
+        assert summary.total_applied == summary.footer["total_rows"] == exported.total_rows
+        assert dst.get_raw("raw-1").content == "Hermes 用 Postgres 16"
+
+    def test_plain_text_with_gzip_suffix_is_rejected(self, dst: Memory, tmp_path: Path) -> None:
+        out = tmp_path / "dump.jsonl.gz"
+        out.write_bytes(b'{"v": 1, "table": "__header__", "data": {}}\n')
+        with pytest.raises(gzip.BadGzipFile):
+            import_namespace(dst, out)
+
+    def test_truncated_gzip_without_suffix(self, dst: Memory, tmp_path: Path) -> None:
+        out = tmp_path / "dump.jsonl"
+        out.write_bytes(gzip.compress(b'{"v": 1, "table": "__header__", "data": {}}\n')[:-4])
+        with pytest.raises(EOFError):
+            import_namespace(dst, out)
 
     def test_invalid_json_raises(self, dst: Memory, tmp_path: Path) -> None:
         bad = tmp_path / "bad.jsonl"

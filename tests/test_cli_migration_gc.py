@@ -6,6 +6,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from octop_memory.adapters.cli import main
@@ -106,13 +107,14 @@ class TestExportCmd:
 
 
 class TestImportCmd:
-    def test_roundtrip(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("export_flags", [[], ["--gzip"]])
+    def test_roundtrip(self, tmp_path: Path, export_flags: list[str]) -> None:
         src_db = tmp_path / "src.sqlite"
         dst_db = tmp_path / "dst.sqlite"
         _seed(src_db, "src")._backend.close()
 
         out = tmp_path / "dump.jsonl"
-        result = _invoke(["export", "--out", str(out)], src_db, namespace="src")
+        result = _invoke(["export", "--out", str(out), *export_flags], src_db, namespace="src")
         assert result.exit_code == 0
 
         result = _invoke(["import", "--from", str(out)], dst_db, namespace="dst")
