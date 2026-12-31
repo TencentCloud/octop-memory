@@ -1,10 +1,13 @@
 """Discover Agent stores under current paths or an explicit migration path."""
 
+import json
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from octop_memory import Memory
+from octop_memory.operations.migration.portable.packer import extract_data_stream, pack
 from octop_memory.operations.migration.portable.sources import list_sources
 
 
@@ -53,3 +56,26 @@ def test_list_sources_accepts_explicit_previous_location(isolated_home: Path) ->
     assert sources[0].atom_count == 1
     assert db_path.exists()
     assert memory.recall("Python")
+
+
+@pytest.mark.parametrize(
+    ("agent", "namespace", "expected"),
+    [
+        ("demo", "target", "target"),  # Exact agent name.
+        ("other", "demo", "demo"),  # Exact namespace.
+        ("other", "other_demo", "alpha_demo"),  # First partial match remains the fallback.
+    ],
+)
+def test_pack_prefers_exact_source(isolated_home: Path, agent: str, namespace: str, expected: str) -> None:
+    event_ids = {}
+    for name, ns in [("alpha_demo", "alpha_demo"), (agent, namespace)]:
+        db = isolated_home / ".octop" / "agents" / name / "memory.sqlite"
+        with closing(Memory(ns, backend_config={"db_path": str(db)})) as memory:
+            event_ids[ns] = memory.add_raw(f"fact from {ns}", event_type="user_message").id
+
+    package = isolated_home / "test.hmpkg"
+    summary = pack("agent:DeMo", out=package)
+    assert summary.source_namespace == expected
+    with extract_data_stream(package) as stream:
+        records = [json.loads(line) for line in stream]
+    assert [r["data"]["id"] for r in records if r["table"] == "raw_events"] == [event_ids[expected]]
