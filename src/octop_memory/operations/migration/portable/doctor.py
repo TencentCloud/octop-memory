@@ -21,6 +21,11 @@ from octop_memory.operations.migration.portable.sources import (
     configured_openclaw_db_path,
     configured_openclaw_namespace,
 )
+from octop_memory.storage.backends.fts_text import (
+    RAW_FTS_TEXT_VERSION,
+    fts_index_value,
+    register_fts_functions,
+)
 from octop_memory.storage.driver_errors import REPORTABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -73,10 +78,24 @@ def _check_schema_version(conn: sqlite3.Connection, ns: str) -> DoctorCheckResul
         )
 
 
+def _has_projected_raw_fts(conn: sqlite3.Connection, ns: str) -> bool:
+    """True when ``{ns}_meta`` records the projected raw-event FTS index version."""
+    meta_table = f"{ns}_meta"
+    has_meta = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (meta_table,),
+    ).fetchone()
+    if not has_meta:
+        return False
+    row = conn.execute(f"SELECT value FROM {meta_table} WHERE key = 'raw_fts_text_version' LIMIT 1").fetchone()
+    return row is not None and row[0] == RAW_FTS_TEXT_VERSION
+
+
 def _check_fts_index(conn: sqlite3.Connection, ns: str, table: str) -> DoctorCheckResult:
-    """Check that the FTS5 index exists and its row count matches the main table."""
+    """Check that the FTS5 index exists and its indexed row count matches the main table."""
     fts_table = f"{ns}_{table}_fts"
     main_table = f"{ns}_{table}"
+    docsize_table = f"{fts_table}_docsize"
     check_name = f"fts_{table}"
 
     try:
@@ -93,23 +112,54 @@ def _check_fts_index(conn: sqlite3.Connection, ns: str, table: str) -> DoctorChe
                 f"octop-memory reindex --backend sqlite --db <path>",
             )
 
-        # Compare row counts
-        main_count = conn.execute(f"SELECT COUNT(*) FROM {main_table}").fetchone()[0]
-        fts_count = conn.execute(f"SELECT COUNT(*) FROM {fts_table}").fetchone()[0]
-
-        if main_count != fts_count:
+        # Query the FTS5 _docsize shadow table instead of the virtual table:
+        # external-content FTS5 tables read SELECT COUNT(*) from the backing
+        # content table, which hides an empty or drifted FTS index.
+        has_docsize = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (docsize_table,),
+        ).fetchone()
+        if not has_docsize:
             return DoctorCheckResult(
                 name=check_name,
                 passed=False,
-                hint=f"FTS index row count ({fts_count}) does not match the main table "
-                f"({main_count}); rebuild the index.",
-                detail=f"main={main_count}, fts={fts_count}",
+                hint=f"FTS5 index shadow table {docsize_table} does not exist; run: "
+                f"octop-memory reindex --backend sqlite --db <path>",
             )
 
+        main_count = int(conn.execute(f"SELECT COUNT(*) FROM {main_table}").fetchone()[0])
+        expected_count = main_count
+        if table == "raw_events" and _has_projected_raw_fts(conn, ns):
+            register_fts_functions(conn)
+            projected = fts_index_value("content", raw=True)
+            expected_count = int(
+                conn.execute(f"SELECT COUNT(*) FROM {main_table} WHERE {projected} <> ''").fetchone()[0]
+            )
+        fts_count = int(conn.execute(f"SELECT COUNT(*) FROM {docsize_table}").fetchone()[0])
+
+        if expected_count != fts_count:
+            detail = (
+                f"main={main_count}, indexable={expected_count}, fts={fts_count}"
+                if expected_count != main_count
+                else f"main={main_count}, fts={fts_count}"
+            )
+            return DoctorCheckResult(
+                name=check_name,
+                passed=False,
+                hint=f"FTS index row count ({fts_count}) does not match expected "
+                f"({expected_count}); rebuild the index.",
+                detail=detail,
+            )
+
+        detail = (
+            f"{fts_table} row count = {fts_count} (total={main_count})"
+            if expected_count != main_count
+            else f"{fts_table} row count = {fts_count}"
+        )
         return DoctorCheckResult(
             name=check_name,
             passed=True,
-            detail=f"{fts_table} row count = {fts_count}",
+            detail=detail,
         )
     except REPORTABLE_ERRORS as exc:
         logger.warning("doctor check failed", exc_info=True)
