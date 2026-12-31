@@ -106,7 +106,7 @@ print(result.rendered)
 
 **已有服务**请直接看[十种宿主的接入表](docs/integrations_CN.md#安装宿主适配器)。Wally 在服务端安装扩展，独立终端在本机安装。Hermes 和 OpenClaw 首装加 `--url` 即使用共享空间，省略则各用本地库。切换不会同步历史数据。
 
-**自建服务**可用下例接入 Codex。请使用 Python 3.12+ 虚拟环境。终端一创建空间、签发专用 token 并保持服务运行。要自动提取候选，先[配置服务端模型](SERVER.md#server-side-extraction)。
+**自建服务**可用下例接入 Codex。请使用 Python 3.12+ 虚拟环境。终端一创建空间、签发专用 token 并保持服务运行。默认提取方式需要先[配置服务端模型](SERVER.md#server-side-extraction)。当前源码也支持[用 Codex CLI 在后台提取](plugins/harness/README_CN.md#codex-mcp)。
 
 ```bash
 python -m pip install 'octop-memory[server]>=1.0.10'

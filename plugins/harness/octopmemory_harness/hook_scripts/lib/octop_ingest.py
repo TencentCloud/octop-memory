@@ -90,10 +90,14 @@ def _headers(config: dict) -> dict[str, str]:
 
 
 def _post(url: str, headers: dict[str, str], body: dict, timeout: float = 60.0) -> tuple[int, dict]:
+    return _post_with_opener(urllib.request.urlopen, url, headers, body, timeout)
+
+
+def _post_with_opener(opener, url: str, headers: dict[str, str], body: dict, timeout: float) -> tuple[int, dict]:
     data = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - user-configured endpoint
+        with opener(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", "replace")
             status = response.status
     except urllib.error.HTTPError as exc:  # still a valid JSON-RPC error body
@@ -189,6 +193,40 @@ def _record_spans(complete: bytes) -> list[tuple[int, int]]:
 
 
 _LINE_KEY = re.compile(r"^line(\d+):(\d+)$")
+
+
+def _event_entries(events, spans, start: int, turn_id: str, model: str):
+    """Share filtering and stable byte keys across the CLI and the isolated Codex worker."""
+    entries: list[tuple[dict, int | None]] = []
+    remaining: dict[int, int] = {}
+    for event in events:
+        content = event.content.strip()
+        if not content or any(marker in content for marker in SKIP_MARKERS):
+            continue
+        payload = dict(event.payload or {})
+        if model and payload.get("turn_id") == turn_id:
+            payload["source_model"] = model
+        record: int | None = None
+        match = _LINE_KEY.match(str(payload.get("src_key") or ""))
+        if match:
+            index = int(match.group(1))
+            if index < len(spans):
+                record = index
+                payload["src_key"] = f"pos:{start + spans[index][0]}:{match.group(2)}"
+        entries.append(
+            (
+                {
+                    "event_type": event.event_type,
+                    "content": content,
+                    "payload": payload,
+                    "timestamp_iso": event.timestamp.isoformat(),
+                },
+                record,
+            )
+        )
+        if record is not None:
+            remaining[record] = remaining.get(record, 0) + 1
+    return entries, remaining
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -297,35 +335,7 @@ def main(argv: list[str] | None = None) -> int:
             if not any(marker in prompt.content or marker in answer.content for marker in SKIP_MARKERS)
             for event in (prompt, answer)
         ]
-    entries: list[tuple[dict, int | None]] = []
-    remaining: dict[int, int] = {}
-    for event in events:
-        content = event.content.strip()
-        if not content or any(marker in content for marker in SKIP_MARKERS):
-            continue
-        payload = dict(event.payload or {})
-        if client_extraction and args.model and payload.get("turn_id") == args.turn_id:
-            payload["source_model"] = args.model
-        record: int | None = None
-        match = _LINE_KEY.match(str(payload.get("src_key") or ""))
-        if match:
-            index = int(match.group(1))
-            if index < len(spans):
-                record = index
-                payload["src_key"] = f"pos:{start + spans[index][0]}:{match.group(2)}"
-        entries.append(
-            (
-                {
-                    "event_type": event.event_type,
-                    "content": content,
-                    "payload": payload,
-                    "timestamp_iso": event.timestamp.isoformat(),
-                },
-                record,
-            )
-        )
-        if record is not None:
-            remaining[record] = remaining.get(record, 0) + 1
+    entries, remaining = _event_entries(events, spans, start, args.turn_id, args.model if client_extraction else "")
 
     if not entries:
         if queue is not None:

@@ -149,6 +149,19 @@ The installer registers Streamable HTTP MCP. `http_headers_helper` reads credent
 
 With a read/write token, you can set `OCTOP_CODEX_EXTRACTION=codex` before installing. After the `Stop` hook captures the turn, if there are citable user messages, the current Codex conversation model runs one review follow-up (using Codex model quota) and either skips or submits 1–3 evidence-backed facts via `memory_propose(facts=[...])`. Each fact states a single independently updatable fact, preference, or decision with the source message ID and verbatim quote. Explicit `memory_save` remains available. Set `OCTOP_CODEX_EXTRACTION=server` and reinstall to switch back to server-side extraction. Both installer and server must support candidate proposals.
 
+**Background review with the Codex CLI.** Use an installer built from this checkout and set `OCTOP_MEMORY_TOKEN` privately to a dedicated read/write token. The installer must find `codex` on `PATH`. Check the CLI login and select a model the account can use without a custom provider in `config.toml`. The worker sends this turn's eligible user text and related memories to the model and consumes additional Codex quota.
+
+```bash
+codex login status
+OCTOP_CODEX_EXTRACTION=codex-background \
+  OCTOP_CODEX_BACKGROUND_MODEL=gpt-6-sol \
+  octop-memory install codex --url http://127.0.0.1:8790/mcp/
+```
+
+The background model defaults to `gpt-6-sol`. To change it, set `OCTOP_CODEX_BACKGROUND_MODEL` to a model ID and repeat the command in the same installation scope. Leave `OCTOP_CODEX_PANEL_SYNC` off. The foreground chat keeps its own model, `memory_get` and `memory_save`. Stop queues the review without requesting a chat continuation. In an authorized test space, check the latest Codex review in Memory overview for the model and candidate count. A completed review can return zero candidates.
+
+The worker starts on demand. Check `octop-hook.log` in the hook directory for completion or failure. The local queue stores turn metadata and evidence IDs. A later Stop can retry a failed job up to three times with the same connection and model. Losing a proposal reply can cost another model call. Jobs older than seven days are discarded when the queue is next opened. A failed review never switches to another extraction mode.
+
 Codex self-extraction first calls `memory_codex_related`. Octop-assisted extraction reads rules and related records from the same service. The model evaluates intent and durability sentence by sentence, submitting only long-term facts, preferences, or requirements while skipping transient instructions and pure questions. Verified repeats add evidence to the existing memory. A proposed change, even an explicit correction, waits for human approval. The previous value remains active until approval and stays in the history afterward. If the evidence changes during review, reopen the draft before approving it.
 
 For read-only credentials, set `OCTOP_CODEX_READ_ONLY=1` to expose only `memory_get` and disable session capture. After installation, restart the MCP connection under **Settings → MCP Servers** and verify tools with `/mcp`, then review and trust the new hooks under **Settings → Hooks** or `/hooks`.

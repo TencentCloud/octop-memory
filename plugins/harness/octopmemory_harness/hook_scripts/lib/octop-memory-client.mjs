@@ -75,6 +75,9 @@ export function loadConfig() {
     readOnly: connection.readOnly === true,
     codexExtraction: connection.codexExtraction,
     codexPanelSync: connection.codexPanelSync === true,
+    codexBackgroundPython: connection.codexBackgroundPython,
+    codexBackgroundModel: connection.codexBackgroundModel,
+    codexBackgroundBin: connection.codexBackgroundBin,
     codexReviewUrl: connection.codexReviewUrl,
     mcpServer: connection.mcpServer,
   };

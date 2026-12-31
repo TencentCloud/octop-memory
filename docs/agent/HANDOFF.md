@@ -6,6 +6,15 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**Optional background Codex review (unreleased).** ⚠️ Recall/write path change.
+The Codex installer and Stop hook can run a separate signed-in CLI after capture.
+The foreground keeps its model and receives no continuation. The worker uses the
+existing evidence, proposal and completion tools. Server extraction stays the default.
+The installed wheel was exercised with an isolated MCP space, one preference and
+one question. The default model produced a review candidate and a custom model
+completed without proposing a fact. See [test coverage](TEST_MATRIX.md) for the
+original modes and retry cases. Native Windows execution still needs verification.
+
 **Candidate source language (unreleased).** ⚠️ Recall/write path change.
 A single output example could lead a model to translate new facts and search
 phrases, reducing lexical recall. The v3.1 prompt now demonstrates two languages

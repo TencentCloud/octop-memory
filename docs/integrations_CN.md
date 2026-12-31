@@ -32,7 +32,7 @@ octop-memory install codex --help
 
 | 宿主 | 安装命令 | 召回、采集与提取 |
 |---|---|---|
-| Codex | `octop-memory install codex --url http://127.0.0.1:8790/mcp/` | `UserPromptSubmit` 召回，`Stop` 采集。默认服务端提取，可选 Codex 或 Octop 代提取。 |
+| Codex | `octop-memory install codex --url http://127.0.0.1:8790/mcp/` | `UserPromptSubmit` 召回，`Stop` 采集。默认服务端提取，可选当前对话、[后台 Codex CLI](../plugins/harness/README_CN.md#codex-mcp) 或 Octop 代提取。 |
 | Claude Code | `octop-memory install claude-code --url http://127.0.0.1:8790/mcp/` | `UserPromptSubmit` 召回，`Stop` 采集并请求服务端提取。另注册 MCP 工具。 |
 | Cursor | `octop-memory install cursor --url http://127.0.0.1:8790/mcp/` | `beforeSubmitPrompt` 召回，`stop` 采集并请求服务端提取。只安装钩子。 |
 | CodeBuddy CLI | `octop-memory install codebuddy --url http://127.0.0.1:8790/mcp/` | 仅独立 CLI。`UserPromptSubmit` 召回，`Stop` 采集并请求服务端提取。只安装钩子。 |
@@ -375,7 +375,11 @@ Codex 安装器还会通过 Streamable HTTP MCP 开放 `memory_get` 和 `memory_
 
 使用读写 Token 时，安装前可设置 `OCTOP_CODEX_EXTRACTION=codex`。Stop 上报本轮原文后，如果有可引用的用户消息，就让当前 Codex 对话模型续跑一轮，消耗 Codex 模型额度。模型可通过 `memory_propose(facts=[...])` 每轮提交最多三条独立事实。每条正文只写一个可独立更新的事实、偏好或决定，另附对应用户消息的 ID 和原文短引。用户明确要求长期保存时仍可用 `memory_save`。设置 `OCTOP_CODEX_EXTRACTION=server` 并重新安装可恢复服务端提取。安装器和服务端都需要支持候选提议。
 
-两种复核方式都由模型逐句判断意图和适用期限。用疑问句表达的长期要求可以保留，临时指令和纯提问会跳过。为兼容 Octop，复核只返回 `new`、`repeat`、`change` 或 `conflict`。Codex 自提取调用 `memory_codex_related`，Octop 代提取调用 `memory_codex_review_evidence`。
+如果希望主对话不出现复核反馈，[安装时设置 `OCTOP_CODEX_EXTRACTION=codex-background`](../plugins/harness/README_CN.md#codex-mcp)。使用读写凭据，确保 `PATH` 中的 `codex` 已登录。安装时可用 `OCTOP_CODEX_BACKGROUND_MODEL` 指定账号可用的模型 ID，默认为 `gpt-6-sol`。更换模型时按原范围重装。更换凭据后需要重新选择后台模式。该模式仅由本机配置，不能同时设置 `OCTOP_CODEX_PANEL_SYNC=1`。
+
+Stop 将任务排入队列，主对话无需续轮。后台进程按需启动，采集后运行禁用钩子的 `codex exec --ephemeral --ignore-user-config`。所选模型会收到本轮可引用的用户原话和相关记忆，额外消耗 Codex 额度。后台进程直接调用 MCP 获取证据、提交最多三条事实并发送完成回执。没有候选时也会发送完成回执。主对话仅开放 `memory_get` 和 `memory_save`。
+
+三种复核方式都由模型逐句判断意图和适用期限。用疑问句表达的长期要求可以保留，临时指令和纯提问会跳过。为兼容 Octop，复核只返回 `new`、`repeat`、`change` 或 `conflict`。两种 Codex 自提取方式都调用 `memory_codex_related`，Octop 代提取调用 `memory_codex_review_evidence`。
 
 重试时会重新核验调用者、轮次和各条引用。遗漏的独立属性可用 `new` 补交，需提供独立引文、适用范围 `scope`、属性 `aspect` 和原话中的值 `value`。每轮累计最多三条，原有 ID 和顺序不变。部分撤回后，回执只能返回仍获授权的条目，不再接受补交。混合消息中获准保留的部分也必须能支持相关草稿和 Atom 展示的标签。
 
@@ -383,7 +387,7 @@ Codex 安装器还会通过 Streamable HTTP MCP 开放 `memory_get` 和 `memory_
 
 要让外部 Codex 使用 Octop 模型，在「共享记忆」为该读写 Token 选择模型，并执行生成的接入提示词。安装时设置 `OCTOP_CODEX_EXTRACTION=octop` 和 `OCTOP_CODEX_REVIEW_URL`（HTTPS 或本机回环地址）。Stop 在后台提交证据 ID，Octop 用所选模型复核该 Token 对应的用户原文，按事实拆成最多三条并按上述规则处理，每条分别保存正文和原文证据。模型服务商密钥保存在 Octop。
 
-记忆概览显示最近一轮 Codex 复核的进度，包括原文已上报、复核续轮结束时未收到候选，以及实际提交的候选数量。旧版 hook 上报的原文和候选也能显示。确认一轮结束且没有候选，需要新版 hook 的完成回执。服务端提取保留独立的时间和结果。
+记忆概览显示最近一轮 Codex 复核的进度，包括原文已上报、复核完成但未收到候选，以及实际提交的候选数量。旧版 hook 上报的原文和候选也能显示。确认一轮结束且没有候选，需要新版 hook 的完成回执。服务端提取保留独立的时间和结果。
 
 各终端目录、`config.json` 形状，以及可以整页交给助手的说明，见 [plugins/harness/README_CN.md](../plugins/harness/README_CN.md) 和 [AI-SETUP.md](../plugins/harness/AI-SETUP.md)。
 

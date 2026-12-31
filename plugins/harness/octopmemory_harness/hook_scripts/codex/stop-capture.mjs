@@ -20,7 +20,7 @@ const POLL_MS = Number(process.env.OCTOP_CAPTURE_POLL_MS ?? 1000);
 const MAX_WAIT_MS = Number(process.env.OCTOP_CAPTURE_MAX_WAIT_MS ?? 20000);
 const IS_WORKER = process.argv.includes("--worker");
 const config = loadConfig();
-if (config.readOnly) process.exit(0);
+if (config.readOnly || process.env.OCTOP_MEMORY_WORKER === "1") process.exit(0);
 
 let raw = "";
 let hookInput = {};
@@ -38,6 +38,18 @@ try {
 } catch {
   log("stdin-not-json");
 }
+if (config.codexExtraction === "codex-background") {
+  if (!IS_WORKER) {
+    try {
+      const { enqueue } = await import("./background.mjs");
+      await enqueue(config, hookInput, log);
+    } catch {
+      log("background worker unavailable");
+    }
+  }
+  process.exit(0);
+}
+
 // Pin the chosen mode for this Stop and its worker. The Python uploader uses the
 // same snapshot. Only the configured Octop origin receives the Memory credential.
 const modes = new Set(["codex", "octop", "server"]);

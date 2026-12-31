@@ -17,6 +17,27 @@ def _codex_read_only():
     return os.environ.get("OCTOP_CODEX_READ_ONLY") == "1"
 
 
+def _codex_background_settings(existing):
+    import sys
+
+    default = existing.get("codexBackgroundModel", "gpt-6-sol")
+    model = os.environ.get("OCTOP_CODEX_BACKGROUND_MODEL", default)
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}", model):
+        raise ValueError("OCTOP_CODEX_BACKGROUND_MODEL must be a valid Codex model ID")
+    codex = shutil.which("codex")
+    if not codex:
+        raise ValueError("codex-background requires the codex CLI on PATH")
+    # A GUI hook may have a different PATH. The CLI installer also supplies a
+    # stable base interpreter when its own virtual environment is temporary.
+    python = os.environ.get("OCTOP_INSTALLER_PYTHON") or sys.executable
+    return {
+        "codexExtraction": "codex-background",
+        "codexBackgroundModel": model,
+        "codexBackgroundBin": os.path.abspath(codex),
+        "codexBackgroundPython": os.path.abspath(python),
+    }
+
+
 def _codex_hook_commands(scripts_dir):
     return {
         event: hook_command(scripts_dir / "codex" / f"{script}.mjs")
@@ -133,17 +154,23 @@ def do_codex():
     ):
         raise ValueError(f"Codex hooks 配置无效：{hooks_json}")
 
-    commands = _codex_hook_commands(scripts_dir)
-    updated = text if use_json else _codex_upsert_hooks(text, scripts_dir, commands)
     existing = _load(scripts_dir / "config.json") or {}
-    default = existing.get("codexExtraction", "server") if existing.get("url") == HOOK_URL else "server"
-    mode = os.environ.get("OCTOP_CODEX_EXTRACTION", default)
-    if mode not in ("server", "codex", "octop"):
-        raise ValueError("OCTOP_CODEX_EXTRACTION must be server, codex or octop")
-    review_settings = {}
     same_credential = existing.get("url") == HOOK_URL and existing.get("token") == TOKEN
-    sync_default = "1" if same_credential and existing.get("codexPanelSync") else "0"
+    default = existing.get("codexExtraction", "server") if existing.get("url") == HOOK_URL else "server"
+    # A new credential may address another space. Background model use is opt-in.
+    if default == "codex-background" and not same_credential:
+        default = "server"
+    mode = os.environ.get("OCTOP_CODEX_EXTRACTION", default)
+    if mode not in ("server", "codex", "octop", "codex-background"):
+        raise ValueError("OCTOP_CODEX_EXTRACTION must be server, codex, octop or codex-background")
+    review_settings = {}
+    background = mode == "codex-background" and not _codex_read_only()
+    sync_default = "1" if not background and same_credential and existing.get("codexPanelSync") else "0"
     panel_sync = os.environ.get("OCTOP_CODEX_PANEL_SYNC", sync_default) == "1" and not _codex_read_only()
+    if background:
+        if panel_sync:
+            raise ValueError("codex-background is local only and cannot use OCTOP_CODEX_PANEL_SYNC=1")
+        review_settings = _codex_background_settings(existing if same_credential else {})
     if (mode == "octop" or panel_sync) and not _codex_read_only():
         from urllib.parse import urlsplit
         url = os.environ.get("OCTOP_CODEX_REVIEW_URL") or (
@@ -156,6 +183,8 @@ def do_codex():
         review_settings = {"codexExtraction": mode, "codexReviewUrl": url}
     if panel_sync:
         review_settings["codexPanelSync"] = True
+    commands = _codex_hook_commands(scripts_dir)
+    updated = text if use_json else _codex_upsert_hooks(text, scripts_dir, commands)
     client_extraction = mode == "codex" and not _codex_read_only()
     registered, server_name = _codex_update_mcp(updated, scripts_dir, client_extraction or panel_sync)
     _validate_codex_toml(registered)
@@ -172,6 +201,8 @@ def do_codex():
     print(f"  ✓ Codex hooks → {hooks_json if use_json else config}")
     if _codex_read_only():
         print("      · 只读：召回开启，跳过会话上报")
+    elif background:
+        print(f"      · Codex 后台提炼使用 {review_settings['codexBackgroundModel']}，会额外消耗 Codex 额度")
     elif client_extraction:
         print(f"      · 安装后请在当前 Codex 对话查找 {server_name} 的 memory_propose")
     if registered != updated:

@@ -25,6 +25,12 @@ on `PYTHONPATH`. The evaluation repository owns the runner tests and report form
 All other commands here run in the Memory checkout. The local negative-case fixture remains
 available as `python -m evals.recall.negative_cases`.
 
+For local Codex background review, run `uv run pytest plugins/harness/tests/test_codex*.py -q`.
+Cover reinstall, read-only mode, panel sync exclusion, silent Stop, current-turn evidence, duplicate
+delivery, CLI isolation and invalid output. With approval to use extra model quota, test a signed-in
+CLI against an isolated space using both the default and a custom model. Verify the captured user
+event, review model, candidate quote and zero-proposal receipt separately.
+
 For panel-controlled Codex extraction, run `plugins/harness/tests/test_codex_install.py` and
 `tests/test_server.py`. Check the companion Octop terminal configuration endpoint and dashboard tests for
 credential isolation, draft versus published choices, version acknowledgements and actual review receipts.

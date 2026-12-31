@@ -142,6 +142,13 @@ def _dispatch(action: str) -> str:
 _ANTIGRAVITY_PY = Path(__file__).with_name("antigravity.py").read_text(encoding="utf-8")
 _AGY_RELAY = Path(__file__).with_name("antigravity_stdio.py").read_text(encoding="utf-8")
 
+# Inline the optional worker in the installer program, like the Antigravity
+# relay. Adding it to OCTOP_FILES_CODEX would exceed Linux's 128 KiB per string.
+_CODEX_WORKER = {
+    name: base64.b64encode((_HOOKS_SRC / name).read_bytes()).decode("ascii")
+    for name in ("codex/background.mjs", "lib/codex_background.py", "lib/codex_review.py")
+}
+
 
 _SHARED_PY = r'''
 import hashlib
@@ -299,7 +306,10 @@ def _install_hooks(target, host, settings=None, *, state="octop-transcript-state
     （``url`` / ``token`` / ``tokenHeader``），DSH 原生插件也用它当兜底。
     """
     target.mkdir(parents=True, exist_ok=True)
-    for rel, blob in HOOK_FILES[host].items():
+    files = HOOK_FILES[host]
+    if host == "codex" and (settings or {}).get("codexExtraction") == "codex-background":
+        files = {**files, **CODEX_WORKER}
+    for rel, blob in files.items():
         path = target / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(base64.b64decode(blob))
@@ -485,6 +495,9 @@ def _remove_owned(target, host, label):
         stem = rel[:-4] if rel.endswith(".mjs") else rel
         owned.update(f"{stem}{ext}" for ext in (".mjs", ".sh", ".cmd"))
     names = owned | set(_OWNED_EXTRA)
+    if host == "codex":
+        names.update(CODEX_WORKER)
+        names.update(("octop-codex-background.sqlite3", "octop-codex-background.lock"))
     removed = 0
     for rel in sorted(names):
         path = target / rel
@@ -526,6 +539,7 @@ def _strip_mcp(path):
 _MERGE_PY = "\n\n".join(
     (
         f"AGY_RELAY = {_AGY_RELAY!r}",
+        f"CODEX_WORKER = {_CODEX_WORKER!r}",
         _ANTIGRAVITY_PY,
         _HOOKS_PY,
         _INITIALIZE_PY,
@@ -553,6 +567,7 @@ _UNINSTALL_PY = "\n\n".join(
         _ANTIGRAVITY_PY,
         _HOOKS_PY,
         _INITIALIZE_PY,
+        f"CODEX_WORKER = {tuple(_CODEX_WORKER)!r}",
         _REMOVE_PY,
         _fragments("uninstall"),
         _dispatch("uninstall"),

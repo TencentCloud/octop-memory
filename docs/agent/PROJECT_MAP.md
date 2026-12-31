@@ -108,6 +108,15 @@ The review prompt asks the model to end with an empty final response for both su
 The continued Stop sends a completion receipt through `memory_capture`. Overview reads
 `last_codex_review` from eligible user events, the matching receipt and submitted quote candidates.
 `last_extract_run` continues to describe server extraction.
+
+With `OCTOP_CODEX_EXTRACTION=codex-background`, Stop queues the turn for an on-demand worker.
+The worker uses the same `extract=false` evidence and completion protocol. It calls
+`memory_codex_related` and `memory_get` directly, runs an isolated `codex exec` with hooks disabled,
+validates the model output and sends any facts via `memory_propose`. The foreground chat keeps
+`memory_get` and `memory_save` without a continuation. The service reports both local modes as
+`codex`. Check `last_codex_review.model` and its status (`captured`, `proposed` or
+`finished_without_proposal`) for an isolated test turn.
+
 [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval) owns the reusable recall benchmarks, competitor evidence comparisons, reports and local reader trial.
 In this repository, `tests/` contains behavior tests, `evals/recall/` the bilingual regression fixture, and `examples/basic_usage.py` a public-API
 example of temporary-database writes, trees, and prompt recall. The [decision walkthrough](../../examples/decision_conflict_walkthrough.py)
@@ -303,11 +312,14 @@ LLM settings. The other rows below describe the embedded runtime. Consult the
 
 | Installer variable | Fresh-install default | Scope |
 |---|---|---|
-| `OCTOP_CODEX_EXTRACTION` | `server` | With a writable token, `server` uses server extraction, `codex` uses the current chat model for review, and `octop` delegates review to the Octop-selected model. A setup prompt can select a mode explicitly. A same-URL upgrade defaults to the installed mode. |
-| `OCTOP_CODEX_PANEL_SYNC` | `0` | Install with `1` and a writable token to follow the mode published for that terminal credential. A subsequent Stop hook checks the published selection. A same-credential upgrade preserves enabled sync unless overridden. |
+| `OCTOP_CODEX_EXTRACTION` | `server` | With a writable token, `server` uses server extraction, `codex` continues the current chat, `octop` delegates to the Octop-selected model and `codex-background` runs a signed-in Codex CLI separately. Same-URL upgrades preserve the mode. Background review also requires the same credential. |
+| `OCTOP_CODEX_BACKGROUND_MODEL` | `gpt-6-sol` | Only for `codex-background`. Select a Codex model ID available to the CLI account. Reinstall with the same scope and credential to change it. Omitting the variable retains the installed background model. |
+| `OCTOP_CODEX_PANEL_SYNC` | `0` | Install with `1` and a writable token to follow the mode published for that terminal credential. A subsequent Stop hook checks the published selection. A same-credential upgrade preserves enabled sync unless overridden. Selecting `codex-background` clears inherited sync and rejects explicit sync. |
 | `OCTOP_CODEX_REVIEW_URL` | Unset | Required for writable delegated review or panel sync. Use the Octop `/api/memory-mcp/codex-review` endpoint over HTTPS or loopback HTTP. |
 
-The panel's **Apply to terminal** action publishes the extraction selection. The recall threshold is loaded by
+The [Codex installer](../../plugins/codex/install.py.inc) resolves `codex` on `PATH` and records the CLI and
+Python paths for the background worker. Repeat `octop-memory install codex` after moving either executable.
+The panel's **Apply to terminal** action publishes the extraction selection for synced clients. The recall threshold is loaded by
 the memory service. See the [Codex integration guide](../integrations.md) and [installer](../../plugins/harness/octopmemory_harness/installer.py).
 
 ## Repository integration map

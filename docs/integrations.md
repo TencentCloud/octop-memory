@@ -34,7 +34,7 @@ octop-memory install codex --help
 
 | Host | Install command | Recall, capture and extraction |
 |---|---|---|
-| Codex | `octop-memory install codex --url http://127.0.0.1:8790/mcp/` | `UserPromptSubmit` recall and `Stop` capture. Extraction defaults to the server, with Codex and Octop options. |
+| Codex | `octop-memory install codex --url http://127.0.0.1:8790/mcp/` | `UserPromptSubmit` recall and `Stop` capture. Extraction defaults to the server. Other options use the current chat, the [background Codex CLI](../plugins/harness/README.md#codex-mcp) or Octop. |
 | Claude Code | `octop-memory install claude-code --url http://127.0.0.1:8790/mcp/` | `UserPromptSubmit` recall and `Stop` capture with server extraction. Also registers MCP tools. |
 | Cursor | `octop-memory install cursor --url http://127.0.0.1:8790/mcp/` | `beforeSubmitPrompt` recall and `stop` capture with server extraction. Hooks only. |
 | CodeBuddy CLI | `octop-memory install codebuddy --url http://127.0.0.1:8790/mcp/` | Standalone CLI only. `UserPromptSubmit` recall and `Stop` capture with server extraction. Hooks only. |
@@ -397,9 +397,13 @@ The Codex installer also exposes `memory_get` and `memory_save` through Streamab
 
 With a writable token, set `OCTOP_CODEX_EXTRACTION=codex` at install time to use the current Codex chat model. After capture, Stop requests one continuation for a turn with stored user evidence. The model may use `memory_propose` to submit up to three independent facts per turn, each with a standalone assertion, event ID and exact quote. This uses Codex model quota. `memory_save` remains an explicit durable write. Choose `OCTOP_CODEX_EXTRACTION=server` to restore server extraction. Both the installer and server must support proposals.
 
+To keep review out of the main conversation, [install with `OCTOP_CODEX_EXTRACTION=codex-background`](../plugins/harness/README.md#codex-mcp). Use a writable token and a signed-in `codex` CLI on `PATH`. Set `OCTOP_CODEX_BACKGROUND_MODEL` at installation to choose an available model ID (default `gpt-6-sol`). Reinstall in the same scope to switch models. Replacing the credential requires opting in again. This mode is local to the installation and cannot use `OCTOP_CODEX_PANEL_SYNC=1`.
+
+Stop queues work without requesting a chat continuation. An on-demand worker captures the turn, then runs `codex exec --ephemeral --ignore-user-config` with hooks disabled. The selected model receives eligible user text and related memories, consuming additional Codex quota. The worker calls MCP directly to retrieve evidence, submit up to three facts and signal completion, including reviews that return no facts. The foreground tool list stays at `memory_get` and `memory_save`.
+
 For a Codex terminal using an Octop-hosted model, choose a model on its read/write token in Shared Memory and run the generated setup prompt. The installer sets `OCTOP_CODEX_EXTRACTION=octop` and `OCTOP_CODEX_REVIEW_URL` to the Octop review endpoint (HTTPS or loopback). The Stop hook queues evidence IDs, the selected model reviews only this token’s captured user messages, and sends each assertion with a separate exact evidence quote. The provider credential stays in Octop.
 
-Both review modes classify intent and duration per clause. A standing request phrased as a question can qualify. Skip temporary instructions and information requests. For Octop compatibility, return only `new`, `repeat`, `change` or `conflict`. Native review calls `memory_codex_related`. Delegated review uses `memory_codex_review_evidence`.
+All three review modes classify intent and duration per clause. A standing request phrased as a question can qualify. Skip temporary instructions and information requests. For Octop compatibility, return only `new`, `repeat`, `change` or `conflict`. Both Codex modes call `memory_codex_related`. Delegated review uses `memory_codex_review_evidence`.
 
 Retries recheck the caller, turn and citations. A retry can add a missed `new` property with its own quote, `scope`, `aspect` and verbatim `value`, up to the same three-fact limit. Existing IDs and order stay stable. After partial withdrawal, only eligible entries can be returned and no further additions are allowed. For mixed messages, the surviving clause must also support the labels shown in related drafts and Atoms.
 

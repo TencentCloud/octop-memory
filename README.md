@@ -107,7 +107,7 @@ with no LLM, network calls, or credentials. This is explicit user correction, no
 
 **Already have a server?** Go to the [ten-host setup table](docs/integrations.md#install-a-host-adapter). Install the Wally extension on the service and standalone terminal hooks on the client. For a fresh Hermes or OpenClaw installation, include `--url` to use the shared space or omit it for a local store. Switching modes leaves historical data in place.
 
-**Self-hosting with Codex.** Use a Python 3.12+ virtual environment. In the first shell, create a space, issue a dedicated token and keep the server running. To extract candidates automatically, [configure the server model](SERVER.md#server-side-extraction) first.
+**Self-hosting with Codex.** Use a Python 3.12+ virtual environment. In the first shell, create a space, issue a dedicated token and keep the server running. The default extraction mode requires a [server model](SERVER.md#server-side-extraction). This checkout also supports [background review with the Codex CLI](plugins/harness/README.md#codex-mcp).
 
 ```bash
 python -m pip install 'octop-memory[server]>=1.0.10'

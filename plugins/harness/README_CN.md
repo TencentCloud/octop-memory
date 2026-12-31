@@ -141,6 +141,19 @@ octop-memory install antigravity --url http://127.0.0.1:8790/mcp/
 
 使用读写 Token 时，安装前可设置 `OCTOP_CODEX_EXTRACTION=codex`。Stop 上报本轮原文后，如果有可引用的用户消息，就让当前 Codex 对话模型续跑一轮，消耗 Codex 模型额度。每轮可以跳过或一次通过 `memory_propose(facts=[...])` 提交 1–3 条有原话依据的事实。每条正文只写一个可独立更新的事实、偏好或决定，另附对应用户消息的 ID 和原文短引。用户明确要求长期保存时仍可用 `memory_save`。设置 `OCTOP_CODEX_EXTRACTION=server` 并重新安装可恢复服务端提取。安装器和服务端都需要支持候选提议。
 
+**用 Codex CLI 在后台提取**　请使用从当前源码构建的安装器，在本机通过 `OCTOP_MEMORY_TOKEN` 私密提供专用读写凭据。安装时要能从 `PATH` 找到 `codex`。先检查 CLI 登录状态，选择不依赖 `config.toml` 中自定义服务商的可用模型。后台进程会将本轮可引用的用户原话和相关记忆发送给模型，额外消耗 Codex 额度。
+
+```bash
+codex login status
+OCTOP_CODEX_EXTRACTION=codex-background \
+  OCTOP_CODEX_BACKGROUND_MODEL=gpt-6-sol \
+  octop-memory install codex --url http://127.0.0.1:8790/mcp/
+```
+
+后台模型默认为 `gpt-6-sol`。要换模型，请将 `OCTOP_CODEX_BACKGROUND_MODEL` 设为目标模型 ID，按原安装范围重跑上述命令。保持 `OCTOP_CODEX_PANEL_SYNC` 关闭。主对话保留原模型、`memory_get` 和 `memory_save`，Stop 将复核任务排入后台队列，主对话不会续轮。在获准的测试空间中，可通过记忆概览核对最近一次 Codex 复核的模型和候选数。复核完成也可能没有候选。
+
+后台进程按需启动。在钩子目录的 `octop-hook.log` 中查看完成或失败记录。本地队列保存轮次元数据和证据 ID。失败任务会在相同连接和模型的后续 Stop 中最多重试三次。提案响应丢失时，重试可能再次消耗额度。队列下次打开时会清理超过七天的任务。失败不会自动切换到其他提取模式。
+
 Codex 自提取会先调用 `memory_codex_related`；Octop 代提取从同一服务读取规则和相关记录。模型逐句判断意图与适用期限，只提交长期事实、偏好或要求。临时指令和纯提问跳过。通过核验的重复陈述会给同一条记忆追加原话证据。即便用户明确改口，替换旧值也需要人工批准。批准前旧值继续生效，批准后保留历史。审核期间如果证据发生变化，请重新打开草稿再审批。
 
 使用只读凭据时设置 `OCTOP_CODEX_READ_ONLY=1`，仅开放 `memory_get` 并停用会话上报。安装后在「设置 → MCP Servers」重启连接，并用 `/mcp` 检查工具列表。在「设置 → Hooks」或 CLI 的 `/hooks` 审核并信任新钩子。

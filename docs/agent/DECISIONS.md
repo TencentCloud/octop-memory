@@ -631,6 +631,18 @@ limits in ADR-066 and ADR-067. Preserve the existing host ownership of manual do
   plausible keyword match can still miss a better semantic answer. Compare false
   injections, complete evidence coverage and latency together before enabling it.
 
+## Local Codex background review (unreleased)
+
+⚠️ Recall/write path change. A Stop continuation can expose review instructions in
+the main conversation. Offer a separate ephemeral CLI invocation only on explicit
+opt-in. Keep the model independent of the foreground and reuse the Codex evidence
+protocol so existing servers can enforce withdrawal, deduplication and review rules.
+The worker owns MCP credentials. The classifier receives only eligible messages,
+policy and selected reference fields. Checkpoint event IDs before advancing the
+cursor and proposal counts before the completion receipt. This avoids storing a
+second copy of user text, at the cost of another model call if a proposal reply
+is lost. Revisit the queue if a host supplies durable background tasks.
+
 ## CodeBuddy and Wally server extraction (unreleased)
 
 ⚠️ Recall/write path change. Match the Codex server path. Clients request approved

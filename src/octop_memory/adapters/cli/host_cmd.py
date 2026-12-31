@@ -62,6 +62,13 @@ def _terminal(host: HostAdapter, action: str) -> click.Command:
     if action == "install":
         click.option("--url", required=True, help="MCP URL. Supply token via OCTOP_MEMORY_TOKEN.")(command)
         click.option("--token", hidden=True)(command)
+        if host.id == "codex":
+            command.epilog = (
+                "Set OCTOP_CODEX_EXTRACTION=codex-background for silent review with a signed-in Codex CLI. "
+                "This consumes extra quota. "
+                "Set OCTOP_CODEX_BACKGROUND_MODEL to override gpt-6-sol.\n\n"
+                "Other extraction modes are server (default), codex and octop."
+            )
     return command
 
 

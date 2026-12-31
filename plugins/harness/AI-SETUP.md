@@ -8,9 +8,9 @@
 
 ## Codex 一次性接入提示词
 
-> 请为本机 Codex 接入 Octop Memory，MCP 地址是 `<MCP 地址>`。先检查 `octop-memory adapters --json` 和 `octop-memory install codex --help`。清单列出 Codex 且安装命令可用时，用 `octop-memory install codex --url <MCP 地址>`，已装旧版独立安装器时也可以用 `octop-memory-harness install --terminals codex --url <MCP 地址>`，二选一。只通过本机环境变量 `OCTOP_MEMORY_TOKEN` 提供专用凭据，不要让我在聊天中粘贴或输出它。保留已有安装范围和模式。首次读写接入用服务端提取，请核对服务端已配置 LLM，若我选择当前 Codex 模型则设置 `OCTOP_CODEX_EXTRACTION=codex`。只读时设置 `OCTOP_CODEX_READ_ONLY=1`。
+> 请为本机 Codex 接入 Octop Memory，MCP 地址是 `<MCP 地址>`。先检查 `octop-memory adapters --json` 和 `octop-memory install codex --help`。清单列出 Codex 且安装命令可用时，用 `octop-memory install codex --url <MCP 地址>`，已装旧版独立安装器时也可以用 `octop-memory-harness install --terminals codex --url <MCP 地址>`，二选一。只通过本机环境变量 `OCTOP_MEMORY_TOKEN` 提供专用凭据，不要让我在聊天中粘贴或输出它。保留已有安装范围和模式。首次读写接入默认用服务端提取，请核对服务端已配置 LLM。若我选择当前对话模型，设 `OCTOP_CODEX_EXTRACTION=codex`。若我选择后台提取，请按下方 `codex-background` 说明设置。只读时设置 `OCTOP_CODEX_READ_ONLY=1`。
 >
-> 安装后请在当前对话检查本次注册的 MCP 工具，包括按需加载的工具。只读查 `memory_get`，读写还要查 `memory_save`，Codex 自提取还需 `memory_codex_related` 和 `memory_propose`。只检查可用性，不写测试记忆。未发现工具时报告「已配置，当前对话待重载」，重载后在原对话复查。请提醒我审核并信任新钩子，单独说明召回和上报是否实测。
+> 安装后请在当前对话检查本次注册的 MCP 工具，包括按需加载的工具。只读查 `memory_get`，读写还要查 `memory_save`，当前对话续轮模式或开启面板同步时还需 `memory_codex_related` 和 `memory_propose`。只检查可用性，不写测试记忆。未发现工具时报告「已配置，当前对话待重载」，重载后在原对话复查。请提醒我审核并信任新钩子，单独说明召回和上报是否实测。
 
 **重载与授权**　在桌面 Codex 按 ⌘K（Windows/Linux 按 Ctrl+K）搜索 MCP，在 MCP 设置中重启服务器连接。CLI 保存配置后退出并恢复原会话，用 `/mcp` 检查。在「设置 → Hooks」或 `/hooks` 审核并信任新钩子。配置文件、独立进程或服务端工具列表都不能证明当前对话已加载。
 
@@ -19,6 +19,7 @@
 - `OCTOP_CODEX_READ_ONLY=1` 仅开放 `memory_get`，停用会话上报。
 - `OCTOP_CODEX_EXTRACTION=server` 由记忆服务端提取，需要服务端配置 LLM。
 - `OCTOP_CODEX_EXTRACTION=codex` 会在 Stop 上报后按需续跑当前模型，消耗 Codex 额度。先用 `memory_codex_related` 核对已有记录。可跳过，或通过一次 `memory_propose(facts=[...])` 提交 1–3 条长期事实、偏好或决定。每条附用户消息 ID 和原文短引，跳过临时指令和纯提问。仅在用户明确要求保存时用 `memory_save`。
+- `OCTOP_CODEX_EXTRACTION=codex-background` 让本机 Codex CLI 在后台提取，主对话不续轮。先确认安装器支持此模式、`PATH` 中有 `codex`、`codex login status` 已登录，且用户同意将本轮用户原话和相关记忆发给模型并额外消耗额度。默认模型为 `gpt-6-sol`，可用 `OCTOP_CODEX_BACKGROUND_MODEL` 指定账号可用的模型 ID。不要同时开启面板同步。后台直接调用 MCP，前台仅需 `memory_get` 和 `memory_save`。详见[安装与验证](README_CN.md#codex-mcp)。
 - `OCTOP_CODEX_EXTRACTION=octop` 使用 Octop 模型。按「共享记忆」的接入指令配置 `OCTOP_CODEX_REVIEW_URL=<Octop 地址>/api/memory-mcp/codex-review`，使用 HTTPS 或本机回环地址。启用面板同步时安装前另设 `OCTOP_CODEX_PANEL_SYNC=1`，在面板为本终端读写凭据选择模型并点击「应用到终端」。支持同步的钩子会在回合结束时拉取模式，断线时沿用上次成功应用的模式。
 
 ## CodeBuddy CLI 自动召回和服务端提取

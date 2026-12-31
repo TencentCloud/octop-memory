@@ -36,13 +36,15 @@ import re
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from octop_memory.types import RawEventType
 
+# The standalone hook installer also supports Python 3.10.
+UTC = timezone.utc  # noqa: UP017
 logger = logging.getLogger(__name__)
 
 DEFAULT_HOST = "claude-code"

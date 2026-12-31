@@ -52,6 +52,14 @@ def test_adapter_inventory_is_offline_and_matches_both_installers(runner, tmp_pa
             assert (f"  {host} " in help_output.output) == (action == "install" or item[action])
 
 
+def test_codex_install_help_describes_local_background_opt_in(runner):
+    result = runner.invoke(main, ["install", "codex", "--help"])
+    assert result.exit_code == 0
+    for term in ("OCTOP_CODEX_EXTRACTION", "codex-background", "OCTOP_CODEX_BACKGROUND_MODEL", "gpt-6-sol"):
+        assert term in result.output
+    assert "codex-background" not in runner.invoke(main, ["install", "cursor", "--help"]).output
+
+
 def test_terminal_declarations_own_the_menu_scripts_and_entry_points():
     catalog = host_adapters()
     terminal_ids = [name for name, item in catalog.items() if item.installer == "terminal"]
