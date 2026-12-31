@@ -272,7 +272,7 @@ def apply_rename(plan: RenamePlan, *, allow_overwrite: bool = False) -> int:
             for step in plan.steps:
                 if step.is_fts_shadow:  # actually "is FTS virtual" — see plan_rename
                     continue
-                if step.dst_table == topic_table:
+                if step.dst_table in (topic_table, f"{plan.dst_namespace}_raw_windows"):
                     continue
                 conn.execute(f'CREATE TABLE "{step.dst_table}" AS SELECT * FROM "{step.src_table}"')
                 if step.dst_table == f"{plan.dst_namespace}_raw_capture_keys":
@@ -358,6 +358,7 @@ _FTS_SPECS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("memory_nodes", "memory", "memory_fts", ("content", "topic")),
     ("messages", "messages", "messages_fts", ("content",)),
     ("raw_events", "raw_events", "raw_events_fts", ("content",)),
+    ("raw_windows", "raw_windows", "raw_windows_fts", ("content",)),
     ("candidates", "candidates", "candidates_fts", ("title", "assertion", "verbatim_quote")),
     ("atoms", "atoms", "atoms_fts", ("assertion", "verbatim_quote", "search_terms")),
 )
@@ -417,7 +418,7 @@ def _rebuild_fts_and_triggers(conn: sqlite3.Connection, namespace: str) -> None:
         # AFTER UPDATE trigger only emitted for tables that need it.
         # Memory_nodes / candidates / atoms have UPDATE triggers in
         # _init_schema; raw_events / messages do not (immutable).
-        if base_suffix not in ("raw_events", "messages"):
+        if base_suffix not in ("raw_events", "raw_windows", "messages"):
             conn.execute(
                 f'CREATE TRIGGER "{namespace}_{trigger_prefix}_au" AFTER UPDATE ON "{base}" BEGIN '
                 f'  INSERT INTO "{fts}"({fts}, rowid, {col_list}) '

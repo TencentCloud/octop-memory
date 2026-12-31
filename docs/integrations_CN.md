@@ -476,10 +476,21 @@ setup 默认数据位于 `~/.openclaw/octopmemory/<namespace>/memory.sqlite`；�
 }
 ```
 
+将 `recall.raw_policy` 设为 `adaptive` 并重新创建服务后，`MemoryService.search()` 会对事实、页面标题和允许使用的原文片段统一排序。
+如果长文片段只匹配部分问题，搜索可用剩余时间在原始消息中补查缺失的关键词。两路检索遵循相同的可见性规则，共享检索预算，每个原始事件最多返回一个原文片段。
+自动注入默认仍只取 Atom。请提供当前线程和会话 ID 以排除当前对话。需要单独查证原对话时使用 `corpus="evidence"`。
+
+即使询问个人经历或情绪，`memory_search` 和 `memory_get` 也不返回 Episode 摘要。原始消息仍可在策略允许时作为原文片段返回。
+请通过独立的日记命令 `episode list`、`episode get` 和 `episode search` 查阅 Episode。日记提炼、周期摘要和主动关心继续独立运行。
+
+写入长原文时会建立重叠窗口索引。旧库请先备份，再在维护时段运行 `memory.upgrade_search_index()` 补索引。
+补齐前，只要整条事件索引可用，仍可检索尚未切窗的事件。原文片段仅作为不可信的历史资料。
+页面标题和命中片段之间的省略号表示中间有内容未展示。
+
 | 配置组 | 关键字段与语义 |
 |---|---|
 | `recall` | `mode`: `off` / `tool_hint` / `hybrid`；`default_corpus`: `all` / `memory` / `sessions` / `wiki` |
-| `recall` | `raw_policy`: `never` / `fallback` / `always`；`host_files_policy`: `off` / `include` / `only` |
+| `recall` | `raw_policy`: `never` / `fallback` / `always` / `adaptive`；`host_files_policy`: `off` / `include` / `only` |
 | `recall` | `default_max_results`、`max_prompt_chars`、`layer_order`、`citation_policy` 控制数量、展示预算和排序 |
 | `capture` | `agent_end_hook`、`include_roles`、`min_message_chars`、`include_tool_calls/results` 控制入库范围 |
 | `capture` | `skip_memory_echo` 过滤已注入片段；`host_files_watcher` 控制 Markdown 索引 |

@@ -289,7 +289,7 @@ LLM settings. The other rows below describe the embedded runtime. Consult the
 | Setting | Default | Effect and overrides |
 |---|---|---|
 | `recall.default_max_results`, `recall.default_corpus` | `5`, `"all"` | Bridge search defaults when a request omits the count or corpus. Python `MemoryService.search()` supplies its own arguments, which default to `5` and `"all"`. |
-| `recall.raw_policy`, `recall.host_files_policy` | `"fallback"`, `"include"` | Multi-source search can use raw events (`never`, `fallback`, `always`) and host files (`off`, `include`, `only`). Automatic prompt recall stays atom-only. |
+| `recall.raw_policy`, `recall.host_files_policy` | `"fallback"`, `"include"` | Recreate MemoryService or reload a supporting host with `never`, `fallback`, `always` or `adaptive`. Host files accept `off`, `include`, `only`. Verify ordered `search` layers and `warning` separately from automatic Atom-only injection. General search and path lookup exclude Episodes under every raw policy. |
 | `recall.layer_order` | `["atom", "host_file", "page", "raw"]` | Order result layers before applying the final tool search limit. Hits within a layer keep their relative order. |
 | `capture.include_roles`, `capture.min_message_chars`, `capture.skip_memory_echo` | `["user", "assistant"]`, `12`, `true` | Select roles, set the CJK-weighted minimum and skip recall echoes. Setting an explicit minimum disables the default short-reply exception described below, even if set to `12`. |
 | `capture.include_tool_calls`, `capture.include_tool_results`, `privacy.store_tool_payloads` | All `false` | Keep tool-call fields, admit tool results, and retain tool payloads respectively. The standalone MCP loads the server capture/privacy sections at startup. Structured `tool_result` takes precedence over legacy payload roles. Capturing tool results also requires `tool` in `include_roles`. |
@@ -530,6 +530,8 @@ A hook invocation can wrap provider retries, so use provider records for billing
 The cursor certifies candidate extraction, not every downstream stage. Pending candidates can resume through promote.
 Episodes use an independent prompt over eligible history. A fact-only instruction from a
 restricted turn never supplies a diary entry. Episode failures are nonfatal enrichment failures.
+The dedicated `Memory.list_episodes`, `Memory.get_episode` and `Memory.search_episodes` readers
+serve diary workflows. General tools may retrieve the original messages under the raw policy.
 `extract_run` overwrites `last_extract_run` meta only; it does not append journal rows, and the old heartbeat setting no longer controls writes.
 
 ### Manual document governance
@@ -812,7 +814,18 @@ Ordinary raw search probes at most 16 terms, with spare slots for lower-weight E
 `multi_source.py` applies a soft speaker preference for first-person questions or references to previous assistant advice and discounts long turns before selection. `passage.py` chooses a contiguous window of up to 480 projected characters before admission, reranking, deduplication and budgeting. It favors nearby distinct terms, exact reference spans and a scoped name. A narrow class of personal questions requires related terms near one another in a sentence. These checks affect raw hits only. Source paths, automatic Atom-only injection and durable writes are unchanged.
 `aggregate.py` detects explicit count, sum and comparison requests without overriding exact references. Exclude current-conversation and hidden raw records before computing coverage for these queries. Split Han subjects at count words and conjunctions. Discount generic terms and estimates, favor matching units and direct statements, and group spelling variants under one term. Greedily discount repeated terms within the first eight raw selections, with an extra discount for a repeated session. Different subjects can share a session. Standard reranking, suppression, budgets and fallback policy still follow. A port or version by itself does not support a measured total, including on automatic Atom lookup. Multi-source raw snippets expose a speaker derived from the event type only. Unknown roles retain `raw`.
 Execution order is separate from fusion order. On aggregate queries, literal subjects precede common measurement terms. Long Han questions visit different clauses early so a preamble cannot monopolize the lookup. Explicit references keep their existing order. Spelling expansion and fusion use the original order to preserve completed reads.
-`timeout.collect_raw` runs term probes sequentially in one bounded worker per request. Up to eight raw reads may be outstanding per process, independently of vector workers. Slot acquisition, owner lookup and probes share the 30 ms raw deadline clamped by the remaining total budget. Each finished term publishes one batch. A late read retains its slot until it exits and cannot change a returned snapshot. `multi_source.py` ranks the resulting batches on the caller thread before admission, clipping and reranking. Partial and complete results use the same visibility, filtering and evidence rules.
+`timeout.collect_raw` runs term probes sequentially in one bounded worker per request. Up to eight raw reads may be outstanding per process, independently of vector workers. Slot acquisition, owner lookup and probes share one raw deadline clamped by the remaining total budget. Adaptive search can use spare time from earlier stages. Each finished term publishes one batch. A late read retains its slot until it exits and cannot change a returned snapshot. `multi_source.py` ranks the resulting batches on the caller thread before admission, clipping and reranking. Partial and complete results use the same visibility, filtering and evidence rules.
+
+For ordinary `adaptive` tool queries, `adaptive.py` locates indexed passages. In `multi_source.py`,
+the first visible batch is published before any additional reads. When a passage leaves gaps or several
+passages compete, probe up to four literal subject terms within the same deadline. Cycle through clauses
+with missing terms first. Each probe reads up to eight events and the combined message list contributes
+up to eight candidates. Fuse by raw event ID using reciprocal rank. The first supplemental match has
+the weight of the third window. An event matched by both keeps its indexed passage. For a mixed
+result, `passage.py` can elide leading context before a late match so the term fits in a 200-character
+preview. Preserve screen headers and passages that need named or personal context. The existing
+cross-layer ranking and allocation steps still apply. Exact references and aggregate questions keep
+their specialized probes.
 `recall_with_status` keeps a request-local stopwatch. A timed-out stage or exhausted budget before a source marks the lookup incomplete and prevents cache insertion. Explicit `MemoryRuntime.memory_search` forwards the incomplete status via `warning`, preserving an existing index hint. An empty result repeats that text in `empty_reason`. Automatic Atom-only requests and the public `RecallResult` structure do not expose diagnostic text.
 With multi-source retrieval, raw fallback excludes raw when durable results exist rather than topping up the count;
 current session/thread scope excludes that conversation's raw.

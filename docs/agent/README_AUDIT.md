@@ -8,6 +8,7 @@ Check these claims and both READMEs when public behavior changes. Maintain curre
 | Documentation | docs/README routes readers by task; integration setup has English/Chinese versions; CONTRIBUTING and agent engineering documents are English, each with a distinct purpose |
 | Candidates / pages | Promotion can process candidates automatically; not all require manual review. Dirty pages regenerate on triggers; mutation_version guards reject stale snapshots. summary_version advances with body generation/editing; Episodes extract independently from raw |
 | Candidate evidence | Check quotes and model deferral in `test_evidence_guard.py`, pair decisions and approval in `test_proposal_relations.py` and `test_promotion.py`, and blocked MCP sources in `test_withdrawn_proposals.py` and `test_server.py`. Keep direct saves separate. |
+| Adaptive tool searches | Opt-in via the integration guide. Check search-layer ordering, diary exclusion, coverage across long and short messages, event deduplication, prompt isolation and the shared cap in `TestAdaptiveSearch`. |
 | Prompt evidence | Default Atom-only prefetch. Check `supports_recall_evidence`, opt-in restrictions and untrusted quotation guidance against `test_evidence_supplement.py`. |
 | Naming | `octop-memory` / `octop_memory` / `octopmemory`; Python agent host is `octop-harness`. Changed default paths and PG schema require the integration migration guide |
 | Quick start | Core needs no optional dependencies; MemoryService.recall returns snippets/rendered; `core.py`, `service.py` |

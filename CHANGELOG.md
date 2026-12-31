@@ -11,6 +11,10 @@ Community PRs and adopted issue reports are credited inline per release and coll
 
 ## [Unreleased]
 
+### Added
+
+- [#151](https://github.com/TencentCloud/octop-memory/pull/151) adds optional `recall.raw_policy="adaptive"` for explicit searches that rank passages, facts and page headlines within the existing result and token limits. When a passage covers only part of a question, search can look up missing terms in other messages and combine hits by event ID. Episode summaries stay in the separate diary and proactive care workflows. SQLite and PostgreSQL index overlapping windows of long events. Use `upgrade_search_index()` to backfill existing stores.
+
 ## [1.0.10] - 2026-12-30
 
 ### Added

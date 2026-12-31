@@ -6,6 +6,22 @@ Compress or replace completed records, move durable knowledge to its owning docu
 
 ## Current state
 
+**[Adaptive tool search #151](https://github.com/TencentCloud/octop-memory/pull/151) (unreleased).** ⚠️ Recall/write path change. Long raw events acquire a
+derived index on both backends. Explicit `adaptive` queries use `pipeline/recall/adaptive.py` to select
+facts, page headlines and historical passages. For multi-part questions, `multi_source.py` can
+probe missing terms and merge window and message hits by event ID before the existing ranking
+and result limits apply. Check both visible excerpts when a long and a short message answer
+different parts of the question. General search and path lookup exclude
+Episode summaries even for personal questions. Eligible raw messages remain searchable.
+Diary extraction, dedicated readers and proactive care are unchanged. Focused SQLite and PostgreSQL
+checks passed for multi-part searches, repeated questions in transcripts, scoped evidence,
+withdrawals, partial results on timeout and diary isolation. An isolated Harness tool check
+confirmed that both answers in the long/short example fit its 200-character previews.
+Grouped default Atom tests can still hit their original 50 ms limit on both the base and
+this branch. Check long-tail latency,
+disk growth and host compatibility before deployment. Wiki Development-Status and Development-Status-zh
+are pending publication.
+
 **Candidate source language (unreleased).** ⚠️ Recall/write path change.
 A single output example could lead a model to translate new facts and search
 phrases, reducing lexical recall. The v3.1 prompt now demonstrates two languages

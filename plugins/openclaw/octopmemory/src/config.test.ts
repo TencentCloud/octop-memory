@@ -18,6 +18,13 @@ describe("resolveEffectiveConfig", () => {
     assert.deepEqual(cfg.capture.include_roles, ["user", "assistant"]);
   });
 
+  it("preserves opt-in adaptive tool search without changing the result cap", () => {
+    const cfg = resolveEffectiveConfig({ recall: { raw_policy: "adaptive" } });
+    assert.equal(cfg.recall.raw_policy, "adaptive");
+    assert.equal(cfg.recall.default_max_results, 5);
+    assert.equal(resolveEffectiveConfig({}).recall.raw_policy, "fallback");
+  });
+
   it("applies privacy defaults", () => {
     const cfg = resolveEffectiveConfig({ profile: "privacy" });
 

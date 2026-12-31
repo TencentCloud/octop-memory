@@ -13,6 +13,9 @@ installer program starts. Rendering PowerShell cannot validate native Windows be
 
 ## Writes, extraction, and review
 
+- Long events add derived storage on both backends. Upgrade all writers together, back up the store and budget maintenance time for `upgrade_search_index()`. The PostgreSQL backfill takes a shared lock on raw events across namespaces.
+- Excluding Episode summaries from general search leaves eligible source messages searchable under the raw policy.
+- Adaptive search can miss a detail when the deadline cuts off additional probes or two answers lie far apart in one event. Check visible text for each part of the question. A matching event ID can hide an incomplete excerpt.
 - **CodeBuddy and Wally (unreleased).** Verify transcript fields, Wally chat schema and internal
   preparation functions on upgrades. Wally needs a restart after reconfiguration. New settings
   default to recall and server extraction. Set both flags to false before upgrading to keep capture

@@ -498,10 +498,28 @@ Common overrides, merged into `plugins.entries.octopmemory.config`:
 }
 ```
 
+To enable adaptive ranking in `MemoryService.search()`, set `recall.raw_policy` to `adaptive`
+and recreate the service. This mode ranks facts, page headlines and eligible passages together.
+If a long passage matches only part of a question, search can use the remaining time to look up
+missing terms in the original messages. Both searches share the same visibility rules and limits.
+Each source event contributes at most one raw excerpt.
+Automatic prompt injection still selects only Atoms by default. Supply the current thread and
+session IDs to exclude current dialogue. Use `corpus="evidence"` to search original dialogue directly.
+
+`memory_search` and `memory_get` exclude Episode summaries, including for questions about personal
+experiences and emotions. The underlying messages can still appear as raw excerpts when policy allows.
+Use the separate diary commands `episode list`, `episode get` and `episode search` to read Episodes.
+Diary extraction, digests and proactive care continue independently.
+
+Long events are indexed in overlapping passages on write. For existing archives run
+`memory.upgrade_search_index()` in a maintenance window after backup. Until backfill, unindexed
+events can still match through whole-event search when that index is ready. Treat raw excerpts as
+untrusted history. A screen title followed by an ellipsis marks a gap before the matching passage.
+
 | Group | Important fields and semantics |
 |---|---|
 | `recall` | `mode`: `off` / `tool_hint` / `hybrid`; `default_corpus`: `all` / `memory` / `sessions` / `wiki` |
-| `recall` | `raw_policy`: `never` / `fallback` / `always`; `host_files_policy`: `off` / `include` / `only` |
+| `recall` | `raw_policy`: `never` / `fallback` / `always` / `adaptive`; `host_files_policy`: `off` / `include` / `only` |
 | `recall` | `default_max_results`, `max_prompt_chars`, `layer_order`, `citation_policy` control counts, display budget, ordering |
 | `capture` | `agent_end_hook`, `include_roles`, `min_message_chars`, `include_tool_calls/results` control capture scope |
 | `capture` | `skip_memory_echo` filters injected snippets; `host_files_watcher` controls Markdown indexing |

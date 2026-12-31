@@ -1,7 +1,7 @@
 export type OctopMemoryProfile = "balanced" | "low_latency" | "proactive" | "privacy" | "archive" | "eval";
 export type RecallMode = "off" | "tool_hint" | "hybrid";
 export type DefaultCorpus = "all" | "memory" | "sessions" | "wiki";
-export type RawPolicy = "never" | "fallback" | "always";
+export type RawPolicy = "never" | "fallback" | "always" | "adaptive";
 export type HostFilesPolicy = "off" | "include" | "only";
 export type CitationPolicy = "off" | "auto" | "always";
 export type CaptureRole = "user" | "assistant" | "tool";

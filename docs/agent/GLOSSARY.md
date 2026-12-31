@@ -14,6 +14,8 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | Bridge | JSON-RPC adapter. OpenClaw uses stdio and local Hermes reuses the runtime in process. |
 | RemoteMemory | Shared HTTP MCP client for native hosts. Each private connection selects one service space. The storage backend belongs to the service. |
 | octop-memory-harness | Client installer in `plugins/harness`. Installs client hooks or native integrations for the terminal hosts in the adapter catalog. Separate from this library wheel and from `octop-harness` |
+| Raw window | An overlapping range of projected searchable text, identified by parent event and offset. The immutable event remains authoritative. |
+| Adaptive tool search | Explicit lookup that can combine indexed passages and message matches by event ID, then rank raw excerpts, facts and page headlines within one result and token budget. |
 | RawEvent / L0 | Immutable source evidence, subject to capture-policy filtering |
 | Cross-encoder | Optional local classifier that reads the query and one eligible Atom assertion together and scores relevance. It has no authority to admit a fact or validate its truth. |
 | Evidence continuation | A bounded Atom lookup for the second part of a question, following a visible relationship to one person. |
@@ -25,7 +27,7 @@ Core terminology only; see [PROJECT_MAP](PROJECT_MAP.md) for modules and data fl
 | Evidence review | A `needs_review` Candidate with an `evidence review:` reason. A source check failed or the model deferred. Age alone cannot promote it. |
 | Prompt quotation | An explicitly requested, untrusted excerpt with raw source ID, role and timestamp, occupying at most the final recall slot. |
 | AtomCard / L2 | Canonical fact; corrections append a successor and invalidate the old fact |
-| Episode / L2.5 | Event memory; absolute times use aware UTC |
+| Episode / L2.5 | Personal diary entry for dedicated readers, digests and proactive care. General memory search excludes these summaries. Absolute times use aware UTC. |
 | Entity / EntityPage / L3 | Entity anchor / versioned, regenerable consolidated page |
 | Person | A human subject, identified by entity ID. `is_owner` marks the account in this namespace. Legacy User decodes to an owner Person. A speaker is the author of a raw event. |
 | Role end date | First day on which an earlier employment term no longer applies. Independent of speaker roles and host permissions. |

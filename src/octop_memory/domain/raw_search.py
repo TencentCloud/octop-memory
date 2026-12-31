@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Sequence
 
 IMAGE_BLOCK_TYPES = ("image", "image_url", "input_image")
 IMAGE_PAYLOAD_FIELDS = ("base64", "data", "file_id", "image_url", "source", "url", "workspace_path")
@@ -37,3 +38,48 @@ def raw_search_text(content: str) -> str:
         if stripped not in IMAGE_PLACEHOLDERS and not _is_image_block(stripped):
             lines.append(line)
     return "\n".join(lines).strip()
+
+
+# Python character offsets in the projected text. Keep the archive byte-for-byte
+# intact. Only long events need a second, passage-level index.
+WINDOW_CHARS = 900
+WINDOW_OVERLAP = 140
+
+
+def windows(text: str) -> Iterator[tuple[int, str]]:
+    """Prefer line, then word boundaries. Always advance, even on a giant line."""
+    start = 0
+    while start < len(text):
+        end = min(start + WINDOW_CHARS, len(text))
+        if end < len(text):
+            floor = start + WINDOW_CHARS * 2 // 3
+            split = text.rfind("\n", floor, end)
+            if split < 0:
+                split = text.rfind(" ", floor, end)
+            if split >= floor:
+                end = split + 1
+        yield start, text[start:end]
+        if end == len(text):
+            break
+        start = end - WINDOW_OVERLAP
+
+
+def index_windows(content: str) -> Iterator[tuple[int, str]]:
+    """Project before splitting, so a long serialized image never becomes searchable."""
+    if len(content) > WINDOW_CHARS:
+        projected = raw_search_text(content)
+        if len(projected) > WINDOW_CHARS:
+            yield from windows(projected)
+
+
+def focused_excerpt(text: str, terms: Sequence[str], width: int) -> str:
+    """Keep the densest set of distinct query terms visible under a smaller display cap."""
+    if len(text) <= width or width <= 0:
+        return text[: max(0, width)]
+    folded = text.lower()
+    words = tuple(dict.fromkeys(t.lower() for t in terms if t))[:32]
+    positions = [folded.find(t) for t in words]
+    starts = {0, len(text) - width}
+    starts.update(max(0, min(len(text) - width, pos - width // 4)) for pos in positions if pos >= 0)
+    start = max(sorted(starts), key=lambda i: sum(t in folded[i : i + width] for t in words))
+    return text[start : start + width]

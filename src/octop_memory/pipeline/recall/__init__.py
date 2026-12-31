@@ -34,7 +34,7 @@ from typing import Literal
 from octop_memory.core import Memory
 from octop_memory.domain.disclosure import private_source, public_fact, public_request
 from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
-from octop_memory.domain.raw_search import raw_search_text
+from octop_memory.domain.raw_search import focused_excerpt, raw_search_text
 from octop_memory.domain.retention import (
     MANUAL_DOCUMENTS_RECALL_KEY,
     eligible_history,
@@ -137,12 +137,20 @@ def _atom_to_snippet(atom: AtomCard, *, per_snippet_chars: int) -> RecallSnippet
     )
 
 
-def _raw_to_snippet(event: RawEvent, *, per_snippet_chars: int) -> RecallSnippet:
+def _raw_to_snippet(event: RawEvent, *, per_snippet_chars: int, terms: Sequence[str] = ()) -> RecallSnippet:
+    text = raw_search_text(event.content)
+    excerpt = _truncate(text, per_snippet_chars)
+    if terms and len(text) > per_snippet_chars > 2:
+        # Keep the original prefix when it is already the best match. Mark
+        # omitted context on either side of an interior match within the cap.
+        part = focused_excerpt(text, terms, per_snippet_chars - 2)
+        if not text.startswith(part):
+            excerpt = "…" + part + ("" if text.endswith(part) else "…")
     return RecallSnippet(
         source_id=event.id,
         timestamp_iso=event.timestamp.isoformat(),
         role_hint=_role_for_raw(event),
-        text=_truncate(raw_search_text(event.content), per_snippet_chars),
+        text=excerpt,
         layer="raw",
     )
 
@@ -232,7 +240,7 @@ def recall_multi_source(
                     break
                 if e.id in raw_ids_in_atoms:
                     continue  # already covered by an accepted atom
-                snippet = _raw_to_snippet(e, per_snippet_chars=per_snippet_chars)
+                snippet = _raw_to_snippet(e, per_snippet_chars=per_snippet_chars, terms=or_tokens)
                 if not snippet.text:
                     continue
                 if consumed + len(snippet.text) > total_chars:
@@ -340,17 +348,17 @@ exposed as a constant so dogfood scripts can reference it."""
 # ---------------------------------------------------------------------------
 
 
-RawPolicy = Literal["fallback", "never", "always"]
+RawPolicy = Literal["fallback", "never", "always", "adaptive"]
 """How raw transcript participates in ``recall_for_prompt``.
 
 Only applies when ``atom_only=False``. ``fallback`` (default): keep raw only when no durable
-(atom / page / episode) candidate exists. ``never`` drops raw always.
+(atom / page) candidate exists. ``never`` drops raw always.
 ``always`` keeps raw mixed in — used by ``memory_search`` when the
 runtime config asks for it. The eval baseline ``recall_multi_source``
 does not use this flag and still tops up to ``limit``.
 """
 
-_DURABLE_LAYERS = frozenset({"atom", "page_headline", "episode"})
+_DURABLE_LAYERS = frozenset({"atom", "page_headline"})
 
 
 def recall_for_prompt(
@@ -601,9 +609,13 @@ def _recall_for_prompt_impl(
     # 1. Cache lookup --------------------------------------------------
     # Comparisons embed owner labels in the rendered text. A merge can
     # change the correct label without changing either the route or fact.
+    from octop_memory.pipeline.recall.adaptive import allocate, intent_for
+
+    intent = intent_for(parsed) if raw_policy == "adaptive" and not atom_only else None
     typed_cache = (
         cache
         if isinstance(cache, RecallCache)
+        and intent is None
         and prompt_evidence is None
         and memory.vector_index is None
         and not decision.topic_ids
@@ -691,7 +703,7 @@ def _recall_for_prompt_impl(
     sources = tuple(
         s
         for s in decision.sources
-        if (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
+        if s != "episode" and (not atom_only or s in {"atom", "vector"}) and (s != "raw" or raw_policy != "never")
     )
 
     if not sources:
@@ -716,7 +728,8 @@ def _recall_for_prompt_impl(
         gather_candidates,
         memory,
         parsed,
-        per_source_limit=max(limit * 4, 10),
+        per_source_limit=max(limit * (12 if intent else 4), 10),
+        intent=intent,
         sw=sw,
         entity_anchor_ids=decision.resolved_entity_ids,
         topic_ids=decision.topic_ids,
@@ -796,7 +809,7 @@ def _recall_for_prompt_impl(
         candidates,
         thread_id=thread_id,
         session_id=session_id,
-        raw_policy=raw_policy,
+        raw_policy="always" if intent else raw_policy,
     )
     # 6. Rerank --------------------------------------------------------
     use_weights = weights or DEFAULT_WEIGHTS
@@ -848,17 +861,21 @@ def _recall_for_prompt_impl(
         if atom_only and len(decision.labels) > 1 and re.fullmatch(r"[\w. -]{1,64}", name)
     }
     budget = make_budget_state(total_tokens=total_budget_tokens or DEFAULT_TOTAL_TOKENS)
-    selected = select_for_prompt(
-        ranked,
-        cap=per_entity_cap,
-        limit=limit,
-        threshold=suppress_threshold,
-        budget=budget,
-        origins=origins,
-        labels=labels,
-        prefer_independent=hybrid,
-        named_owners=decision.resolved_entity_ids,
-        prior_ids=prior_ids,
+    selected = (
+        allocate(ranked, intent, limit=limit, budget=budget, entity_cap=per_entity_cap, threshold=suppress_threshold)
+        if intent
+        else select_for_prompt(
+            ranked,
+            cap=per_entity_cap,
+            limit=limit,
+            threshold=suppress_threshold,
+            budget=budget,
+            origins=origins,
+            labels=labels,
+            prefer_independent=hybrid,
+            named_owners=decision.resolved_entity_ids,
+            prior_ids=prior_ids,
+        )
     )
     if (
         terms
@@ -1026,7 +1043,9 @@ def _recall_for_prompt_impl(
             continue
         if external and not public_fact(text, query=parsed.text):
             continue
-        layer: RecallLayer = "page" if c.layer == "page_headline" else "atom" if c.layer == "atom" else "raw"
+        if c.layer == "episode":
+            continue
+        layer: RecallLayer = "page" if c.layer == "page_headline" else c.layer
         accepted.append(
             RecallSnippet(
                 source_id=c.entity_id if layer == "page" and c.entity_id else c.source_id,
@@ -1096,7 +1115,7 @@ def _filter_prompt_raw(
     """Tighten raw for prompt inject: last-resort only, never this session.
 
     ``fallback`` (default) drops every raw candidate once any durable
-    atom / page / episode hit exists — do not top up to ``limit``.
+    atom / page hit exists — do not top up to ``limit``.
     ``never`` drops raw always. ``always`` keeps the mix.
 
     Regardless of policy, raw whose ``session_id`` or ``thread_id``

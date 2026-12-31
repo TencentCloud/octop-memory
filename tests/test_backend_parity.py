@@ -1290,7 +1290,538 @@ def _make_digest(**overrides: Any) -> DigestRecord:
 # ---------------------------------------------------------------------------
 
 
+class TestAdaptiveSearch:
+    @pytest.mark.parametrize(
+        ("tail", "answer", "query"),
+        [
+            ("温室灌溉配置状态是启用。", "阀门是红色。", "温室灌溉配置是什么状态，阀门颜色现在如何？"),
+            (
+                "Greenhouse irrigation is enabled. What color is the valve?",
+                "The valve color is red.",
+                'Is "greenhouse irrigation" enabled? What color is the valve?',
+            ),
+            (
+                "Greenhouse irrigation is enabled.",
+                "The valve is red.",
+                'What is the "greenhouse irrigation" configuration management deployment verification progress? '
+                "What color is the valve?",
+            ),
+        ],
+    )
+    def test_window_leaves_room_for_a_short_second_question(
+        self, backend: Any, tail: str, answer: str, query: str
+    ) -> None:
+        from octop_memory import MemoryService
+
+        backend.save_raw_batch(
+            [_make_raw(id="status", content="overview\n" * 300 + tail), _make_raw(id="color", content=answer)]
+        )
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        hits = service.search(query)["hits"]
+        assert {h["source_id"] for h in hits} == {"status", "color"}
+        assert any(answer in h["snippet"] for h in hits)
+
+    def test_adaptive_window_survives_supplemental_timeout(self, backend: Any) -> None:
+        from unittest.mock import patch
+
+        from octop_memory import MemoryService
+
+        backend.save_raw(_make_raw(content="overview\n" * 300 + "Greenhouse irrigation is enabled."))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        with patch.object(memory, "search_raw", side_effect=TimeoutError) as lookup:
+            result = service.search('Is "greenhouse irrigation" enabled? What color is the valve?')
+            assert lookup.call_count == 1
+            assert "timed out" in result["warning"]
+            [hit] = result["hits"]
+            assert "Greenhouse irrigation is enabled." in hit["snippet"]
+
+    def test_adaptive_supplement_is_bounded_and_skips_complete_lookups(self, backend: Any) -> None:
+        from unittest.mock import patch
+
+        from octop_memory import MemoryService
+
+        backend.save_raw(_make_raw(content="overview\n" * 300 + "Greenhouse irrigation is enabled."))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        with patch.object(memory, "search_raw", wraps=memory.search_raw) as lookup:
+            assert service.search("greenhouse")["hits"]
+            lookup.assert_not_called()
+            service.search('Is "greenhouse irrigation" enabled? What color is the steel valve for the outdoor pump?')
+            probes = [c.args[0] for c in lookup.call_args_list]
+            assert 0 < len(probes) <= 4
+            assert len(probes) == len(set(probes))
+            assert {"greenhouse", "irrigation", "enabled"}.isdisjoint(probes)
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_window_and_short_event_answer_both_questions(self, backend: Any, reverse: bool) -> None:
+        from octop_memory import MemoryService
+
+        events = [
+            _make_raw(id="status", content="概况。" * 500 + "温室灌溉配置已经启用"),
+            _make_raw(id="color", content="阀门颜色是红色"),
+        ]
+        backend.save_raw_batch(events[::-1] if reverse else events)
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        query = "阀门是什么颜色，温室灌溉配置是什么状态？" if reverse else "温室灌溉配置是什么状态，阀门是什么颜色？"
+        hits = service.search(query, max_results=5, session_id="new", thread_id="new")["hits"]
+        assert len(hits) == 2
+        snippets = {h["source_id"]: h["snippet"] for h in hits}
+        # Harness previews only the first 200 characters of each result.
+        assert "已经启用" in snippets["status"][:200]
+        assert "红色" in snippets["color"][:200]
+        [only] = service.search(query, max_results=1, session_id="new", thread_id="new")["hits"]
+        assert only["source_id"] in snippets
+
+    @pytest.mark.parametrize("long_second", [False, True])
+    def test_quoted_window_keeps_its_passage_and_another_event(self, backend: Any, long_second: bool) -> None:
+        from octop_memory import MemoryService
+
+        # Both probes can match the first event. Its early mention of the valve
+        # must neither take a second slot nor replace the quoted passage.
+        first = "Valve checklist\n" + "overview\n" * 400 + "Greenhouse irrigation is enabled."
+        second = ("maintenance\n" * 200 if long_second else "") + "The valve color is red."
+        backend.save_raw_batch([_make_raw(id="status", content=first), _make_raw(id="color", content=second)])
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        query = 'What is the "greenhouse irrigation" status? What color is the valve?'
+        hits = service.search(query, max_results=5)["hits"]
+        assert len(hits) == 2
+        snippets = {h["source_id"]: h["snippet"] for h in hits}
+        assert "Greenhouse irrigation is enabled." in snippets["status"][:200]
+        assert "The valve color is red." in snippets["color"][:200]
+
+    def test_supplemental_raw_respects_owner_session_and_withdrawal(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        memory = Memory(namespace=backend._ns, backend=backend)
+        memory.add_entity(_make_entity(canonical_name="Fjord", aliases=[]))
+        color = _make_raw(id="color", content="The Fjord valve color is red.")
+        backend.save_raw_batch(
+            [
+                _make_raw(id="status", content="overview\n" * 400 + "Fjord greenhouse irrigation is enabled."),
+                _make_raw(id="other", content="The Beacon valve color is blue."),
+                _make_raw(id="thread", thread_id="current", content="The Fjord valve color is purple."),
+                _make_raw(id="session", session_id="active", content="The Fjord valve color is green."),
+                _make_raw(id="redacted", payload={"content_redacted": True}, content="The Fjord valve color is pink."),
+                color,
+            ]
+        )
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+
+        def sources() -> set[str]:
+            query = "What is the greenhouse irrigation status for Fjord, and what color is the valve?"
+            hits = service.search(query, thread_id="current", session_id="active")["hits"]
+            return {h["source_id"] for h in hits}
+
+        assert sources() == {"status", "color"}
+        backend.save_raw(
+            _make_raw(
+                id="withdraw",
+                session_id="active",
+                timestamp=color.timestamp + timedelta(seconds=5),
+                content="Please forget that " + color.content,
+            )
+        )
+        assert sources() == {"status"}
+
+    def test_flexible_slots_reward_new_terms_over_a_repeated_label(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        for index, filler in enumerate(("status", "permissions", "links", "reviews", "threads")):
+            backend.save_raw(_make_raw(id=f"note{index}", content=f"cobalt settings panel {filler}"))
+        for index, topic in enumerate(("budget", "schedule", "revision", "owner")):
+            backend.save_atom(
+                _make_atom(
+                    id=f"fact{index}",
+                    entity_id=f"team{index}",
+                    assertion=f"cobalt {topic}",
+                    search_terms=["cobalt", topic],
+                )
+            )
+        service = MemoryService(
+            Memory(namespace=backend._ns, backend=backend), config={"recall": {"raw_policy": "adaptive"}}
+        )
+        hits = service.search('Which "cobalt" settings panel shows budget, schedule, revision and owner?')["hits"]
+        assert len(hits) == 5
+        assert hits[0]["layer"] == "raw"
+        assert sum(h["layer"] == "atom" for h in hits) >= 3
+
+    def test_adaptive_withdrawal_hides_raw_and_keeps_diary(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.application.runtime import _NotFoundError
+
+        old = _make_raw(content="My cobalt interview was exciting.")
+        backend.save_raw(old)
+        backend.save_episode(_make_episode(summary=old.content, verbatim_quote=old.content))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        q = "How did I feel after the cobalt interview?"
+        [first] = service.search(q, session_id="new")["hits"]
+        assert first["layer"] == "raw" and first["source_id"] == old.id
+        assert old.content in service.get(first["path"])["excerpt"]
+        assert not service.search(q, session_id=old.session_id, thread_id="new")["hits"]
+        assert not service.search(q, thread_id=old.thread_id, session_id="new")["hits"]
+        assert not service.search(q, corpus="evidence", thread_id=old.thread_id)["hits"]
+        backend.save_raw(
+            _make_raw(
+                id="control",
+                session_id="new",
+                timestamp=old.timestamp + timedelta(seconds=5),
+                content="Please forget that " + old.content,
+            )
+        )
+        assert not service.search(q, session_id="new")["hits"]
+        with pytest.raises(_NotFoundError):
+            service.get(first["path"])
+        assert len(memory.list_episodes(limit=10)) == 1
+
+    def test_adaptive_screen_title_and_control_share_one_slot(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.domain.raw_search import WINDOW_CHARS
+
+        title = "RootWebArea Workspace"
+        content = title + "\n[1] heading Dashboard\n" + ("[2] link Status\n" * 250) + "[5] button CobaltPanel Options"
+        backend.save_raw(_make_raw(id="page", content=content))
+        svc = MemoryService(
+            Memory(namespace=backend._ns, backend=backend), config={"recall": {"raw_policy": "adaptive"}}
+        )
+        [hit] = svc.search('Which button opens "CobaltPanel Options"?')["hits"]
+        assert hit["layer"] == "raw" and hit["source_id"] == "page"
+        assert title + "\n…\n" in hit["snippet"] and "CobaltPanel Options" in hit["snippet"]
+        assert len(hit["snippet"]) <= WINDOW_CHARS
+        assert not svc.search("CobaltPanel", thread_id="thr-1")["hits"]
+        assert backend.get_raw("page").content == content
+
+    def test_adaptive_privacy_and_missing_index_cannot_bypass_source_policy(self, backend: Any) -> None:
+        from unittest.mock import patch
+
+        from octop_memory import MemoryService
+
+        backend.save_raw(_make_raw(content="test " * 500 + "cobalt interview"))
+        backend.save_episode(_make_episode(summary="cobalt interview"))
+        mem = Memory(namespace=backend._ns, backend=backend)
+        q = "How did I feel after my cobalt interview?"
+        for restriction in (
+            {"privacy": {"store_raw_content": False}},
+            {"recall": {"raw_policy": "adaptive", "host_files_policy": "only"}},
+        ):
+            service = MemoryService(mem, config={"recall": {"raw_policy": "adaptive"}, **restriction})
+            assert not service.search(q)["hits"]
+            assert not service.search(q, corpus="evidence")["hits"]
+        service = MemoryService(mem, config={"recall": {"raw_policy": "adaptive"}})
+        with patch.object(mem, "raw_search_index_ready", return_value=False):
+            result = service.search(q)
+            assert result["warning"] and not result["hits"]
+
+    def test_adaptive_host_fills_free_space_only(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.application.host_files import HostFileHit
+
+        class Files:
+            def search(self, query: str, *, limit: int):
+                return [
+                    HostFileHit("one.md", "x" * 6000, 1),
+                    HostFileHit("two.md", "cobalt panel with amber", 1),
+                    HostFileHit("three.md", "different cobalt document", 1),
+                ]
+
+        backend.save_raw(_make_raw(content="cobalt panel with amber"))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        svc = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}}, host_files=Files())
+        hits = svc.search("cobalt menu")["hits"]
+        assert [h["layer"] for h in hits] == ["raw", "host_file"]
+        assert hits[1]["path"] == "three.md"
+        assert svc.search("cobalt menu", max_results=1)["hits"] == hits[:1]
+
+    def test_adaptive_time_only_question_does_not_open_diary(self, backend: Any) -> None:
+        from unittest.mock import patch
+
+        from octop_memory.pipeline.recall import recall_for_prompt
+
+        backend.save_raw(_make_raw())
+        backend.save_episode(_make_episode(id="yesterday", occurred_at=datetime(2026, 5, 1, 12, tzinfo=UTC)))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        with patch.object(memory, "list_episodes") as recent:
+            result = recall_for_prompt(
+                memory,
+                "What happened to me yesterday?",
+                atom_only=False,
+                raw_policy="adaptive",
+                now=datetime(2026, 5, 2, 12, tzinfo=UTC),
+            )
+            assert not result.snippets
+            recent.assert_not_called()
+
+    def test_adaptive_lends_unused_slots_and_obeys_small_budget(self, backend: Any) -> None:
+        from octop_memory.pipeline.recall import recall_for_prompt
+        from octop_memory.pipeline.recall.budget import estimate_tokens
+
+        for i, label in enumerate(("amber", "violet", "green", "rust", "peach", "red")):
+            backend.save_atom(
+                _make_atom(id=f"x{i}", entity_id=f"project{i}", assertion=f"cobalt {label}", search_terms=["cobalt"])
+            )
+        memory = Memory(namespace=backend._ns, backend=backend)
+
+        def search(budget: int):
+            return recall_for_prompt(
+                memory,
+                'Which exact menu "cobalt" was used last time?',
+                atom_only=False,
+                raw_policy="adaptive",
+                limit=5,
+                total_budget_tokens=budget,
+            ).snippets
+
+        assert len(search(1500)) == 5
+        assert 0 < sum(estimate_tokens(s.text) for s in search(10)) <= 7
+        assert not search(1)
+
+    def test_adaptive_overview_has_readable_page(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        backend.save_entity(_make_entity())
+        backend.upsert_entity_page(_make_page(dirty=False))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        svc = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        first = svc.search("Octop Memory overview")["hits"][0]
+        assert first["layer"] == "page" and first["path"] == "page/ent-1.md"
+        assert svc.get(first["path"])["metadata"]["entity_id"] == "ent-1"
+
+    def test_detail_competes_with_five_atoms_from_same_source(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.pipeline.recall.budget import estimate_tokens
+
+        page = "header row\n" * 300 + "cobalt panel: amber, violet, indigo"
+        backend.save_raw(_make_raw(content=page))
+        for i, name in enumerate(("cache", "version", "language", "storage", "timeout")):
+            backend.save_atom(
+                _make_atom(id=f"a{i}", entity_id=f"e{i}", assertion=f"cobalt {name}", search_terms=["cobalt"])
+            )
+        memory = Memory(namespace=backend._ns, backend=backend)
+        svc = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        query = 'Which labels were in the "cobalt panel"?'
+        baseline = MemoryService(memory).search(query)["hits"]
+        assert len(baseline) == 5 and all(h["layer"] == "atom" for h in baseline)
+        hits = svc.search(query)["hits"]
+        assert len(hits) == 5 and hits[0]["layer"] == "raw"
+        assert "amber, violet, indigo" in hits[0]["snippet"]
+        assert sum(estimate_tokens(h["snippet"]) for h in hits) <= 1050
+        assert all(h["layer"] == "atom" for h in hits[1:])
+        assert svc.search(query, max_results=1)["hits"] == hits[:1]
+        assert all(h["layer"] != "raw" for h in svc.search(query, thread_id="thr-1")["hits"])
+        assert all(h.layer == "atom" for h in svc.recall(query).snippets)
+        assert all(
+            h["layer"] == "atom"
+            for h in MemoryService(memory, config={"recall": {"raw_policy": "never"}}).search(query)["hits"]
+        )
+
+    def test_episode_paths_do_not_resolve_to_diary_entries(self, backend: Any) -> None:
+        from unittest.mock import patch
+
+        from octop_memory import MemoryService
+        from octop_memory.application.runtime import _HostFileUnavailableError
+
+        backend.save_raw(_make_raw())
+        backend.save_episode(_make_episode())
+        memory = Memory(namespace=backend._ns, backend=backend)
+        # As in other policies, a relative Markdown path requires a host file index.
+        with patch.object(memory, "get_episode") as read:
+            for policy in ("fallback", "always", "never", "adaptive"):
+                svc = MemoryService(memory, config={"recall": {"raw_policy": policy}})
+                with pytest.raises(_HostFileUnavailableError):
+                    svc.get("episode/ep-1.md")
+            read.assert_not_called()
+
+    def test_adaptive_personal_query_honors_raw_exclusion(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.domain.retention import MANUAL_DOCUMENTS_RECALL_KEY
+
+        raw = _make_raw(content="My cobalt interview went well.")
+        backend.save_raw(raw)
+        backend.save_episode(_make_episode(summary="user felt relieved after the cobalt interview"))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        svc = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        q = "How did I feel after the cobalt interview?"
+        [hit] = svc.search(q, session_id="new")["hits"]
+        assert hit["layer"] == "raw" and hit["snippet"] == raw.content
+        assert not svc.recall(q).snippets
+        memory.set_meta(MANUAL_DOCUMENTS_RECALL_KEY, json.dumps({"demoted_raw_ids": [raw.id]}))
+        assert not svc.search(q)["hits"]
+
+    def test_content_dedup_and_loan(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        text = "cobalt panel contains amber"
+        backend.save_raw(_make_raw(content=text))
+        backend.save_atom(_make_atom(assertion=text, search_terms=["cobalt"]))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        svc = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        assert [h["layer"] for h in svc.search("cobalt panel menu")["hits"]] == ["raw"]
+        assert [h["layer"] for h in svc.search("cobalt")["hits"]] == ["atom"]
+        assert not svc.search("xqzyzz")["hits"]
+
+    @pytest.mark.parametrize(
+        ("query", "counts"),
+        [
+            ("What is my preferred language?", (4, 1, 0)),
+            ("我上次执行了什么命令？", (2, 3, 0)),
+            ("How did we ship cobalt last time?", (2, 3, 0)),
+            ("What happened yesterday?", (2, 3, 0)),
+            ("旧项目之前的负责人是谁？", (2, 3, 0)),
+            ("Summarize the project history", (2, 2, 1)),
+        ],
+    )
+    def test_preferred_slots(self, query: str, counts: tuple[int, ...]) -> None:
+        from octop_memory.pipeline.recall.adaptive import intent_for
+        from octop_memory.pipeline.recall.parser import parse_query
+
+        intent = intent_for(parse_query(query))
+        assert tuple(intent.targets.count(k) for k in ("atom", "raw", "page_headline")) == counts
+        assert len(intent.targets) == sum(counts)
+
+    def test_search_never_reads_diary_or_changes_care_input(self, backend: Any) -> None:
+        from unittest.mock import patch
+
+        from octop_memory import MemoryService
+
+        backend.save_raw(_make_raw(content="cobalt manual and deployment notes"))
+        backend.save_episode(_make_episode(summary="cobalt interview and project history"))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        svc = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        since = _now() - timedelta(days=7)
+        before = memory.list_episodes(after=since, limit=200)
+        assert len(before) == 1
+        with (
+            patch.object(memory, "list_episodes") as recent,
+            patch.object(memory, "search_episodes") as search,
+            patch.object(memory, "get_episode") as read,
+        ):
+            for question in (
+                "我最近几次面试情况怎么样？",
+                "你还记得我和老板上次发生的矛盾吗？",
+                "What happened to me yesterday?",
+                "我上周为什么心情不好？",
+                "帮我回忆一下我上次发版之后为什么焦虑？",
+                "How did I feel after the deployment?",
+                "How did I feel after the interview?",
+                "I am building an interview practice app. What features should I add?",
+                "What happened yesterday?",
+                "How did we ship cobalt last time?",
+                "上次蓝莓项目是怎么发布的",
+                "我上次的面试记录保存在哪个路径？",
+                "What was my cobalt interview command?",
+                'Which cobalt menu is named "my mood"?',
+                "Summarize my cobalt project history",
+                "What are the steps for an interview?",
+                "Show me the interview steps",
+                "帮我总结一下旅行项目的进度",
+                "我如何准备面试",
+                "How did I deploy my interview app?",
+                "Tell me about emotions",
+                "告诉我面试的问题",
+                "我老婆叫什么名字？",
+            ):
+                hits = svc.search(question)["hits"]
+                assert all(h["layer"] != "episode" and not h["path"].startswith("episode/") for h in hits)
+                assert not svc.recall(question).snippets
+            recent.assert_not_called()
+            search.assert_not_called()
+            read.assert_not_called()
+        assert memory.list_episodes(after=since, limit=200) == before
+        assert memory.get_episode(before[0].id) == before[0]
+        assert memory.search_episodes("interview") == before
+
+    def test_diary_only_words_do_not_trigger_personal_or_technical_search(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        raw = _make_raw(content="蓝莓公司二轮技术考核时心跳特别快，答错了一题。")
+        backend.save_raw(raw)
+        backend.save_episode(_make_episode(summary="用户面试时很紧张", verbatim_quote=raw.content))
+        memory = Memory(namespace=backend._ns, backend=backend)
+        svc = MemoryService(memory, config={"recall": {"raw_policy": "adaptive"}})
+        for query in ("我上次面试是什么感受？", "我打算做一个面试练习工具，推荐一些功能", "我在面试别人时要注意什么？"):
+            for corpus in ("all", "memory", "evidence"):
+                hits = svc.search(query, corpus=corpus, thread_id="new", session_id="new")["hits"]
+                assert all(
+                    h["layer"] == "raw" and h["source_id"] == raw.id and "面试" not in h["snippet"] for h in hits
+                )
+        assert [ep.id for ep in memory.search_episodes("面试")] == ["ep-1"]
+
+
 class TestRawEventParity:
+    def test_long_raw_window_search_keeps_source_and_policies(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+        from octop_memory.pipeline.recall import recall_multi_source
+
+        image = json.dumps({"type": "image", "base64": "hiddenasset " * 200})
+        page = image + "\n" + "navigation row with common text\n" * 870 + "menu cobaltquartz finalvalue\n"
+        backend.save_raw_batch(
+            [
+                _make_raw(id="page", content=page, event_type="tool_result", payload={"role": "tool"}),
+                _make_raw(id="small", content="a short navigation row"),
+            ]
+        )
+        backend.save_raw(_make_raw(id="other", content="word " * 500 + "更换生产部署方案结束"))
+        windows = backend.search_raw_windows(["cobaltquartz"], limit=5)
+        assert len(windows) == 1 and windows[0][0] == "page" and windows[0][1] > 20000
+        assert backend.search_raw_windows(["small", "hiddenasset"], limit=5) == []
+        assert backend.search_raw_windows(["部署方案"], limit=5)[0][0] == "other"
+        memory = Memory(namespace=backend._ns, backend=backend)
+        service = MemoryService(memory, config={"recall": {"raw_policy": "always"}})
+        [hit] = service.search("navigation cobaltquartz finalvalue", max_results=1)["hits"]
+        assert hit["source_id"] == "page" and "cobaltquartz finalvalue" in hit["snippet"]
+        assert len(hit["snippet"]) <= 900
+        assert "hiddenasset" not in hit["snippet"]
+        assert memory.search_raw("cobaltquartz")[0].content == page
+        assert memory.get_raw("page").content == page
+        snippet = recall_multi_source(memory, "cobaltquartz", sources=("raw",)).snippets[0].text
+        assert "cobaltquartz" in snippet and snippet.startswith("…") and len(snippet) <= 200
+        assert not service.search("cobaltquartz", thread_id="thr-1")["hits"]
+        assert not service.recall("cobaltquartz").snippets
+        assert not MemoryService(memory, config={"recall": {"raw_policy": "never"}}).search("cobaltquartz")["hits"]
+
+    def test_raw_window_phrase_overlap_and_unwindowed_competition(self, backend: Any) -> None:
+        from octop_memory import MemoryService
+
+        page = "z" * 890 + " copper widget active" + " x" * 100
+        backend.save_raw(_make_raw(id="page", content=page))
+        backend.save_raw(_make_raw(id="short", content="copper widget status"))
+        service = MemoryService(Memory(namespace=backend._ns, backend=backend))
+        hits = service.search("Which “copper widget” was active?")["hits"]
+        assert hits[0]["source_id"] == "page"
+        assert "copper widget active" in hits[0]["snippet"]
+        assert {h["source_id"] for h in hits} == {"page", "short"}
+        assert len(hits) == 2
+
+    def test_raw_window_backfill_rollbacks_and_deletion(self, backend: Any) -> None:
+        page = "abc " * 900 + "plumcheck"
+        with pytest.raises(RuntimeError, match="rolled back"), backend.transaction():
+            backend.save_raw(_make_raw(id="discard", content=page))
+            assert backend.search_raw_windows(["plumcheck"], limit=5)
+            raise RuntimeError("rolled back")
+        assert not backend.search_raw_windows(["plumcheck"], limit=5)
+        backend.save_raw(_make_raw(id="kept", content=page))
+        before = backend.search_raw_windows(["plumcheck"], limit=5)
+        assert before
+        # Simulate an archive written by the previous release.
+        if isinstance(backend, SqliteMemoryBackend):
+            with backend._conn:
+                backend._conn.execute(f"DELETE FROM {backend._ns}_raw_windows")
+        else:
+            with backend._cursor() as cur:
+                cur.execute("DELETE FROM raw_windows WHERE namespace=%s", (backend._ns,))
+        assert not backend.search_raw_windows(["plumcheck"], limit=5)
+        assert backend.upgrade_search_index()
+        assert not backend.upgrade_search_index()
+        assert backend.search_raw_windows(["plumcheck"], limit=5) == before
+        assert backend.delete_raw_before(_now() + timedelta(days=1)) == 1
+        assert not backend.search_raw_windows(["plumcheck"], limit=5)
+        backend.save_raw(_make_raw(id="kept", content="unrelated new content"))
+        assert not backend.search_raw_windows(["plumcheck"], limit=5)
+
     def test_round_trip_preserves_every_field(self, backend: Any) -> None:
         event = _make_raw()
         backend.save_raw(event)
@@ -2156,6 +2687,11 @@ class TestMetaParity:
 
 
 class TestEpisodeParity:
+    def test_han_terms_in_a_diary_entry(self, backend: Any) -> None:
+        backend.save_episode(_make_episode(id="hit", summary="用户在蓝莓公司面试后感到开心"))
+        backend.save_episode(_make_episode(id="miss", summary="用户和朋友吃了晚饭"))
+        assert [ep.id for ep in backend.search_episodes("蓝莓公司")] == ["hit"]
+
     def test_round_trip(self, backend: Any) -> None:
         backend.save_episode(_make_episode())
         loaded = backend.get_episode("ep-1")
@@ -2526,6 +3062,8 @@ class TestEntityIdentityAndRecall:
         assert memory.get_atom(project_atom.id).entity_id == project.id
 
     def test_longest_known_name_and_cross_entity_evidence(self, backend: Any) -> None:
+        import gc
+
         from octop_memory import Memory
         from octop_memory.pipeline.recall import recall_for_prompt
 
@@ -2536,6 +3074,10 @@ class TestEntityIdentityAndRecall:
         other, _, _ = memory.create_atom("星河二期的交接材料归档在蓝柜", entity_name="小林", entity_type="Person")
         for i in range(21):
             memory.create_atom(f"巡检批次 {i} 已归档", entity_id=project.id)
+
+        # Collect cycles from earlier fixtures before the timed lookups. Under
+        # coverage a full collection can exceed the 50 ms atom search deadline.
+        gc.collect()
 
         def ids(q: str) -> list[str]:
             return [s.source_id for s in recall_for_prompt(memory, q).snippets]

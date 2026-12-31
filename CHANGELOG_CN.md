@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- [#151](https://github.com/TencentCloud/octop-memory/pull/151) 为显式搜索新增可选的 `recall.raw_policy="adaptive"`，在原有条数和 Token 上限内选择原文片段、事实和页面标题。当长文片段只覆盖部分问题时，可在其他消息中补查缺失的关键词，并按事件 ID 合并结果。Episode 摘要继续供独立的日记和主动关心流程使用。SQLite 和 PostgreSQL 会为长原文建立重叠窗口索引，已有数据库可用 `upgrade_search_index()` 补齐索引。
+
 ## [1.0.10] - 2026-12-30
 
 ### 新增
