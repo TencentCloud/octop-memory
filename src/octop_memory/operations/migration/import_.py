@@ -20,8 +20,8 @@ from __future__ import annotations
 import gzip
 import json
 import sqlite3
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -553,6 +553,21 @@ def import_namespace(
     path = Path(in_path).expanduser()
     legacy: dict[str, datetime] | None = None
 
+    # Catch PostgreSQL duplicates only after the failed row has rolled back.
+    # Standalone writes already do this. An enclosing backend transaction
+    # owns its connection for the entire import and needs a savepoint per row.
+    row_scope: Callable[[], AbstractContextManager[Any]] = nullcontext
+    pg = memory._postgres_backend()
+    if pg is not None and on_conflict != "raise":
+        from psycopg.errors import UniqueViolation
+
+        pg_duplicates: tuple[type[UniqueViolation], ...] = (UniqueViolation,)
+        with pg._conn_lock:
+            if pg._in_transaction:
+                row_scope = pg._conn.transaction
+    else:
+        pg_duplicates = ()
+
     with _open_input(path) as fp:
         records = _iter_records(fp)
         for lineno, table, data in records:
@@ -573,7 +588,14 @@ def import_namespace(
             if table == "raw_events" and legacy is None:
                 legacy = _legacy_controls(path)
             try:
-                applied, skipped = _apply_row(memory, table, data, on_conflict=on_conflict, legacy=legacy)
+                with row_scope():
+                    applied, skipped = _apply_row(memory, table, data, on_conflict=on_conflict, legacy=legacy)
+            except pg_duplicates as exc:
+                # Do not hide a secondary unique constraint or a related write
+                # (e.g. inserting an atom's tree node).
+                if exc.diag.table_name != table or exc.diag.constraint_name != f"{table}_pkey":
+                    raise
+                applied, skipped = False, True
             except ValueError as exc:
                 summary.errors.append(f"line {lineno}: {exc}")
                 continue
