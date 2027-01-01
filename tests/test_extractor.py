@@ -230,6 +230,95 @@ class TestRetry:
         assert result.failure_reason is not None
 
 
+@pytest.mark.parametrize(
+    ("bad", "field"),
+    [
+        ({"subject": {"name": "Project X", "entity_type": "Project", "role": "owner"}}, "subject.role"),
+        ({"recommended_action": "untrusted-secret"}, "recommended_action"),
+        ({"recommended_action": None}, "recommended_action"),
+    ],
+)
+def test_invalid_field_retries_from_evidence_once(bad: dict[str, object], field: str) -> None:
+    responses = iter(["bad", "good"])
+    client = MockLLMClient(
+        key_fn=lambda _: next(responses),
+        responses={"bad": _candidate_payload(**bad), "good": _candidate_payload(recommended_action="needs_review")},
+    )
+    result = CandidateExtractor(llm=client).extract([_make_event("raw-1", "decided to use Augment first, NOT replace")])
+    assert result.failure_reason is None and result.llm_calls == len(client.calls) == 2
+    assert any(field in warning for warning in result.warnings)
+    retry = client.calls[1].prompt
+    assert client.calls[0].prompt in retry and field in retry[len(client.calls[0].prompt) :]
+    assert "untrusted-secret" not in retry and "not valid JSON" not in retry
+    [candidate] = result.candidates
+    assert not candidate.subject_is_owner
+    assert candidate.payload["model_deferred"] is True
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _candidate_payload(recommended_action="store"),
+        _candidate_payload(source_refs=["unknown"]),
+        '{"candidates":[]}',
+        '{"candidates":[{"retention":"private"}]}',
+        "broken",
+    ],
+    ids=["invalid-again", "fabricated-ref", "empty", "private", "bad-json"],
+)
+def test_field_retry_requires_a_valid_candidate_and_never_loops(reply: str) -> None:
+    responses = iter(["bad", "retry"])
+    client = MockLLMClient(
+        key_fn=lambda _: next(responses),
+        responses={"bad": _candidate_payload(recommended_action="store"), "retry": reply},
+    )
+    result = CandidateExtractor(llm=client, max_retries=4).extract([_make_event("raw-1", "x")])
+    assert not result.candidates and result.failure_reason and result.llm_calls == len(client.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"subject": {"name": "Riley", "entity_type": "User", "role": "participant"}},
+        {"subject": {"name": "Riley", "entity_type": "Person", "role": "admin"}},
+        {"subject": {"name": "Atlas", "entity_type": "Project", "role": "owner"}, "source_refs": ["fabricated"]},
+        {"recommended_action": "store", "quote_event_id": "fabricated"},
+        {"recommended_action": "store", "retention": "unknown"},
+    ],
+)
+def test_field_retry_never_repairs_bad_identity_evidence_or_retention(invalid: dict[str, object]) -> None:
+    client = MockLLMClient(default_response=_candidate_payload(**invalid))
+    result = CandidateExtractor(llm=client).extract([_make_event("raw-1", "x")])
+    assert result.failure_reason and not result.candidates and result.llm_calls == len(client.calls) == 1
+
+
+def test_field_retry_respects_disabled_retries_and_preserves_valid_siblings() -> None:
+    bad = _candidate_payload(recommended_action="store")
+    events = [_make_event("raw-1", "x")]
+    result = CandidateExtractor(llm=MockLLMClient(default_response=bad), max_retries=0).extract(events)
+    assert result.failure_reason and result.llm_calls == 1
+    both = json.loads(bad)["candidates"] + json.loads(_candidate_payload())["candidates"]
+    mixed = MockLLMClient(default_response=json.dumps({"candidates": both}))
+    result = CandidateExtractor(llm=mixed).extract(events)
+    assert result.failure_reason is None and len(result.candidates) == result.llm_calls == 1
+
+
+@pytest.mark.parametrize("length_first", [True, False])
+def test_field_retry_cannot_multiply_growth_or_split(length_first: bool) -> None:
+    class Client:
+        calls = 0
+
+        def call_llm(self, prompt: str, **options: object) -> str:
+            self.calls += 1
+            if (self.calls == 1) == length_first:
+                raise LLMOutputLimitError()
+            return _candidate_payload(recommended_action="store")
+
+    result = CandidateExtractor(llm=Client()).extract([_make_event("raw-1", "x" * 1000)])
+    assert result.failure_reason and result.llm_calls == 2
+    assert not any("split 1 event" in warning for warning in result.warnings)
+
+
 # ---------------------------------------------------------------------------
 # LLM unavailability
 # ---------------------------------------------------------------------------
@@ -309,27 +398,21 @@ class TestCapWarningPassthrough:
         assert "99" in result.cap_warning
 
 
-# ---------------------------------------------------------------------------
-# Anti-dilution warnings propagate
-# ---------------------------------------------------------------------------
-
-
-class TestAntiDilutionPropagation:
-    def test_paraphrased_high_importance_warns(self) -> None:
-        events = [_make_event("raw-1", "decided to use Augment, NOT replace")]
-        # LLM paraphrased the assertion; should warn but still emit.
-        payload = _candidate_payload(
-            importance="high",
-            assertion="decided to use Augment mode",  # lost negation + paraphrased
-            verbatim_quote="decided to use Augment, NOT replace",
+def test_model_deferral_is_preserved_without_reprompting() -> None:
+    text = "这次周报暂时用英文，下周照旧。"
+    mock = MockLLMClient(
+        default_response=_candidate_payload(
+            assertion="这次周报暂时用英文",
+            verbatim_quote=text,
+            recommended_action="needs_review",
+            promotion_reason="temporary exception",
         )
-        mock = MockLLMClient(default_response=payload)
-        extractor = CandidateExtractor(llm=mock)
-
-        result = extractor.extract(events)
-
-        assert len(result.candidates) == 1
-        assert any("paraphrased" in w or "negation" in w.lower() for w in result.warnings)
+    )
+    result = CandidateExtractor(llm=mock).extract([_make_event("raw-1", text)])
+    assert result.llm_calls == 1 and not result.warnings
+    (candidate,) = result.candidates
+    assert candidate.payload["model_deferred"] is True
+    assert candidate.promotion_reason == "temporary exception"
 
 
 # ---------------------------------------------------------------------------
@@ -605,3 +688,56 @@ def test_budget_growth_shares_json_repair_allowance() -> None:
 
     result = CandidateExtractor(llm=Client(), max_retries=1).extract([_make_event("e", "short")])
     assert result.llm_calls == 2 and "parse failed" in (result.failure_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("speaker", "is_owner"),
+    [
+        ({"name": "Riley", "entity_type": "Person"}, False),
+        ({"name": "RILEY", "entity_type": "Person", "role": "participant"}, False),
+        ({"name": "Riley", "entity_type": "User"}, True),
+        ({"name": "Riley", "entity_type": "Person", "role": "owner"}, True),
+        ({"name": "Another", "entity_type": "Person"}, True),
+        ({"name": "Riley"}, True),
+        ("Riley", True),
+        (None, True),
+    ],
+)
+def test_named_transcript_speaker_corrects_legacy_user_role(speaker: object, is_owner: bool) -> None:
+    event = _make_event("raw-1", "Riley: I am a bus driver.")
+    if speaker is not None:
+        event.payload["speaker"] = speaker
+    client = MockLLMClient(
+        default_response=_candidate_payload(
+            subject={"name": "Riley", "entity_type": "User"},
+            verbatim_quote="I am a bus driver.",
+            assertion="Riley is a bus driver.",
+        )
+    )
+    item = CandidateExtractor(llm=client).extract([event]).candidates[0]
+    assert item.subject_entity_type == "Person" and item.subject_is_owner is is_owner
+    assert item.subject_name == "Riley" and item.target_entity_id is None
+
+
+def test_speaker_projection_excludes_private_payload_and_unknown_roles() -> None:
+    from octop_memory.pipeline.extractor import _serialize_events_for_prompt
+
+    event = _make_event("raw-1", "I work at a library.")
+    event.payload = {"speaker": {"name": "Riley", "entity_type": "Person", "id": "private-id"}, "token": "secret"}
+    projected = json.loads(_serialize_events_for_prompt([event]))[0]
+    assert projected["speaker"] == {"name": "Riley", "entity_type": "Person", "role": "participant"}
+    assert "secret" not in str(projected) and "private-id" not in str(projected)
+    for unknown in ("Person", {"entity_type": [], "name": "Riley"}, {"entity_type": "Project", "name": "Riley"}):
+        event.payload["speaker"] = unknown
+        assert "speaker" not in json.loads(_serialize_events_for_prompt([event]))[0]
+
+
+def test_transcript_metadata_cannot_reassign_the_account_or_an_unverified_quote() -> None:
+    event = _make_event("raw-1", "Riley: I am a bus driver.")
+    for subject, quote in [("User", "I am a bus driver."), ("Riley", "I am a pilot.")]:
+        event.payload["speaker"] = {"name": subject, "entity_type": "Person"}
+        client = MockLLMClient(
+            default_response=_candidate_payload(subject={"name": subject, "entity_type": "User"}, verbatim_quote=quote)
+        )
+        candidate = CandidateExtractor(llm=client).extract([event]).candidates[0]
+        assert candidate.subject_entity_type == "Person" and candidate.subject_is_owner

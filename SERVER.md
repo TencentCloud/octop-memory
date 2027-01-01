@@ -46,6 +46,32 @@ GET  /healthz       liveness + space count
 - The CLI and admin API use the service defaults, then the settings in `spaces.<id>`,
   then any explicitly supplied backend and connection settings.
 
+## Server-side extraction
+
+To extract candidate facts from new turns, merge this top-level `llm` section into
+the serving account's configuration. Keep all existing storage and space settings.
+
+```json
+{
+  "llm": {
+    "endpoint": "https://model.example.com/v1",
+    "model": "<your-model>",
+    "api_key_env": "OCTOP_EXTRACTION_API_KEY"
+  }
+}
+```
+
+Use an OpenAI-compatible endpoint approved to process the captured text. Set
+`OCTOP_EXTRACTION_API_KEY` in the service environment and restart the service.
+Keep the model credential on the server. Clients use separate space tokens.
+
+`memory_capture(extract=true)` attempts extraction when new events arrive. Raw
+capture can succeed even if the model fails or finds no durable facts. Use
+`extract=false` for capture only. Check candidates with `memory_candidates` and
+review their evidence before a separate reviewer calls `memory_promote`.
+See [host installation](docs/integrations.md#install-a-host-adapter) and
+[verification](docs/integrations.md#activate-and-verify) for the complete flow.
+
 ## CLI
 
 ```bash

@@ -9,7 +9,10 @@ import re
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from octop_memory.application.config import (
@@ -26,20 +29,41 @@ from octop_memory.application.path_projection import (
     PathRef,
     excerpt_metadata,
     parse_path,
+    raw_event_path,
+    raw_to_path,
     render_atom_md,
     render_page_md,
     render_raw_md,
     slice_lines,
 )
-from octop_memory.domain.retention import is_runtime_error
+from octop_memory.application.short_reply import admit_short_reply, inherited_fields, is_contextual_reply
+from octop_memory.domain.capture import limit_content, protect_delivery
+from octop_memory.domain.disclosure import OMITTED, permitted_prefix
+from octop_memory.domain.retention import (
+    OriginReader,
+    ReplyParentReader,
+    answer_field,
+    citation_controls,
+    eligible_history,
+    eligible_origins,
+    extraction_evidence,
+    instruction_view,
+    is_runtime_error,
+    reply_field_key,
+    speaker_text,
+    stopped_content,
+    withdrawal_receipts,
+    withdrawal_target,
+)
 from octop_memory.pipeline.episode import EpisodeExtractor
 from octop_memory.pipeline.extractor import CandidateExtractor
-from octop_memory.pipeline.page.regenerator import regenerate_dirty
+from octop_memory.pipeline.page.regenerator import eligible_entity_page, regenerate_dirty
 from octop_memory.pipeline.promotion import PromotionWorker
 from octop_memory.pipeline.promotion.llm_hook import ModelEscalationHook
-from octop_memory.pipeline.recall import recall_for_prompt
-from octop_memory.pipeline.recall.cache import RecallCache
-from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS
+from octop_memory.pipeline.recall import recall_with_status
+from octop_memory.pipeline.recall.evidence import PromptEvidencePolicy, search_evidence
+from octop_memory.pipeline.recall.observations import is_observation
+from octop_memory.pipeline.recall.timeout import DEFAULT_TOTAL_BUDGET_MS, TimeoutExceededError, with_deadline
 from octop_memory.ports.llm import LLMClient, NoopLLMClient, OpenAICompatClient
 from octop_memory.ports.llm._protocol import LLMClientError
 from octop_memory.ports.llm.reasoning import configure_reasoning
@@ -124,9 +148,6 @@ class MemoryRuntime:
         # session_id → ids of raw events already fed to the extractor.
         # See _MAX_TRACKED_SESSIONS for why this exists.
         self._extracted_ids: OrderedDict[str, set[str]] = OrderedDict()
-        # Per-runtime recall cache; only consulted when the caller
-        # supplies a thread_id (cache keys are (thread_id, query)).
-        self._recall_cache = RecallCache()
 
     @property
     def llm(self) -> LLMClient:
@@ -243,6 +264,38 @@ class MemoryRuntime:
             "host_files": self._host_files.stats(),
         }
 
+    def prompt_evidence_policy(self) -> PromptEvidencePolicy | None:
+        """Resolve the host's restrictions for an explicit prompt evidence request."""
+        recall = self._recall_cfg()
+        privacy = {**self._privacy_cfg(), "redact_secrets": True}
+        roles = self._capture_cfg()["include_roles"]
+        if (
+            recall["raw_policy"] not in ("always", "fallback")
+            or recall["host_files_policy"] not in ("include", "off")
+            or privacy["store_raw_content"] is not True
+            or not isinstance(roles, (list, tuple))
+        ):
+            return None
+
+        def permits(event: RawEvent) -> bool:
+            # Old imports may predate both the capture policy and redaction.
+            # Screen the complete message before exposing even a short excerpt.
+            role = "user" if event.event_type == "user_message" else "assistant"
+            return (
+                role in roles
+                and not event.payload.get("content_redacted")
+                and _prepare_content(event.content, privacy) == event.content
+                and "[REDACTED]" not in event.content
+                and "[memory] Earlier in this workspace" not in event.content
+                and "## Memory Recall" not in event.content
+            )
+
+        return PromptEvidencePolicy(
+            mode=recall["raw_policy"],
+            min_coverage=_coerce_ratio(recall.get("min_token_coverage")),
+            permits=permits,
+        )
+
     def memory_search(self, params: dict[str, Any], *, active_search: bool = False) -> dict[str, Any]:
         """Run multi-source recall and return ``memory_search``-shaped hits.
 
@@ -250,12 +303,11 @@ class MemoryRuntime:
         our additive ``thread_id`` extension::
 
             { query: string!, maxResults?: int>=1, minScore?: number,
-              corpus?: "memory" | "wiki" | "all" | "sessions",
-              thread_id?: string, atomOnly?: boolean }
+              corpus?: "memory" | "wiki" | "all" | "sessions" | "evidence",
+              thread_id?: string, session_id?: string, atomOnly?: boolean }
 
         ``thread_id`` enables the M4 thread features: co-reference
-        resolution against the active-entity stack ("那个项目怎么样")
-        and the per-thread recall cache. The TS shell passes the
+        resolution against the active-entity stack ("那个项目怎么样"). The TS shell passes the
         session key it received at tool-registration time.
 
         Automatic prefetch sets ``atomOnly=True`` to restrict retrieval to
@@ -268,7 +320,8 @@ class MemoryRuntime:
                 ...
               ],
               total: int,
-              empty_reason: str | null
+              empty_reason: str | null,
+              warning?: str
             }
         """
         query = params.get("query")
@@ -286,12 +339,16 @@ class MemoryRuntime:
         # error — agents will pass it through).
         _ = params.get("minScore")
         corpus = params.get("corpus") or recall_cfg["default_corpus"]
-        if corpus not in {"memory", "wiki", "all", "sessions"}:
+        explicit_evidence = params.get("corpus") == "evidence"
+        if not explicit_evidence and corpus not in {"memory", "wiki", "all", "sessions"}:
             raise ValueError(f"memory_search: unknown corpus {corpus!r}")
         thread_id = params.get("thread_id")
         if thread_id is not None and not isinstance(thread_id, str):
             raise ValueError("memory_search: 'thread_id' must be a string or null")
         thread_id = thread_id or None
+        session_id = params.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            raise ValueError("memory_search: 'session_id' must be a string or null")
         atom_only = params.get("atomOnly", False)
         if not isinstance(atom_only, bool):
             raise ValueError("memory_search: 'atomOnly' must be a boolean")
@@ -301,7 +358,50 @@ class MemoryRuntime:
         host_files_policy = recall_cfg["host_files_policy"]
         raw_policy = recall_cfg["raw_policy"]
 
+        if explicit_evidence:
+            # Only a deliberate tool invocation can access original dialogue.
+            # Never widen automatic injection, a files-only profile or a raw ban.
+            if (
+                atom_only
+                or raw_policy not in {"fallback", "always"}
+                or host_files_policy == "only"
+                or not self._privacy_cfg()["store_raw_content"]
+            ):
+                return {"hits": [], "total": 0, "empty_reason": "raw_disabled"}
+            scope = frozenset(key for key in (thread_id, session_id) if key)
+            try:
+                records = with_deadline(
+                    lambda: search_evidence(
+                        self._memory,
+                        query,
+                        limit=max_results,
+                        scope=scope,
+                        min_coverage=_coerce_ratio(recall_cfg.get("min_token_coverage")),
+                    ),
+                    stage="evidence",
+                    budget_ms=DEFAULT_TOTAL_BUDGET_MS,
+                )
+            except TimeoutExceededError:
+                return {"hits": [], "total": 0, "empty_reason": "timeout"}
+            except SearchIndexUpgradeRequired as exc:
+                return {"hits": [], "total": 0, "empty_reason": str(exc), "warning": str(exc)}
+            hits = [
+                {
+                    "path": raw_to_path(event),
+                    "snippet": snippet,
+                    **_observation_range(event, snippet),
+                    "layer": "raw",
+                    "role_hint": "user" if event.event_type == "user_message" else "assistant",
+                    "occurred_at": event.timestamp.isoformat(),
+                    "source_id": event.id,
+                    "score": None,
+                }
+                for event, snippet in records
+            ]
+            return {"hits": hits, "total": len(hits), "empty_reason": None if hits else "no_matches"}
+
         upgrade_hint = None
+        incomplete = False
 
         # Layer 1: SQLite-backed atom / raw recall. Skipped when
         # the agent explicitly asks for sessions/host files, or when the
@@ -316,15 +416,19 @@ class MemoryRuntime:
             managed = self._memory.managed_embedding
             if managed is not None and (active_search or not atom_only):
                 budget_ms += managed.query_budget_ms
-            result = recall_for_prompt(
+            result, incomplete = recall_with_status(
                 self._memory,
                 query,
                 thread_id=thread_id,
+                session_id=session_id,
                 limit=max_results * 3,
-                cache=self._recall_cache,
+                # Another session or process can edit the same namespace.
+                # Explicit lookups must see the current evidence.
+                cache=None,
                 total_budget_ms=budget_ms,
                 raw_policy=raw_policy,
                 atom_only=atom_only,
+                active_search=active_search,
                 min_token_coverage=_coerce_ratio(recall_cfg.get("min_token_coverage")),
             )
             for snip in result.snippets:
@@ -373,11 +477,18 @@ class MemoryRuntime:
         if len(hits) > max_results:
             hits = hits[:max_results]
 
+        warning = upgrade_hint
+        if incomplete and not atom_only:
+            timeout = (
+                "Memory search timed out. Results may be incomplete. "
+                "Check missing items separately before giving a total or concluding nothing was saved."
+            )
+            warning = f"{upgrade_hint} {timeout}" if upgrade_hint else timeout
         return {
             "hits": hits,
             "total": len(hits),
-            "empty_reason": None if hits else (upgrade_hint or "no_matches"),
-            **({"warning": upgrade_hint} if upgrade_hint else {}),
+            "empty_reason": None if hits else (warning or "no_matches"),
+            **({"warning": warning} if warning else {}),
         }
 
     def memory_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -412,6 +523,16 @@ class MemoryRuntime:
             "metadata": kind_metadata,
             **meta,
         }
+
+    def _withheld_parent(self, event: RawEvent) -> bool:
+        """Skipped user turns must not reappear in an assistant acknowledgement."""
+        body = speaker_text(event.content, event.payload.get("speaker"))
+        return bool(
+            event.payload.get(OMITTED)
+            or permitted_prefix(body) != body
+            or withdrawal_target(body)
+            or stopped_content(event, None, self._memory.get_meta) != event.content
+        )
 
     def capture(self, params: dict[str, Any], *, idempotent: bool = False) -> dict[str, Any]:
         """D52-C: TS ``agent_end`` hook → write raw events into SQLite.
@@ -456,7 +577,11 @@ class MemoryRuntime:
         skipped_runtime_error = 0
 
         events_to_write: list[RawEvent] = []
-        for raw in raw_events:
+        bindings: dict[str, str] = {}
+        withheld: dict[int, list[tuple[str, str]]] = {}
+        suppress_unpaired = False
+        last_admitted = -1
+        for index, raw in enumerate(raw_events):
             if not isinstance(raw, dict):
                 continue
             content = raw.get("content")
@@ -475,25 +600,7 @@ class MemoryRuntime:
                     continue
                 payload["role"] = "tool"
             role = _event_role(event_type, payload)
-            if role not in capture_cfg["include_roles"]:
-                skipped_role += 1
-                continue
-            # Strip reasoning blocks first so subsequent length / echo
-            # checks see the user-visible body, not the model's scratchpad.
             content = _strip_think_tags(content)
-            # D52-C anti-feedback: drop our own injection echoes. Match
-            # the full render markers (recall._render / prompt-section
-            # header), not the bare "[memory]" substring — users do
-            # legitimately type that.
-            if capture_cfg["skip_memory_echo"] and (
-                "## Memory Recall" in content or "[memory] Earlier in this workspace" in content
-            ):
-                skipped_marker += 1
-                continue
-            if _effective_content_chars(content.strip()) < int(capture_cfg["min_message_chars"]):
-                skipped_short += 1
-                continue
-
             timestamp = _parse_iso(raw.get("timestamp_iso")) or datetime.now(UTC)
             event = RawEvent(
                 id=raw.get("id") or _gen_event_id(),
@@ -506,33 +613,116 @@ class MemoryRuntime:
                 content=content,
                 payload=payload,
             )
+            if event_type == "user_message":
+                suppress_unpaired = False
+            if role not in capture_cfg["include_roles"]:
+                if event_type == "user_message" and role == "user":
+                    suppress_unpaired = self._withheld_parent(event)
+                skipped_role += 1
+                continue
+            # D52-C anti-feedback: drop our own injection echoes. Match
+            # the full render markers (recall._render / prompt-section
+            # header), not the bare "[memory]" substring — users do
+            # legitimately type that.
+            if capture_cfg["skip_memory_echo"] and (
+                "## Memory Recall" in content or "[memory] Earlier in this workspace" in content
+            ):
+                skipped_marker += 1
+                continue
+            short = _effective_content_chars(content.strip()) < int(capture_cfg["min_message_chars"])
+            if short and (
+                "min_message_chars" in self._config.capture
+                or event_type != "user_message"
+                or role != "user"
+                or privacy_cfg.get("store_raw_content") is not True
+            ):
+                if event_type == "user_message" and role == "user":
+                    suppress_unpaired = self._withheld_parent(event)
+                skipped_short += 1
+                continue
+
             if is_runtime_error(event):
                 skipped_runtime_error += 1
                 continue
-            event.content = _prepare_content(content, privacy_cfg)
-            event.payload = _prepare_payload(payload, role=role, capture_cfg=capture_cfg, privacy_cfg=privacy_cfg)
+            controls: list[tuple[str, str]] = []
+            if event_type == "user_message" and role == "user":
+                body = speaker_text(content, payload.get("speaker"))
+                prefix = permitted_prefix(body)
+                if prefix != body:
+                    # "Do not remember my password" may also withdraw an
+                    # earlier statement. Derive its opaque address before
+                    # dropping the body, without trusting redacted identities.
+                    safe = _prepare_payload(payload, role=role, capture_cfg=capture_cfg, privacy_cfg=privacy_cfg)
+                    controls = withdrawal_receipts([replace(event, payload=safe)], include_long=False)
+                    limit_content(event, prefix)
+            elif event_type == "assistant_message" and suppress_unpaired:
+                limit_content(event, "")
+            event.payload = _prepare_payload(event.payload, role=role, capture_cfg=capture_cfg, privacy_cfg=privacy_cfg)
+            if event.payload.get("speaker") == {}:
+                # A redaction placeholder cannot identify a speaker.
+                event.content = speaker_text(event.content, payload.get("speaker"))
+            event.content = _prepare_content(event.content, privacy_cfg)
             if privacy_cfg.get("store_raw_content") is False:
                 event.payload["content_redacted"] = True
+            # A skipped item breaks adjacency. Only the first item can look
+            # back to the preceding delivery, never past a rejected message.
+            context: list[RawEvent] = []
+            contextual = (
+                event_type == "user_message"
+                and role == "user"
+                and admit_short_reply(
+                    self._memory,
+                    event,
+                    batch=events_to_write if last_admitted == index - 1 else None,
+                    include_roles=capture_cfg["include_roles"],
+                    visible=lambda text: _prepare_content(text, privacy_cfg) == text,
+                    replay_window=min(200, len(raw_events)) if idempotent else 0,
+                    context=context,
+                )
+            )
+            if short and not contextual:
+                suppress_unpaired = self._withheld_parent(event)
+                skipped_short += 1
+                continue
+            if context and (field := answer_field(event, inherited_fields(context[0], event))):
+                bindings[event.id] = field
+            if controls:
+                withheld[id(event)] = controls
             events_to_write.append(event)
+            last_admitted = index
             if idempotent:
                 # Keep the pre-redaction source key only for the hashed receipt.
                 source_keys.append(payload["octop_event_key"])
 
         accepted = len(events_to_write)
         duplicates = 0
-        if events_to_write and idempotent:
-            if user is None or session_id is None:
-                raise ValueError("idempotent capture requires caller and session")
-            # Compare admitted bodies only under the same redaction settings.
-            policy = ""
-            if privacy_cfg != DEFAULT_PRIVACY_CFG:
-                policy = hashlib.sha256(json.dumps(privacy_cfg, sort_keys=True).encode()).hexdigest()
-            accepted, events_to_write = self._memory.capture_raw_batch(
-                user, session_id, events_to_write, source_keys, policy=policy
-            )
-            duplicates = len(source_keys) - accepted
-        elif events_to_write:
-            self._memory.add_raw_batch(events_to_write)
+        guard_write = bindings or withheld or (events_to_write and not idempotent)
+        with self._memory.backend.transaction() if guard_write else nullcontext():
+            if events_to_write and idempotent:
+                if user is None or session_id is None:
+                    raise ValueError("idempotent capture requires caller and session")
+                # Compare admitted bodies only under the same redaction settings.
+                policy = ""
+                if privacy_cfg != DEFAULT_PRIVACY_CFG:
+                    policy = hashlib.sha256(json.dumps(privacy_cfg, sort_keys=True).encode()).hexdigest()
+                proposed = {event.id: event for event in events_to_write}
+                accepted, events_to_write = self._memory.capture_raw_batch(
+                    user, session_id, events_to_write, source_keys, policy=policy, reply_fields=bindings
+                )
+                duplicates = len(source_keys) - accepted
+                # Replays return the stored instance. A later delivery's
+                # different neighbors cannot assign a new field to it.
+                fresh = {event.id for event in events_to_write if proposed.get(event.id) is event}
+                bindings = {key: value for key, value in bindings.items() if key in fresh}
+            elif events_to_write:
+                protect_delivery(events_to_write, bindings, self._memory.get_meta, self._memory.set_meta)
+                self._memory.add_raw_batch(events_to_write)
+            # The receipt API returns the stored instance on retry, never
+            # the proposed one. A reused key cannot withdraw a new field.
+            if withheld and (updates := [r for e in events_to_write for r in withheld.get(id(e), [])]):
+                self._memory._advance_restrictions(updates)
+            for key, value in bindings.items():
+                self._memory.set_meta(reply_field_key(key), value)
 
         return {
             "accepted": accepted,
@@ -706,7 +896,108 @@ class MemoryRuntime:
             keep_rules=keep_rules,
             skip_rules=skip_rules,
         )
-        result = extractor.extract(new_events, session_id=session_id)
+        # Include preceding turns when identifying an acknowledgement that
+        # arrived after the last incremental cursor. The cursor still advances
+        # over every raw event once extraction succeeds.
+        source = self._memory.backend
+        # A user may have withdrawn a short, exact statement in another
+        # session before the original session was extracted or retried.
+        ids = [event.id for event in new_events if event.event_type in ("user_message", "assistant_message")]
+        # A delayed assistant response may quote a previously processed
+        # statement. The old parent can acquire a withdrawal receipt after
+        # the cursor advances, including from a different session.
+        parents: dict[str, str] = {}
+        if isinstance(source, ReplyParentReader):
+            replies = [event.id for event in new_events if event.event_type == "assistant_message"]
+            if replies:
+                parents = source.reply_parent_ids(replies)
+                ids = list(dict.fromkeys([*ids, *parents.values()]))
+        origins = source.recall_origins(ids) if ids and isinstance(source, OriginReader) else {}
+        hidden = {key for key, ref in origins.items() if ref.withdrawn}
+        eligible = {
+            event.id
+            for event in extraction_evidence(
+                events,
+                hidden_ids=hidden,
+                reply_parents=parents,
+                restricted_parents={key for key, ref in origins.items() if ref.suppress_reply},
+                detached_replies={key for key, ref in origins.items() if ref.detached_reply},
+            )
+        }
+        evidence = [event for event in new_events if event.id in eligible]
+        facts = {event.id: event for event in evidence}
+        for event in new_events:
+            if part := instruction_view(event, origins.get(event.id)):
+                facts[event.id] = part
+
+        # The meaning of an elliptical answer depends on the same question
+        # whether the pair crossed the cursor or arrived in one batch.
+        # Only an older, already processed question is context-only.
+        context: dict[str, str] = {}
+        questions: dict[str, str] = {}
+        if facts:
+            privacy = self._privacy_cfg()
+            roles = self._capture_cfg()["include_roles"]
+            for reply, previous in pairwise(events):
+                if (
+                    reply.id in facts
+                    and reply.id in eligible
+                    and reply.id not in context
+                    and previous.id in eligible
+                    and is_contextual_reply(
+                        previous,
+                        reply,
+                        include_roles=roles,
+                        visible=lambda text: _prepare_content(text, privacy) == text,
+                    )
+                ):
+                    if previous.id not in facts:
+                        if not (incremental and previous.id in seen and eligible_history(source, [previous])):
+                            continue
+                        context[previous.id] = reply.id
+                        facts[previous.id] = previous
+                    questions[reply.id] = previous.id
+        if questions:
+            # Imported raw events may not have gone through capture. Bind
+            # first, then repeat the policy read before either model runs.
+            fields = {
+                answer: field
+                for answer, prompt in questions.items()
+                if (field := answer_field(facts[answer], inherited_fields(facts[prompt], facts[answer])))
+            }
+            if fields:
+                with source.transaction():
+                    for key, value in fields.items():
+                        address = reply_field_key(key)
+                        if self._memory.get_meta(address) is None:
+                            self._memory.set_meta(address, value)
+                _, denied = citation_controls(source, [*fields, *questions.values()])
+                if denied:
+                    for answer, prompt in list(questions.items()):
+                        if prompt in denied or answer in denied:
+                            facts.pop(answer, None)
+                            facts.pop(prompt, None)
+                            del questions[answer]
+                            context.pop(prompt, None)
+                    evidence = [event for event in evidence if event.id in facts]
+        fact_events = [facts[e.id] for e in events if e.id in facts]
+        if questions:
+            result = extractor.extract(fact_events, session_id=session_id, question_ids=questions)
+        else:
+            result = extractor.extract(fact_events, session_id=session_id)
+        if context:
+            result.candidates = [
+                candidate
+                for candidate in result.candidates
+                if candidate.quote_event_id not in context
+                and all(context[key] == candidate.quote_event_id for key in candidate.raw_event_ids if key in context)
+            ]
+        if questions:
+            # Retain both sources even when the model cited only the answer.
+            # The primary human quotation and the cursor are unchanged.
+            for candidate in result.candidates:
+                if (parent_id := questions.get(candidate.quote_event_id)) and parent_id not in candidate.raw_event_ids:
+                    candidate.raw_event_ids.append(parent_id)
         response["warnings"] = result.warnings
         response["cap_warning"] = result.cap_warning
         response["llm_calls"] = result.llm_calls
@@ -722,18 +1013,17 @@ class MemoryRuntime:
         # plain retry could not recover them (#25 review, P1).
         next_seen = seen | {e.id for e in new_events}
         with self._memory.backend.transaction():
-            if result.candidates:
-                self._memory.add_candidates(result.candidates)
+            saved = self._memory.add_candidates(result.candidates) if result.candidates else []
             self._persist_seen_ids(session_id, next_seen, strict=True)
         seen.update(next_seen)
         response["candidates"] = len(result.candidates)
 
-        if promote and result.candidates:
+        if promote and saved:
             worker = PromotionWorker(
                 self._memory,
                 llm_hook=ModelEscalationHook(self._llm) if self._llm_configured else None,
             )
-            promo = worker.promote(result.candidates)
+            promo = worker.promote(saved)
             response["promotion"] = {
                 "promoted": promo.promoted,
                 "merged": promo.merged,
@@ -772,7 +1062,7 @@ class MemoryRuntime:
                     keep_rules=keep_rules,
                     skip_rules=skip_rules,
                 )
-                ep_result = ep_extractor.extract(new_events, session_id=session_id)
+                ep_result = ep_extractor.extract(evidence, session_id=session_id)
                 if ep_result.episodes:
                     self._memory.add_episodes(ep_result.episodes)
                 response["episodes"] = {
@@ -911,8 +1201,12 @@ class MemoryRuntime:
         if ref.kind == "atom":
             assert ref.id is not None
             atom = self._memory.get_atom(ref.id)
-            if atom is None:
+            # Links may have been issued before a retraction. Apply policy
+            # before rendering or slicing, just as for a new search.
+            if atom is None or atom.id not in eligible_origins(self._memory.backend, [atom]):
                 raise _NotFoundError(f"atom {ref.id!r} not found")
+            if atom.search_terms and citation_controls(self._memory.backend, [atom.quote_event_id])[1]:
+                atom = replace(atom, search_terms=[])
             return render_atom_md(atom), {
                 "id": atom.id,
                 "entity_id": atom.entity_id,
@@ -921,7 +1215,7 @@ class MemoryRuntime:
             }
         if ref.kind == "page":
             assert ref.id is not None
-            page = self._memory.get_entity_page(ref.id)
+            page = eligible_entity_page(self._memory, ref.id)
             if page is None:
                 raise _NotFoundError(f"page {ref.id!r} not found")
             return render_page_md(page), {
@@ -932,7 +1226,7 @@ class MemoryRuntime:
         if ref.kind == "raw":
             assert ref.id is not None
             event = self._memory.get_raw(ref.id)
-            if event is None:
+            if event is None or not eligible_history(self._memory.backend, [event]):
                 raise _NotFoundError(f"raw event {ref.id!r} not found")
             return render_raw_md(event), {
                 "id": event.id,
@@ -979,6 +1273,23 @@ class _HostFileUnavailableError(Exception):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _observation_range(event: RawEvent, snippet: str) -> dict[str, Any]:
+    """Locate a page quotation in the actual Markdown returned by memory_get."""
+    if not is_observation(event.content):
+        return {}
+    result: dict[str, Any] = {"evidence_kind": "page_observation"}
+    quote = snippet.strip()
+    if quote:
+        body = render_raw_md(event)
+        offset = body.find(quote)
+        # The image-free search projection can join non-adjacent lines.
+        # Never invent a location when that happens.
+        if offset >= 0:
+            result["from_line"] = len(body[: offset + 1].splitlines())
+            result["lines"] = len(quote.splitlines())
+    return result
 
 
 def _build_llm_client(llm_cfg: dict[str, Any]) -> LLMClient:
@@ -1188,6 +1499,14 @@ def _prepare_payload(
         for key in list(next_payload):
             if _looks_secret_key(key):
                 next_payload.pop(key, None)
+    # The extractor sees speaker metadata separately from message content.
+    # Keep an invalid marker when redacted: absence could imply an owner turn.
+    speaker = next_payload.get("speaker")
+    if isinstance(speaker, dict):
+        safe = {key: speaker[key] for key in ("name", "role", "entity_type") if isinstance(speaker.get(key), str)}
+        if privacy_cfg.get("store_raw_content") is False or _redact_payload_strings(safe, privacy_cfg) != safe:
+            safe = {}
+        next_payload["speaker"] = safe
     return _redact_payload_strings(next_payload, privacy_cfg)
 
 
@@ -1249,22 +1568,14 @@ def _hit_layer(hit: dict[str, Any]) -> str:
 
 
 def _project_snippet_path(snip: Any) -> str:
-    """Project a ``RecallSnippet`` onto a virtual path string.
-
-    M4's :class:`RecallSnippet` only carries ``layer`` + ``source_id`` +
-    ``timestamp_iso``. We use those to build the same path strings as
-    :mod:`path_projection` produces from full rows. For atom snippets the
-    path is ``atom/<source_id>.md``; for raw snippets we synthesize the
-    date from ``timestamp_iso`` (matching :func:`raw_to_path`).
-    """
+    """Project atoms by atom ID, pages by entity ID and events by date and ID."""
     layer = getattr(snip, "layer", "raw")
     source_id = getattr(snip, "source_id", "")
     timestamp_iso = getattr(snip, "timestamp_iso", "")
-    if layer == "atom":
-        return f"atom/{source_id}.md"
-    # The current runtime recall path emits atom/raw snippets.
+    if layer in {"atom", "page"}:
+        return f"{layer}/{source_id}.md"
     date = (timestamp_iso[:_ISO_DATE_LEN]) if len(timestamp_iso) >= _ISO_DATE_LEN else "unknown"
-    return f"raw/{date}/{source_id}.md"
+    return raw_event_path(date, source_id)
 
 
 __all__ = [

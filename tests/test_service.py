@@ -165,6 +165,22 @@ class TestExtract:
         ]
         return ids
 
+    def test_extract_reports_an_inconclusive_entity_lookup(self, memory: Memory) -> None:
+        from octop_memory.ports.llm import MockLLMClient
+
+        memory.create_atom("The First project uses SQLite.", entity_name="First", entity_type="Project")
+        ids = self._seed(memory)
+        payload = json.loads(_extractor_json(ids[0], ids))
+        payload.update(entity_id=None, episodes=[])
+        client = MockLLMClient(default_response=json.dumps(payload))
+        service = MemoryService(memory, llm=client)
+        result = service.extract("s1", regen_pages=False)
+        assert result["promotion"]["promoted"] == 1
+        assert result["promotion"]["llm_calls"] == 1
+        assert result["llm_calls"] == len(client.calls) == 3
+        assert service.extract("s1", regen_pages=False)["llm_calls"] == 0
+        assert len(client.calls) == 3
+
     def test_full_pipeline_with_model(self, memory: Memory) -> None:
         ids = self._seed(memory)
         llm = TierLLM(light=_extractor_json(ids[0], ids), heavy=_REGEN_JSON)

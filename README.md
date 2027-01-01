@@ -34,7 +34,7 @@
 
 ---
 
-**Octop Memory** is a persistent, auditable, portable memory engine for LLM agents. Instead of dumping raw chat history into a black-box vector store, it separates raw evidence (`RawEvent`), reviewable candidates (`Candidate`), canonical facts (`AtomCard`), and conflict-replacement journals (`Journal`) — so your agent remembers preferences and project decisions, updates stale conclusions cleanly, and can always trace back to the original evidence.
+**Octop Memory** is a persistent, auditable, portable memory engine for LLM agents. It separates raw evidence (`RawEvent`), reviewable candidates (`Candidate`), canonical facts (`AtomCard`), and decision records (`Journal`). Agents can recall preferences and project decisions. Reviewers can inspect changes and trace them to available sources.
 
 Start locally with **zero core dependencies** (Python stdlib + SQLite/FTS5), run `octop-memory serve` to share one memory space across coding terminals over **HTTP MCP**, or scale to **PostgreSQL** and model-assisted extraction.
 
@@ -52,7 +52,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 | 🪶 | **Start small, add what you need** | Zero core dependencies: Python's standard library + SQLite/FTS5. Manual storage and lexical recall work out of the box without any LLM. |
 | 🧠 | **Auditable experience governance** | Model-assisted extraction and promotion turn raw events into evidence-backed `AtomCard` facts, with conflict replacement and full `Journal` audit trails. |
 | 🔍 | **Disciplined prompt recall** | Automatic prompt recall injects canonical atoms only (no raw-chat fallback pollution), bounded by ranking, deduplication, and token/time budgets; explicit tools search deeper on demand. |
-| 🧳 | **Bring your memory along** | JSONL export/import and portable `.hmpkg` packages move accumulated memory across supported hosts, including **OpenClaw** and **Hermes**. |
+| 🧳 | **Bring your memory along** | Move memory between supported hosts such as **OpenClaw** and **Hermes**. Check [JSONL and `.hmpkg` compatibility](docs/integrations.md#jsonl-and-portable-migration) before importing protected data. |
 | 💾 | **Local to server storage** | Start with a single SQLite file; scale to PostgreSQL with namespace isolation and bounded connection pools. |
 | 🌳 | **Structured organization** | `AtomCard` facts, `EntityPage` summaries, `Episode` records, and a `root → branch → leaf` memory tree keep context navigable. |
 | 🔖 | **Resume conversations** | Optional LangGraph checkpoints preserve execution state alongside long-term memory on SQLite or PostgreSQL. |
@@ -63,7 +63,7 @@ It powers memory in the [**Octop ecosystem**](https://github.com/TencentCloud/Oc
 
 ## 🚀 Quick start
 
-Current release: **1.0.9**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current release: **1.0.10**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ### Option A: Embed in Python (zero dependencies)
 
@@ -103,28 +103,30 @@ with no LLM, network calls, or credentials. This is explicit user correction, no
 
 <a id="connect-coding-tools-mcp"></a>
 
-### Option B: Share memory across Claude Code / Cursor / Codex (HTTP MCP)
+### Option B – Share an HTTP MCP space across agents
 
-Run a local standalone memory server and issue a scoped token per client:
+**Already have a server?** Go to the [ten-host setup table](docs/integrations.md#install-a-host-adapter). Install the Wally extension on the service and standalone terminal hooks on the client. For a fresh Hermes or OpenClaw installation, include `--url` to use the shared space or omit it for a local store. Switching modes leaves historical data in place.
+
+**Self-hosting with Codex.** Use a Python 3.12+ virtual environment. In the first shell, create a space, issue a dedicated token and keep the server running. To extract candidates automatically, [configure the server model](SERVER.md#server-side-extraction) first.
 
 ```bash
-pip install "octop-memory[server]"
-
+python -m pip install 'octop-memory[server]>=1.0.10'
+octop-memory adapters
 octop-memory space create my-project --backend sqlite
-octop-memory token create --space my-project --name claude-code --scope read,write
+octop-memory token create --space my-project --name codex-laptop --scope read,write
 octop-memory serve --host 127.0.0.1 --port 8790
 ```
 
-For Antigravity search and readback, see the [terminal installer](plugins/harness/README.md#antigravity-mcp).
-
-Then either install automatic recall + turn-capture hooks for **Claude Code, Codex, Cursor, Kiro, or DSH** in one command:
+In a second shell activate the same environment. When `read` waits for input, paste the token shown once in the first shell and press Enter. Issue another token in this space for each additional client.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TencentCloud/octop-memory/main/plugins/harness/install.sh \
-  | sh -s -- --url http://127.0.0.1:8790/mcp/ --token omcp_…
+read -rs OCTOP_MEMORY_TOKEN
+export OCTOP_MEMORY_TOKEN
+octop-memory install codex --url http://127.0.0.1:8790/mcp/
+unset OCTOP_MEMORY_TOKEN
 ```
 
-Or add the Streamable HTTP MCP endpoint directly to any MCP client:
+Restart Codex, check `/hooks` and `/mcp` and [verify capture, extraction, review and recall](docs/integrations.md#activate-and-verify). [Antigravity](plugins/harness/README.md#antigravity-mcp) installs `PreInvocation` recall and `Stop` capture by default on fresh installs. Existing MCP-only registrations retain that mode. Other Streamable HTTP MCP clients can register tools in private settings as below. Automatic memory requires turn callbacks.
 
 ```json
 {
@@ -163,7 +165,8 @@ See the [standalone server guide](SERVER.md) for space management, token rotatio
   )
   ```
   Inject real credentials from deployment configuration. SQLite isolates memory with table prefixes; PostgreSQL uses namespace-first keys in the shared `octop_memory` schema. Within one process, PostgreSQL instances with the same connection settings share a business pool (up to 8 connections) and a checkpoint/maintenance pool (up to 4), independent of agent count. Each pool allows at most 64 queued requests with a 30-second checkout timeout; saturation raises an explicit error. Idle pools can shrink to zero, and closing one instance leaves other instances usable. Budget separately for multiple processes, different connection settings, and the host's own database connections.
-- **Optional semantic Atom recall.** Install the `chroma` extra and configure an OpenAI-compatible embedding endpoint to add semantic Atom recall to SQLite or PostgreSQL. Python, the CLI and the built-in MCP server support this opt-in projection. Query hits are checked against the live relational Atom. See [embedding setup and backfill](docs/integrations.md#atom-embeddings). Python callers can also inject a custom index and provider. The Qdrant adapter has mock-level coverage.
+- **Optional semantic Atom recall.** Install the `chroma` extra and configure an OpenAI-compatible embedding endpoint or a trusted local ONNX encoder to add semantic Atom recall to SQLite or PostgreSQL. Python, the CLI and the built-in MCP server support this opt-in projection. Query hits are checked against the live relational Atom. See [embedding setup and backfill](docs/integrations.md#atom-embeddings). Python callers can also inject a custom index and provider. The Qdrant adapter has mock-level coverage.
+- **Optional local ranking.** Atom-only queries can blend a small amount of full-question context into a focused ONNX query and use a local cross-encoder to reorder eligible facts. Each option costs extra CPU time. Both default to off and reuse existing document vectors. When two views fit one batch, a compatible mean-pooling model processes them together. For a question about a named subject and their contact, automatic recall can follow one explicit link to fill unused slots. It only shows active facts.
 
 </details>
 
@@ -183,6 +186,7 @@ Install `[cli]` (or `[server]` for `serve` / `space` / `token`). Global options 
 octop-memory --db ./demo.sqlite --namespace demo memory store --content "User prefers Python"
 octop-memory --db ./demo.sqlite --namespace demo recall "Python"
 octop-memory --db ./demo.sqlite --namespace demo memory tree
+octop-memory --db ./demo.sqlite --namespace demo entity dream --review-conflicts --limit 20
 octop-memory --help
 ```
 
@@ -208,13 +212,14 @@ Hosts can coordinate PostgreSQL maintenance with `Memory.checkpoint_activity(thr
 
 ## 🔌 External agent adapters
 
-`plugins/<host>/` maps external agent hooks, tools, and configuration to the shared Python runtime or MCP service.
+Choose a [host, install command and memory behavior](docs/integrations.md#install-a-host-adapter) or give the [setup prompt](plugins/harness/AI-SETUP.md) to a local assistant. The unified CLI is available in `octop-memory[cli]>=1.0.10`. Keep using existing commands and settings and check the [upgrade notes](docs/integrations.md#existing-installations-and-upgrades) before updating.
 
 | Integration | Use case | Entry point |
 |---|---|---|
 | Standalone HTTP MCP | Shared memory space across multiple clients/terminals | `octop-memory serve` ([SERVER.md](SERVER.md)) |
-| Terminal client hooks | Claude Code, Codex, Cursor, Kiro, DSH calling an Octop memory MCP | `plugins/harness` (`octop-memory-harness`) |
-| Host plugin | Agent-specific lifecycle and tool interfaces | `plugins/<host>/`; OpenClaw and Hermes implemented |
+| Terminal clients | Codex, Claude Code, Cursor, standalone CodeBuddy CLI, Kiro, DSH and Antigravity | `octop-memory install <host>` or `octop-memory-harness install --terminals <host>` |
+| CodeBuddy and Wally | Recall active Atoms before each turn and request server-side extraction after capture | [CodeBuddy CLI](plugins/harness/README.md#codebuddy-cli) · [Wally Harness and Wally-hosted CodeBuddy](plugins/wally/README.md) |
+| Native plugins | Local storage or a shared HTTP MCP space | [OpenClaw](docs/integrations.md#openclaw) and [Hermes](docs/integrations.md#hermes) |
 | In-process Python | Custom agents / Python applications | `MemoryService.capture_turn()` / `recall()` / `search()` / `get()` / `extract()` |
 | JSON-RPC bridge | Cross-language or separate processes | stdio `octopmemory-bridge` |
 
@@ -236,9 +241,10 @@ src/octop_memory/
 ├── domain/               # Shared alias and time rules
 ├── adapters/             # JSON-RPC bridge, CLI, source-only dashboard
 └── operations/           # Import/export, migration, portable packages
-plugins/                  # External agent adapters (harness, openclaw, hermes)
+plugins/<host>/           # Host manifest, installation and lifecycle adapters
+plugins/harness/          # Shared terminal scripts and compatible standalone installer
 examples/                 # Public API examples
-tests/ / evals/           # Behavior tests / synthetic recall evaluation
+tests/ / evals/           # Behavior tests / local regression fixtures
 docs/agent/               # Project map, ADRs, test matrix, and handoff
 ```
 
@@ -246,9 +252,9 @@ docs/agent/               # Project map, ADRs, test matrix, and handoff
 
 ```text
 Python host → MemoryService ─────────┐
-Hermes → in-process Bridge ──────────┤
-OpenClaw → JSON-RPC bridge ───────────┼→ MemoryRuntime → pipelines → Memory
-MCP clients → octop-memory serve ────┤                  ├→ SQLite / PostgreSQL
+Hermes (local) → Bridge ─────────────┤
+OpenClaw (local) → stdio bridge ─────┼→ MemoryRuntime → pipelines → Memory
+Remote clients → octop-memory serve ─┤                  ├→ SQLite / PostgreSQL
 CLI → application / operations ──────┘                  └→ optional vector index
 ```
 
@@ -259,14 +265,27 @@ RawEvent ──extraction──→ Candidate ──promotion──→ AtomCard �
     └──episode extraction──→ Episode                └──atom_id reference──→ tree leaf
 ```
 
-Candidates do not all require human approval: promotion checks value, evidence, entity resolution, duplicates, and conflicts to promote, merge, drop, or hold items for review. Facts live canonically in `AtomCard`; tree leaves reference atoms without copying facts. Manual `Memory.store()` needs no model and directly creates `RawEvent`/`Candidate`/`AtomCard` plus a leaf reference.
+In this checkout, the v3.1 extractor separates reusable claims and keeps each claim's evidence, conditions and time limits. Promotion can automatically accept a supported new fact or add evidence to a repeat. Uncertain claims and new Codex proposals enter review. Replacing a fact through this workflow requires human approval. See [candidate evidence and conflict review](docs/integrations.md#candidate-evidence).
+
+`AtomCard` stores the fact. Tree leaves point to it. Manual `Memory.store()` needs no model and creates a `RawEvent`, `Candidate`, `AtomCard` and leaf reference.
 
 <details>
 <summary>Governance, recall policy, runtime error filtering, and manual document contracts</summary>
 
-- **Layer boundaries:** Adapters call inward through `application` and `pipeline`/`core`/`storage`. `MemoryService` and `Bridge` share `MemoryRuntime`; pipeline/storage do not depend on adapters, and backend-specific SQL stays in `storage` (the source-only dashboard's direct SQLite access is an existing exception). Hermes currently calls `Bridge` in-process; OpenClaw uses a bridge subprocess. `MemoryService.recall()` also calls the recall pipeline directly.
+- **Layer boundaries:** Adapters call inward through `application` and `pipeline`/`core`/`storage`. `MemoryService` and `Bridge` share `MemoryRuntime`; pipeline/storage do not depend on adapters, and backend-specific SQL stays in `storage` (the source-only dashboard's direct SQLite access is an existing exception). In local mode, Hermes calls `Bridge` in-process and OpenClaw uses a bridge subprocess. In remote mode both use a Python HTTP MCP client. `MemoryService.recall()` also calls the recall pipeline directly.
 - **Atom-only automatic recall:** Automatic prompt recall uses canonical `atom` facts only, including optional vector atom hits. No matching atom means an empty result; raw conversations and page summaries are not injected as fallback. Explicit `MemoryService.search()` / `memory_search` keeps multi-source retrieval and its configurable raw policy. Low-level callers can opt into that behavior with `recall_for_prompt(..., atom_only=False)`; current-session raw remains excluded.
-- **Entity disambiguation and value lookups:** Named queries search the entity and the global topic index. A fact held by another owner can enter the results when its text explicitly names the target; an ambiguous name leaves automatic recall empty. Run `octop-memory entity dream --limit 20` to audit existing atoms in the background and inspect evidence via `octop-memory journal list --action entity_review`. For common value lookups (e.g., phone numbers, attachment limits, log retention periods), lexical recall expands equivalent wording and checks that the fact supplies the requested value; the extractor can also index up to three alternative search phrases while prompts still cite the original assertion.
+- **When a search times out.** Check `warning` even if `MemoryService.search()` returned hits. You can still open their source paths. Search for missing items individually before reporting a total or assuming a record is missing.
+- **Try it locally.** In a checkout of [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23) with dependencies installed, point to this Memory checkout and run `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --interactive`. Enter `/demo` to see two projects, then ask your own questions. Try `/save Cedar | The deployment port is 4711.`, `/edit 1 The deployment port is 4712.` and `/why 1`. Use `/search Cedar` for explicit lookup, `/new` for a separate conversation and `/exit` to discard the temporary database. The Chinese-language trial shows actual evidence without model calls. Add `--harness` if Octop Harness is installed.
+- **Separate people from topics.** Use `memory.create_atom("Prefers tea.", entity_type="Person", entity_name="Sam", is_owner=True, topics=["Drinks", "Travel"])` for the account. Omit `is_owner` for a different Sam. Read `memory.atoms_for_topic("Drinks")` across people. See the [host guide](docs/integrations.md) before upgrading older readers.
+- **Resume a task.** Save decisions under the project topic, for example `service.save("PR #271 requires a canary", topic="Atlas")`. Ask for `Atlas PR 271` or a release such as `Atlas v1.3.4`. Automatic recall checks the identifier in the assertion and distinguishes prereleases. To check the evidence, call `service.search("Atlas #271")`, then pass the returned path to `service.get(path)`. In [octop-memory-eval](https://github.com/Bosheng0422/octop-memory-eval/tree/5572522f51bd0e2490da05f5393bbec76cfd4a23), try the offline replay with `PYTHONPATH=/path/to/octop-memory/src python -m evals.recall.workflow --query "Atlas #271"`.
+- **Stay on the same project.** Save a fact with `service.save("The deployment port is 4019.", topic="Atlas")`. Call `service.recall("Atlas PR #271", thread_id="demo")`, then `service.recall("What is its deployment port?", thread_id="demo")`. Use a separate thread ID for each conversation. For a comparison, the prompt labels each matching fact with the topic you supplied. After comparing two projects, name one before asking about it. Start a question with `Use only this message` to skip new automatic recall for that turn.
+- **Find the original wording.** Try `service.search("Atlas PR #271", thread_id="demo")`. Long raw hits show a passage around the match. An ellipsis marks an omitted end. Use `service.get(hit["path"])` for the source. If a question about a person or event finds nothing, try just the relevant keywords to broaden the search.
+- **Check a total across conversations.** In the interactive trial, enter `/history`, then `/open 1`. Two user reports record actual durations. A third message is an assistant estimate. Explicit search favors distinct evidence and marks the speaker when known. Review missing items before adding values. Memory does not calculate totals.
+- **Entity disambiguation and value lookups:** Named queries search the entity and the global topic index. A fact held by another owner can enter the results when its text explicitly names the target; an ambiguous name leaves automatic recall empty unless the host supplies exactly one matching, verified participant in `context_entity_ids`. Run `octop-memory entity dream --limit 20` to audit existing atoms in the background and inspect evidence via `octop-memory journal list --action entity_review`. For common value lookups (e.g., phone numbers, attachment limits, log retention periods), lexical recall expands equivalent wording and checks that the fact supplies the requested value; the extractor can also index up to three alternative search phrases while prompts still cite the original assertion.
+- **Verifying past dialogue.** To look up a prior recommendation or quotation, a compatible host can explicitly call `MemoryService.search(..., corpus="evidence")`. Pass current thread and session IDs to exclude them. Each untrusted quotation carries its speaker role and source path. Verify previous assistant suggestions in context. See the [integration example](docs/integrations.md#python-hosts).
+- **Prompt relevance.** `MemoryService.recall()` uses topical coverage and combines independent lexical and optional semantic ranks. Relative dates use the timezone of an optional `now`. The default `per_entity_cap=3` limits concentration within the total result budget. Supply a matching snapshot for historical replay.
+- **Archived screens.** If authorized dialogue history contains accessibility snapshots, identify the application and control in an explicit `corpus="evidence"` search. A matching quotation can include a suggested line range. Verify instructions and historical state separately. Automatic recall keeps the same sources.
+- **Withdrawal requests.** A recognized request can exclude earlier evidence for a statement or field. A lasting opt-out also blocks matching new evidence until explicit resumption. Existing archives may still contain the text. Check [recall and withdrawal boundaries](docs/integrations.md#recall-and-withdrawals).
 - **Runtime failure isolation:** Synthetic runtime failures are excluded from automatic capture, extraction, and raw prompt fallback. `octop-harness` / Octop surface model errors as checkpoint task failures; automatic team failure notifications are excluded from capture. Hosts that still create synthetic replies must mark them with `payload.octop_runtime_error=true`; online filtering uses structured provenance only. Agents decide when to call `memory_save`; approvals and manual saves are protected by their provenance, without intent or troubleshooting-value keyword lists. `operations.retention.audit_runtime_errors(memory)` previews eligible records by default; `apply=True` retires only automatic atoms whose evidence is entirely marked as runtime failures, while legacy retry envelopes and mixed/missing evidence remain in review lists.
 - **Manual documents priority (ADR-042):** `MemoryService.reconcile_manual_documents({"USER.md": text, "MEMORY.md": text})` (and the matching Bridge methods) gives owner-edited documents priority. Proven conflicts softly retire the old atom and create a replacement review candidate with original evidence and a journal trail. Pass the session snapshot to `recall(..., manual_context=documents)` to suppress duplicate injection. `save`, extraction, and promotion do not run manual-document comparison synchronously; hosts call `MemoryService.review_new_memory(max_atoms=20)` on a background worker with `manual_documents_provider`. Explicit reconciliation checks up to 100 new facts per call (up to 100,000 document characters). Failed model batches defer and mark uncertain after 3 failures without forcing retirement; full documents are stored as comparison metadata, not indexed atoms.
 

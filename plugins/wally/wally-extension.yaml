@@ -1,0 +1,8 @@
+id: octop-memory-capture
+name: Octop Memory Capture
+version: 0.2.1
+description: Recall approved memory and extract candidates from completed Wally Harness and CodeBuddy turns.
+enabled_by_default: true
+backend:
+  module: backend.py
+  router_factory: build_router

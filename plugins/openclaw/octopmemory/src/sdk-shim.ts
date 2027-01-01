@@ -132,9 +132,24 @@ export interface AnyAgentTool {
   ) => Promise<unknown>;
 }
 
-export interface OpenClawPluginToolContext {
+// OpenClaw 2026.12.24 issues this authority for the active session.
+// Never infer permission from a session key or claimed sender identity.
+export interface MemoryAccessContext {
   agentId?: string;
+  memoryAudience?: { kind: "owner-private" | "conversation"; agentId: string };
+  assertMemoryAudienceCurrent?: () => void;
+  assertInvocationCurrent?: () => void;
+  hookInvocation?: { assertActive(): void; cacheOnly?: boolean };
+  sessionId?: string;
   sessionKey?: string;
+  runId?: string;
+  readOnly?: boolean;
+  turnTainted?: boolean | "unknown";
+  inputProvenance?: { kind?: string };
+  completedTurn?: { sessionId: string; entryId: string };
+}
+
+export interface OpenClawPluginToolContext extends MemoryAccessContext {
   sandboxed?: boolean;
   config?: OpenClawConfig;
   runtimeConfig?: OpenClawConfig;
@@ -226,7 +241,7 @@ export interface OpenClawPluginApi {
   registerCommand?(opts: RegisterChatCommandOptions): void;
 
   // Lifecycle hooks
-  on(eventName: string, handler: (ctx: unknown) => unknown | Promise<unknown>): void;
+  on(eventName: string, handler: (event: unknown, ctx?: MemoryAccessContext) => unknown | Promise<unknown>): void;
 }
 
 export interface PluginEntryDefinition {

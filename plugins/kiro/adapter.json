@@ -1,0 +1,14 @@
+{
+  "id": "kiro",
+  "label": "Kiro",
+  "installer": "terminal",
+  "transport": "http-mcp",
+  "before_turn": "UserPromptSubmit",
+  "after_turn": "Stop",
+  "extraction": "server",
+  "menu": 2,
+  "hooks_dir": "~/.kiro/hooks",
+  "scripts": [
+    "kiro/stop-capture.mjs"
+  ]
+}

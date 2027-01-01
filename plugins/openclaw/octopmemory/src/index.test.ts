@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { OpenClawAdapter } from "./adapter.js";
 import type { BridgeClient } from "./bridge.js";
+import { resolveEffectiveConfig } from "./config.js";
 import pluginEntry from "./index.js";
 import { attachAgentEndHook, flattenMessageContent } from "./index.js";
 import type { OpenClawPluginApi, RegisterMemoryCapabilityOptions } from "./sdk-shim.js";
@@ -92,6 +94,93 @@ const AGENT_END_CTX = {
     { role: "assistant", content: "好的，已记录" },
   ],
 };
+
+describe("OpenClawAdapter", () => {
+  it("keeps the recall, capture and extraction contracts across detached host callbacks", async () => {
+    const cfg = resolveEffectiveConfig({
+      recall: { mode: "hybrid" },
+      llm: { endpoint: "https://api.example.com/v1", model: "small" },
+    });
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const bridge = {
+      async call(method: string, params: Record<string, unknown>) {
+        calls.push({ method, params });
+        if (method === "memory_search") {
+          return {
+            hits: [
+              { layer: "raw", path: "raw/sensitive.md", snippet: "Unreviewed" },
+              { layer: "atom", path: "atom/approved.md", snippet: "Approved" },
+            ],
+          };
+        }
+        return {};
+      },
+    };
+    const { beforeTurn, afterTurn } = new OpenClawAdapter(cfg, async () => bridge);
+    const hits = await beforeTurn({
+      query: "What database?",
+      threadId: "thread-1",
+      availableTools: new Set(),
+      citationsMode: "auto",
+    });
+    assert.deepEqual(hits.map((hit) => hit.snippet), ["Approved"]);
+    await afterTurn({
+      sessionId: "sess-42",
+      threadId: "thread-1",
+      userId: "user-1",
+      messages: [
+        { role: "user", content: "What database?" },
+        { role: "tool", content: "database catalog" },
+        { role: "assistant", content: [{ type: "image" }, { type: "text", text: "PostgreSQL" }] },
+      ],
+    });
+    assert.deepEqual(calls, [
+      {
+        method: "memory_search",
+        params: { query: "What database?", thread_id: "thread-1", atomOnly: true, maxResults: 5, corpus: "all" },
+      },
+      {
+        method: "capture",
+        params: {
+          session_id: "sess-42",
+          thread_id: "thread-1",
+          user: "user-1",
+          host: "openclaw",
+          events: [
+            { event_type: "user_message", content: "What database?", payload: { role: "user" } },
+            { event_type: "tool_result", content: "database catalog", payload: { role: "tool" } },
+            { event_type: "assistant_message", content: "PostgreSQL", payload: { role: "assistant" } },
+          ],
+        },
+      },
+      { method: "extract", params: { session_id: "sess-42" } },
+    ]);
+  });
+
+  it("keeps the bridge lazy when hooks are disabled or receive no usable content", async () => {
+    let starts = 0;
+    const getBridge = async () => {
+      starts++;
+      return makeFakeBridge().bridge;
+    };
+    const cfg = { capture: { agent_end_hook: false } };
+    const { api, handlers } = makeFakeApi(cfg);
+    attachAgentEndHook(api, getBridge);
+    assert.equal(handlers.has("agent_end"), false);
+    const adapter = new OpenClawAdapter(resolveEffectiveConfig(cfg), getBridge);
+    await adapter.afterTurn(AGENT_END_CTX);
+    const hits = await adapter.beforeTurn({
+      query: "What database?",
+      availableTools: new Set(),
+      citationsMode: "auto",
+    });
+    assert.deepEqual(hits, []);
+
+    const active = new OpenClawAdapter(resolveEffectiveConfig({}), getBridge);
+    await active.afterTurn({ messages: [{ role: "user", content: [{ type: "image" }] }] });
+    assert.equal(starts, 0);
+  });
+});
 
 describe("attachAgentEndHook", () => {
   it("captures then triggers extract when llm endpoint is configured", async () => {
@@ -188,8 +277,9 @@ describe("attachAgentEndHook", () => {
 });
 
 describe("plugin registration", () => {
-  it("registers a hybrid recall prefetcher on the memory capability", () => {
-    let capability: RegisterMemoryCapabilityOptions | null = null;
+  it("binds both callbacks to the memory capability and agent_end hook", async () => {
+    const handlers = new Map<string, Handler>();
+    const capabilities: RegisterMemoryCapabilityOptions[] = [];
     const api = {
       id: "octopmemory",
       name: "OctopMemory",
@@ -201,16 +291,27 @@ describe("plugin registration", () => {
         error: () => undefined,
       },
       registerMemoryCapability: (opts: RegisterMemoryCapabilityOptions) => {
-        capability = opts;
+        capabilities.push(opts);
       },
       registerTool: () => undefined,
       registerCli: () => undefined,
-      on: () => undefined,
+      on: (name: string, handler: Handler) => handlers.set(name, handler),
     } as unknown as OpenClawPluginApi;
 
     pluginEntry.register(api);
 
+    assert.equal(capabilities.length, 1);
+    const [capability] = capabilities;
     assert.equal(typeof capability?.promptBuilder, "function");
-    assert.equal(typeof capability?.recallPrefetcher, "function");
+    assert.ok(capability?.recallPrefetcher);
+    const atom = { path: "atom/current.md", layer: "atom", snippet: "Approved." };
+    const hits = await capability.recallPrefetcher({
+      availableTools: new Set(),
+      citationsMode: "auto",
+      recallResults: [atom, { path: "raw/discard.md", layer: "raw", snippet: "Raw." }],
+    });
+    assert.deepEqual(hits, [atom]);
+    assert.equal(typeof handlers.get("agent_end"), "function");
+    await handlers.get("agent_end")?.({ messages: [] });
   });
 });

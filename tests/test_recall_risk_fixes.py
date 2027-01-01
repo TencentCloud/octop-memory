@@ -86,10 +86,7 @@ class TestPageHeadlineGather:
         """Create a Memory that has an EntityPage, return (mem, entity_id)."""
         from octop_memory.types import EntityPage
 
-        mem.store("项目A完成了第一阶段", topic="项目A")
-        entities = mem.list_entities()
-        assert len(entities) >= 1
-        entity = entities[0]
+        _, entity, _ = mem.create_atom("项目A完成了第一阶段", entity_name="项目A", entity_type="Project")
 
         # Write the EntityPage.
         page = EntityPage(

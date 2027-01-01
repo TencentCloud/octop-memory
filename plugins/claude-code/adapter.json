@@ -1,0 +1,15 @@
+{
+  "id": "claude-code",
+  "label": "Claude Code",
+  "installer": "terminal",
+  "transport": "http-mcp",
+  "before_turn": "UserPromptSubmit",
+  "after_turn": "Stop",
+  "extraction": "server",
+  "menu": 1,
+  "hooks_dir": "~/.claude/hooks-events",
+  "scripts": [
+    "claude-code/stop-capture.mjs",
+    "claude-code/user-prompt-recall.mjs"
+  ]
+}

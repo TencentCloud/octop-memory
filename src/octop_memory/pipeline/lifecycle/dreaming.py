@@ -10,6 +10,8 @@ from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
 from octop_memory.domain.alias import normalize_alias
+from octop_memory.domain.identity import UNASSIGNED_ENTITY_ID
+from octop_memory.domain.retention import eligible_history, eligible_origins
 from octop_memory.types import JournalEntry
 
 if TYPE_CHECKING:
@@ -30,7 +32,13 @@ def _nearby(memory: Memory, entity: Entity) -> list[str]:
     if len(name) < 2:
         return []
     nearby = memory.backend.similar_name_candidates(entity, name[:1], limit=32)
-    return sorted(e.id for e in nearby if SequenceMatcher(None, name, normalize_alias(e.canonical_name)).ratio() >= 0.8)
+    return sorted(
+        e.id
+        for e in nearby
+        if e.id != UNASSIGNED_ENTITY_ID
+        and e.is_owner == entity.is_owner
+        and SequenceMatcher(None, name, normalize_alias(e.canonical_name)).ratio() >= 0.8
+    )
 
 
 def run_entity_dreaming(memory: Memory, *, limit: int = 20) -> int:
@@ -44,8 +52,13 @@ def run_entity_dreaming(memory: Memory, *, limit: int = 20) -> int:
     with memory.backend.transaction():
         cursor = memory.get_meta(_CURSOR) or ""
         atoms = memory.backend.scan_live_atoms(cursor, limit=limit)
+        # Keep the cursor on the physical scan. A page of entirely withdrawn
+        # evidence must not strand the reviewer before the next live fact.
+        allowed = eligible_origins(memory.backend, atoms)
         neighbors: dict[str, list[str]] = {}
         for atom in atoms:
+            if atom.id not in allowed or atom.entity_id == UNASSIGNED_ENTITY_ID:
+                continue
             entity = memory.get_entity(atom.entity_id)
             if entity is None:
                 _record(memory, atom, "missing_entity", [])
@@ -59,8 +72,11 @@ def run_entity_dreaming(memory: Memory, *, limit: int = 20) -> int:
                 continue
             name = normalize_alias(candidate.subject_name)
             owners = memory.match_entity_names([name]).get(name, [])
-            relevant = sorted(e.id for e in owners if e.entity_type == candidate.subject_entity_type)
-            if entity.entity_type != candidate.subject_entity_type or (relevant and entity.id not in relevant):
+            kind = candidate.subject_entity_type, candidate.subject_is_owner
+            relevant = sorted(
+                e.id for e in owners if e.id != UNASSIGNED_ENTITY_ID and (e.entity_type, e.is_owner) == kind
+            )
+            if (entity.entity_type, entity.is_owner) != kind or (relevant and entity.id not in relevant):
                 _record(memory, atom, "assignment_mismatch", relevant)
             elif len(relevant) > 1:
                 _record(memory, atom, "ambiguous_name", relevant)
@@ -69,9 +85,18 @@ def run_entity_dreaming(memory: Memory, *, limit: int = 20) -> int:
             if raw is None or raw.event_type not in ("user_message", "manual"):
                 continue
             match = _ALIAS_DECLARATION.fullmatch(normalize_alias(raw.content))
-            if match and normalize_alias(match[1]) == normalize_alias(entity.canonical_name):
+            if (
+                match
+                and normalize_alias(match[1]) == normalize_alias(entity.canonical_name)
+                and eligible_history(memory.backend, [raw])
+            ):
                 alias = normalize_alias(match[2])
-                existing = memory.match_entity_names([alias]).get(alias, [])
+                existing = [
+                    e
+                    for e in memory.match_entity_names([alias]).get(alias, [])
+                    if e.id != UNASSIGNED_ENTITY_ID
+                    and (e.entity_type, e.is_owner) == (entity.entity_type, entity.is_owner)
+                ]
                 if not any(e.id == entity.id for e in existing):
                     _record(memory, atom, "alias_declaration", sorted(e.id for e in existing), alias)
         next_cursor = atoms[-1].id if len(atoms) == limit else ""
@@ -81,6 +106,9 @@ def run_entity_dreaming(memory: Memory, *, limit: int = 20) -> int:
 
 
 def _record(memory: Memory, atom: AtomCard, reason: str, candidates: list[str], alias: str = "") -> None:
+    # Ownership lookup and alias discovery can outlive the initial scan.
+    if memory.get_atom(atom.id) != atom or atom.id not in eligible_origins(memory.backend, [atom]):
+        return
     details = {
         "reason": reason,
         "related_entity_ids": candidates,

@@ -1,10 +1,11 @@
 name: octopmemory
 version: 0.3.0
-description: "OctopMemory provider for Hermes — SQLite + FTS5 atom/tree/raw recall."
+description: "OctopMemory provider for Hermes with local SQLite or shared HTTP MCP memory."
 pip_dependencies:
   - "octop-memory[cli]>=0.9.2"
 hooks:
   - system_prompt_block
+  - on_turn_start
   - prefetch
   - queue_prefetch
   - sync_turn

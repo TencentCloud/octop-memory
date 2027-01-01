@@ -1,0 +1,9 @@
+{
+  "id": "wally",
+  "label": "Wally Open",
+  "installer": "wally",
+  "transport": "http-mcp",
+  "before_turn": "prepare_harness_message / cli_turn.start",
+  "after_turn": "completed messages",
+  "extraction": "server"
+}
